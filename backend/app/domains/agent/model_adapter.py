@@ -86,6 +86,21 @@ class ReasoningChatOpenAI(ChatOpenAI):
             )
             changed = True
 
+        if (
+            rejection_hint
+            and self.stream_usage is True
+            and ("stream_options" in lowered or "include_usage" in lowered)
+        ):
+            self.stream_usage = False
+            logger.info(
+                "agent.stream_usage_fallback",
+                extra={
+                    "event": "agent.stream_usage_fallback",
+                    "model": self.model_name,
+                },
+            )
+            changed = True
+
         return changed
 
     async def _agenerate(
@@ -226,6 +241,7 @@ class ModelFactory:
             top_p=0.85,
             max_retries=0,
             streaming=True,
+            stream_usage=True,
             extra_body=extra_body,
             http_client=self._get_sync_client(),
             http_async_client=self._get_async_client(),

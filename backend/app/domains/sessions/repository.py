@@ -20,6 +20,7 @@ from backend.app.domains.sessions.entities import (
     Session,
     SessionStatus,
     ToolCallRecord,
+    TurnTrace,
 )
 from backend.app.shared.config import normalize_sqlite_journal_mode
 from backend.app.shared.errors import DomainError, ProjectNotFoundError, SessionNotFoundError
@@ -324,6 +325,8 @@ class SQLiteSessionRepository:
             meta_payload["changed_files"] = list(message.changed_files)
         if message.verification_stamp is not None:
             meta_payload["verification_stamp"] = message.verification_stamp
+        if message.trace is not None:
+            meta_payload["trace"] = message.trace.model_dump(mode="json")
         metadata_json = json.dumps(meta_payload, ensure_ascii=False)
         async with self._connect() as db:
             await db.execute(
@@ -479,6 +482,13 @@ class SQLiteSessionRepository:
             if raw_stamp in {"passed", "failed", "none", "not_needed"}
             else None
         )
+        raw_trace = meta.get("trace")
+        trace: TurnTrace | None = None
+        if isinstance(raw_trace, dict):
+            try:
+                trace = TurnTrace.model_validate(raw_trace)
+            except ValueError:
+                trace = None
         return ChatMessage(
             id=row["id"],
             session_id=row["session_id"],
@@ -489,6 +499,7 @@ class SQLiteSessionRepository:
             checkpoint_id=checkpoint_id,
             changed_files=changed_files,
             verification_stamp=verification_stamp,
+            trace=trace,
             created_at=datetime.fromisoformat(row["created_at"]),
         )
 

@@ -14,6 +14,7 @@ import type {
   ArtifactKind,
   ChatMessage,
   InstalledSkill,
+  ModelStepMetric,
   PendingInterrupt,
   Project,
   QuestionAnswer,
@@ -34,12 +35,13 @@ import {
   type LLMSettings,
 } from "./settings";
 
-export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
+export type RightDrawerTab = "artifacts" | "files" | "diff" | "trace" | null;
 
 export interface StreamingAssistantDraft {
   content: string;
   thinking: string;
   toolCalls: ToolCallRecord[];
+  steps?: ModelStepMetric[];
   startedAtMs: number;
   textSplitAfterIndices?: number[];
   hasTrailingAssistantText?: boolean;
@@ -125,6 +127,7 @@ export interface WorkspaceActions {
   revertFromMessage: (messageId: string) => Promise<void>;
   revertDiffFiles: (files?: string[]) => Promise<void>;
   saveArtifactToWorkspace: (kind: ArtifactKind, relativePath: string) => Promise<string>;
+  saveTraceReport?: (relativePath: string, content: string) => Promise<string>;
 }
 
 export interface WorkspaceMeta {
@@ -736,6 +739,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         content: "",
         thinking: "",
         toolCalls: [],
+        steps: [],
         startedAtMs,
         textSplitAfterIndices: [],
         hasTrailingAssistantText: false,
@@ -748,6 +752,26 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
             const delta = String(ev.data.text ?? "");
             setStreamingAssistant((prev) =>
               prev ? { ...prev, thinking: prev.thinking + delta } : prev,
+            );
+          } else if (ev.event === "model_step") {
+            const stepMetric: ModelStepMetric = {
+              step_index: typeof ev.data.step_index === "number" ? ev.data.step_index : 1,
+              duration_ms: typeof ev.data.duration_ms === "number" ? ev.data.duration_ms : 0,
+              input_tokens: typeof ev.data.input_tokens === "number" ? ev.data.input_tokens : 0,
+              output_tokens: typeof ev.data.output_tokens === "number" ? ev.data.output_tokens : 0,
+              has_thinking: Boolean(ev.data.has_thinking),
+              tool_names: Array.isArray(ev.data.tool_names)
+                ? ev.data.tool_names.map((n) => String(n))
+                : [],
+              subagent: typeof ev.data.subagent === "string" ? ev.data.subagent : null,
+            };
+            setStreamingAssistant((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    steps: [...(prev.steps ?? []), stepMetric],
+                  }
+                : prev,
             );
           } else if (ev.event === "token") {
             const delta = String(ev.data.text ?? "");
@@ -852,6 +876,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
               content: "",
               thinking: "",
               toolCalls: [],
+              steps: [],
               startedAtMs: segmentStartedAtMs,
               textSplitAfterIndices: [],
               hasTrailingAssistantText: false,
@@ -1378,6 +1403,19 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
     [activeSession, workspacePath, refreshDiff],
   );
 
+  const saveTraceReport = useCallback(
+    async (relativePath: string, content: string): Promise<string> => {
+      if (!workspacePath) {
+        throw new Error("No active workspace path");
+      }
+      const res = await apiClient.saveTraceReport(workspacePath, relativePath, content);
+      setTreeRevision((n) => n + 1);
+      await refreshDiff();
+      return res.saved_path;
+    },
+    [workspacePath, refreshDiff],
+  );
+
   const activeQueuedMessages = activeSession ? (queuedBySession[activeSession.id] ?? []) : [];
   const activeQueuePaused = activeSession ? Boolean(queuePausedBySession[activeSession.id]) : false;
 
@@ -1455,6 +1493,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       revertFromMessage,
       revertDiffFiles,
       saveArtifactToWorkspace,
+      saveTraceReport,
     },
     meta: {
       configured: isLLMConfigured(settings),

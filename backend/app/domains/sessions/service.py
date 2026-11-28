@@ -17,6 +17,7 @@ from backend.app.domains.agent.workspace import WorkspaceInspector
 from backend.app.domains.artifacts.store import ArtifactStore
 from backend.app.domains.sessions.entities import (
     ChatMessage,
+    ModelStepMetric,
     PendingInterrupt,
     Project,
     ProjectMemory,
@@ -28,6 +29,7 @@ from backend.app.domains.sessions.entities import (
     SteerSessionResult,
     StreamEvent,
     ToolCallRecord,
+    TurnTrace,
     UserQuestionItem,
 )
 from backend.app.domains.sessions.memory_store import (
@@ -667,10 +669,12 @@ class SessionService:
         tool_map: dict[str, ToolCallRecord] = {}
         tool_order: list[str] = []
         tool_started_at: dict[str, float] = {}
+        model_steps: list[ModelStepMetric] = []
         pending_interrupt: PendingInterrupt | None = None
         turn_checkpoint_id: str | None = None
         turn_changed_files: list[str] = []
         turn_verification_stamp: str | None = None
+        turn_trace: TurnTrace | None = None
         had_error = False
         was_cancelled = False
         start = time.perf_counter()
@@ -689,6 +693,9 @@ class SessionService:
                 elif h_event.event == "token":
                     text = str(h_event.data.get("text") or "")
                     token_parts.append(text)
+                elif h_event.event == "model_step":
+                    with contextlib.suppress(ValueError):
+                        model_steps.append(ModelStepMetric.model_validate(h_event.data))
                 elif h_event.event == "tool_start":
                     tc_id = str(h_event.data.get("id") or uuid.uuid4().hex[:8])
                     tool_started_at[tc_id] = time.perf_counter()
@@ -766,8 +773,28 @@ class SessionService:
                         and raw_seg_stamp in {"passed", "failed", "none", "not_needed"}
                         else None
                     )
+                    raw_seg_trace = h_event.data.get("segment_trace")
+                    seg_trace: TurnTrace | None = None
+                    if isinstance(raw_seg_trace, dict):
+                        try:
+                            seg_trace = TurnTrace.model_validate(raw_seg_trace)
+                        except ValueError:
+                            seg_trace = None
+                    elif model_steps:
+                        seg_trace = TurnTrace(
+                            duration_ms=max(0, round((time.perf_counter() - start) * 1000)),
+                            input_tokens=sum(s.input_tokens for s in model_steps),
+                            output_tokens=sum(s.output_tokens for s in model_steps),
+                            steps=list(model_steps),
+                        )
                     flushed_assistant: dict[str, object] | None = None
-                    if seg_content or seg_thinking or seg_tools or seg_cid is not None:
+                    if (
+                        seg_content
+                        or seg_thinking
+                        or seg_tools
+                        or seg_cid is not None
+                        or seg_trace is not None
+                    ):
                         pre_msg = ChatMessage(
                             id=uuid.uuid4().hex[:12],
                             session_id=session.id,
@@ -778,6 +805,7 @@ class SessionService:
                             checkpoint_id=seg_cid,
                             changed_files=seg_changed,
                             verification_stamp=seg_stamp,  # type: ignore[arg-type]
+                            trace=seg_trace,
                             created_at=datetime.now(UTC),
                         )
                         await self._repo.append_message(pre_msg)
@@ -788,6 +816,7 @@ class SessionService:
                     tool_map.clear()
                     tool_order.clear()
                     tool_started_at.clear()
+                    model_steps.clear()
 
                     persisted_user_msgs: list[dict[str, object]] = []
                     raw_steered = h_event.data.get("messages")
@@ -827,6 +856,12 @@ class SessionService:
                         "not_needed",
                     }:
                         turn_verification_stamp = raw_stamp
+                    raw_trace_obj = h_event.data.get("trace")
+                    if isinstance(raw_trace_obj, dict):
+                        try:
+                            turn_trace = TurnTrace.model_validate(raw_trace_obj)
+                        except ValueError:
+                            turn_trace = None
                 elif h_event.event == "diff_changed":
                     await self._refresh_walkthrough_plan(session.id, session.workspace_path)
                 elif h_event.event == "error":
@@ -881,6 +916,15 @@ class SessionService:
                         resolved_cid = rec_cid
                         resolved_changed = rec_changed
 
+                effective_trace = turn_trace
+                if effective_trace is None and model_steps:
+                    effective_trace = TurnTrace(
+                        duration_ms=max(0, round((time.perf_counter() - start) * 1000)),
+                        input_tokens=sum(s.input_tokens for s in model_steps),
+                        output_tokens=sum(s.output_tokens for s in model_steps),
+                        steps=list(model_steps),
+                    )
+
                 return await self._finalize_stream(
                     session=session,
                     thinking_parts=thinking_parts,
@@ -891,6 +935,7 @@ class SessionService:
                     checkpoint_id=resolved_cid,
                     changed_files=resolved_changed,
                     verification_stamp=turn_verification_stamp,
+                    trace=effective_trace,
                     had_error=had_error,
                     was_cancelled=was_cancelled,
                 )
@@ -918,6 +963,7 @@ class SessionService:
         checkpoint_id: str | None = None,
         changed_files: list[str] | None = None,
         verification_stamp: str | None = None,
+        trace: TurnTrace | None = None,
         had_error: bool,
         was_cancelled: bool,
     ) -> SessionStatus:
@@ -949,6 +995,7 @@ class SessionService:
                     checkpoint_id=checkpoint_id,
                     changed_files=list(changed_files or []),
                     verification_stamp=valid_stamp,  # type: ignore[arg-type]
+                    trace=trace,
                     created_at=datetime.now(UTC),
                 )
             )

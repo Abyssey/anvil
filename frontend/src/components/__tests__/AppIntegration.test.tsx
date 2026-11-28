@@ -855,4 +855,183 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     });
     await screen.findByText("Auto-drained turn finished!");
   });
+
+  it("opens Trace drawer from header toolbar, streams live model_step metrics, and exports L&L report", async () => {
+    window.localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: "http://127.0.0.1:8099/v1",
+        model: "qwen3.8-flash",
+        apiKey: "sk-trace-app-e2e",
+        enableThinking: true,
+      }),
+    );
+
+    const project = {
+      id: "proj-t",
+      name: "repo",
+      path: "/repo",
+      is_git_repo: true,
+      branch: "main",
+      created_at: "2026-11-28T00:00:00Z",
+      updated_at: "2026-11-28T00:00:00Z",
+    };
+    const session = {
+      id: "sess-t",
+      project_id: "proj-t",
+      title: "Trace E2E",
+      workspace_path: "/repo",
+      mode: "auto",
+      status: "idle",
+      pending_interrupt: null,
+      created_at: "2026-11-28T00:00:00Z",
+      updated_at: "2026-11-28T00:00:00Z",
+    };
+
+    const enc = new TextEncoder();
+    let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let storedMessages: Array<Record<string, unknown>> = [];
+    const savedReports: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/projects") return jsonResponse([project]);
+        if (url === "/api/sessions") return jsonResponse([session]);
+        if (url.startsWith("/api/skills/installed")) return jsonResponse([]);
+        if (url.startsWith("/api/workspace/tree")) return jsonResponse([]);
+        if (url.startsWith("/api/workspace/validate")) {
+          return jsonResponse({ path: "/repo", name: "repo", is_git_repo: true, branch: "main" });
+        }
+        if (url.startsWith("/api/workspace/diff")) {
+          return jsonResponse({ workspace_path: "/repo", branch: "main", git_head: "abc", files: [] });
+        }
+        if (url === "/api/workspace/trace-report" && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          savedReports.push(parsed);
+          return jsonResponse({ saved_path: "/repo/docs/AGENT_TRACE_LL.md" });
+        }
+        if (url === "/api/sessions/sess-t/artifacts") {
+          return jsonResponse({ artifacts: [], walkthrough_plan: null });
+        }
+        if (url === "/api/sessions/sess-t/messages/stream") {
+          const stream = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              streamCtrl = ctrl;
+              ctrl.enqueue(
+                enc.encode(
+                  'event: model_step\ndata: {"step_index":1,"duration_ms":95,"input_tokens":310,"output_tokens":60,"has_thinking":true,"tool_names":["read_file"],"subagent":null}\n\n',
+                ),
+              );
+              ctrl.enqueue(
+                enc.encode(
+                  'event: tool_start\ndata: {"id":"tc-live","name":"read_file","args":{"file_path":"/backend/app/main.py"}}\n\n',
+                ),
+              );
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        if (url.startsWith("/api/sessions/sess-t")) {
+          return jsonResponse({
+            session,
+            messages: storedMessages,
+            has_more_messages: false,
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <App />
+      </Theme>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Trace" })).toBeInTheDocument();
+    });
+
+    // Open Trace drawer from top header toolbar
+    fireEvent.click(screen.getByRole("button", { name: "Trace" }));
+
+    const textbox = screen.getByRole("textbox", { name: "Message input" });
+    textbox.textContent = "Inspect main.py";
+    fireEvent.input(textbox);
+    fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
+
+    // Live model_step & active file touch appear immediately while streaming!
+    await waitFor(() => {
+      expect(screen.getByText("310 in / 60 out tok")).toBeInTheDocument();
+      expect(screen.getByText("backend/app")).toBeInTheDocument();
+    });
+
+    storedMessages = [
+      {
+        id: "u-t1",
+        session_id: "sess-t",
+        role: "user",
+        content: "Inspect main.py",
+        thinking: "",
+        tool_calls: [],
+        created_at: "2026-11-28T00:00:01Z",
+      },
+      {
+        id: "a-t1",
+        session_id: "sess-t",
+        role: "assistant",
+        content: "Inspected main.py.",
+        thinking: "Checking entrypoint.",
+        tool_calls: [
+          {
+            id: "tc-live",
+            name: "read_file",
+            args: { file_path: "/backend/app/main.py" },
+            output: "app = create_app()",
+            status: "success",
+            duration_ms: 12,
+          },
+        ],
+        trace: {
+          duration_ms: 140,
+          input_tokens: 310,
+          output_tokens: 60,
+          steps: [
+            {
+              step_index: 1,
+              duration_ms: 95,
+              input_tokens: 310,
+              output_tokens: 60,
+              has_thinking: true,
+              tool_names: ["read_file"],
+            },
+          ],
+        },
+        created_at: "2026-11-28T00:00:02Z",
+      },
+    ];
+
+    await act(async () => {
+      streamCtrl?.enqueue(
+        enc.encode('event: tool_end\ndata: {"id":"tc-live","status":"success","output":"ok"}\n\n'),
+      );
+      streamCtrl?.enqueue(enc.encode('event: token\ndata: {"text":"Inspected main.py."}\n\n'));
+      streamCtrl?.enqueue(enc.encode('event: done\ndata: {"session_id":"sess-t"}\n\n'));
+      streamCtrl?.close();
+    });
+
+    await screen.findByText("Inspected main.py.");
+
+    // Export L&L Markdown report from Trace drawer
+    fireEvent.click(screen.getByRole("tab", { name: /L&L Export/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Report" }));
+
+    await waitFor(() => {
+      expect(savedReports).toHaveLength(1);
+      expect(savedReports[0].rel_path).toBe("docs/AGENT_TRACE_LL.md");
+      expect(String(savedReports[0].content)).toContain("```mermaid");
+    });
+  });
 });

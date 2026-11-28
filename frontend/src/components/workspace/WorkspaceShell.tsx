@@ -35,6 +35,7 @@ import { ArtifactDrawer } from "../artifacts/ArtifactDrawer";
 import { MessageStream } from "../chat/MessageStream";
 import { DiffDrawer } from "../diff/DiffDrawer";
 import { FileExplorerDrawer } from "../explorer/FileExplorerDrawer";
+import { TraceDrawer } from "../trace/TraceDrawer";
 
 function statusVariant(status: SessionStatus): StatusDotVariant {
   if (status === "awaiting_approval") return "warning";
@@ -292,6 +293,8 @@ export function WorkspaceShell() {
       <FileExplorerDrawer />
     ) : state.rightDrawerTab === "diff" ? (
       <DiffDrawer />
+    ) : state.rightDrawerTab === "trace" ? (
+      <TraceDrawer />
     ) : null;
 
   const inspectorInner = (
@@ -305,7 +308,9 @@ export function WorkspaceShell() {
               ? "Artifacts"
               : state.rightDrawerTab === "files"
                 ? "Files"
-                : "Diff"}
+                : state.rightDrawerTab === "trace"
+                  ? "Trace"
+                  : "Diff"}
           </Text>
         }
         endContent={
@@ -384,6 +389,7 @@ export function WorkspaceShell() {
                           items={[
                             { label: "Skills", onClick: actions.openSkills },
                             { label: "Memory", onClick: actions.openMemory },
+                            { label: "Trace", onClick: () => toggleDrawer("trace") },
                             { label: "Artifacts", onClick: () => toggleDrawer("artifacts") },
                             { label: "Files", onClick: () => toggleDrawer("files") },
                             {
@@ -411,6 +417,12 @@ export function WorkspaceShell() {
                           variant={state.memoryOpen ? "primary" : "ghost"}
                           size="sm"
                           onClick={actions.openMemory}
+                        />
+                        <Button
+                          label="Trace"
+                          variant={state.rightDrawerTab === "trace" ? "primary" : "ghost"}
+                          size="sm"
+                          onClick={() => toggleDrawer("trace")}
                         />
                         <Button
                           label="Artifacts"

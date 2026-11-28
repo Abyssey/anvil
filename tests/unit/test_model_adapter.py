@@ -21,6 +21,7 @@ def test_model_factory_builds_reasoning_chat_openai_with_no_sdk_retries_and_no_e
     assert model.model_name == "qwen3.8-flash"
     assert model.temperature == 0.2
     assert model.top_p == 0.85
+    assert model.stream_usage is True
     assert model.extra_body == {"enable_thinking": True}
     assert model.http_client is not None
     assert model.http_async_client is not None
@@ -230,6 +231,54 @@ async def test_reasoning_chat_openai_falls_back_on_rejected_temperature_or_top_p
     assert streamed == "Fallback ok"
     assert model.temperature is None  # type: ignore[attr-defined]
     assert model.top_p is None  # type: ignore[attr-defined]
+
+
+async def test_reasoning_chat_openai_falls_back_on_rejected_stream_options() -> None:
+    import json
+
+    import httpx
+
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        calls.append(payload)
+        if "stream_options" in payload:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Extra inputs are not permitted: stream_options",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        sse = (
+            'data: {"id":"c3","object":"chat.completion.chunk","model":"qwen-legacy",'
+            '"choices":[{"index":0,"delta":{"role":"assistant","content":"Legacy stream ok"},'
+            '"finish_reason":null}]}\n\n'
+            'data: {"id":"c3","object":"chat.completion.chunk","model":"qwen-legacy",'
+            '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    creds = LLMCredentials(
+        base_url="http://localhost:8001/v1",
+        model="qwen-legacy",
+        api_key="sk-test-key",
+        enable_thinking=False,
+    )
+    factory = ModelFactory(http_transport=httpx.MockTransport(handler))
+    model = factory.build(creds)
+    chunks = [chunk async for chunk in model.astream("hello legacy")]
+    streamed = "".join(c.content for c in chunks if isinstance(c.content, str))
+    assert streamed == "Legacy stream ok"
+    assert model.stream_usage is False  # type: ignore[attr-defined]
 
 
 async def test_model_factory_ping_llm_falls_back_and_redacts_api_key() -> None:

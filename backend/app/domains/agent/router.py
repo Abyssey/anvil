@@ -107,3 +107,22 @@ async def ping_llm_endpoint(
     model_factory: ModelFactoryDep,
 ) -> dict[str, object]:
     return await model_factory.ping_llm(creds)
+
+
+class SaveTraceReportRequest(BaseModel):
+    workspace_path: str = Field(min_length=1)
+    rel_path: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+
+
+@router.post("/trace-report")
+async def save_workspace_trace_report(
+    body: SaveTraceReportRequest,
+    inspector: WorkspaceInspectorDep,
+) -> dict[str, str]:
+    saved_path = await inspector.save_trace_report(
+        body.workspace_path,
+        body.rel_path,
+        body.content,
+    )
+    return {"saved_path": saved_path}

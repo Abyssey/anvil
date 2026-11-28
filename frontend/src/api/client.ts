@@ -93,6 +93,22 @@ export const apiClient = {
     });
   },
 
+  saveTraceReport(
+    workspacePath: string,
+    relPath: string,
+    content: string,
+  ): Promise<{ saved_path: string }> {
+    return fetchJson("/api/workspace/trace-report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workspace_path: workspacePath,
+        rel_path: relPath,
+        content,
+      }),
+    });
+  },
+
   listProjects(): Promise<Project[]> {
     return fetchJson("/api/projects");
   },

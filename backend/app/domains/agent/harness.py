@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -453,10 +454,28 @@ class DeepAgentHarness:
 
         emitted_steer_ids: set[str] = set()
         current_input: dict[str, Any] | Command = graph_input
+        step_counter = 0
+        segment_started_at = time.perf_counter()
+        step_started_at = segment_started_at
+        segment_steps: list[dict[str, Any]] = []
+
+        def _build_trace_summary() -> dict[str, Any] | None:
+            if not segment_steps:
+                return None
+            seg_ms = max(0, round((time.perf_counter() - segment_started_at) * 1000))
+            in_sum = sum(int(s.get("input_tokens") or 0) for s in segment_steps)
+            out_sum = sum(int(s.get("output_tokens") or 0) for s in segment_steps)
+            return {
+                "duration_ms": seg_ms,
+                "input_tokens": in_sum,
+                "output_tokens": out_sum,
+                "steps": list(segment_steps),
+            }
 
         async def _emit_steer_batch(
             steer_entries: list[dict[str, Any]],
         ) -> HarnessEvent:
+            nonlocal segment_started_at, step_started_at
             seg_cid: str | None = None
             seg_changed: list[str] = []
             if catalog.checkpoint_capture is not None:
@@ -466,6 +485,10 @@ class DeepAgentHarness:
                 if catalog.verification_tracker is not None
                 else None
             )
+            seg_trace = _build_trace_summary()
+            segment_steps.clear()
+            segment_started_at = time.perf_counter()
+            step_started_at = segment_started_at
             return HarnessEvent(
                 event="steer_applied",
                 data={
@@ -473,6 +496,7 @@ class DeepAgentHarness:
                     "segment_checkpoint_id": seg_cid,
                     "segment_changed_files": seg_changed,
                     "segment_verification_stamp": seg_stamp,
+                    "segment_trace": seg_trace,
                 },
             )
 
@@ -539,6 +563,32 @@ class DeepAgentHarness:
                                         yield await _emit_steer_batch(newly_steered)
 
                                 subagent_label, parent_tc_id = _resolve_subagent(namespace)
+                                model_upd = payload.get("model")
+                                if isinstance(model_upd, Mapping):
+                                    now_perf = time.perf_counter()
+                                    step_ms = max(0, round((now_perf - step_started_at) * 1000))
+                                    step_started_at = now_perf
+                                    for msg in model_upd.get("messages") or []:
+                                        step_counter += 1
+                                        in_tok, out_tok = _extract_token_usage(msg)
+                                        has_think = _message_has_thinking(msg)
+                                        t_names = [
+                                            str(tc.get("name") or "")
+                                            for tc in (getattr(msg, "tool_calls", None) or [])
+                                            if isinstance(tc, Mapping) and tc.get("name")
+                                        ]
+                                        step_entry: dict[str, Any] = {
+                                            "step_index": step_counter,
+                                            "duration_ms": step_ms,
+                                            "input_tokens": in_tok,
+                                            "output_tokens": out_tok,
+                                            "has_thinking": has_think,
+                                            "tool_names": t_names,
+                                            "subagent": subagent_label,
+                                        }
+                                        segment_steps.append(step_entry)
+                                        yield HarnessEvent(event="model_step", data=step_entry)
+
                                 for ev in self._events_from_update(
                                     payload,
                                     subagent_label,
@@ -563,6 +613,9 @@ class DeepAgentHarness:
                                     if ev.event == "interrupt":
                                         interrupted = True
                                     yield ev
+
+                                if "tools" in payload:
+                                    step_started_at = time.perf_counter()
 
                                 prev_mtimes, art_events = self._collect_artifact_changes(
                                     catalog.session_id,
@@ -615,7 +668,8 @@ class DeepAgentHarness:
                     if catalog.checkpoint_capture is not None:
                         self._active_captures.pop(catalog.session_id, None)
                         err_cid, err_changed = await catalog.checkpoint_capture.finalize()
-                        if err_cid is not None:
+                        err_trace = _build_trace_summary()
+                        if err_cid is not None or err_trace is not None:
                             yield HarnessEvent(
                                 event="turn_meta",
                                 data={
@@ -626,6 +680,7 @@ class DeepAgentHarness:
                                         if catalog.verification_tracker is not None
                                         else None
                                     ),
+                                    "trace": err_trace,
                                 },
                             )
                     yield HarnessEvent(
@@ -652,13 +707,19 @@ class DeepAgentHarness:
             if catalog.verification_tracker is not None
             else None
         )
-        if checkpoint_id is not None or verification_stamp not in (None, "not_needed"):
+        final_trace = _build_trace_summary()
+        if (
+            checkpoint_id is not None
+            or verification_stamp not in (None, "not_needed")
+            or final_trace is not None
+        ):
             yield HarnessEvent(
                 event="turn_meta",
                 data={
                     "checkpoint_id": checkpoint_id,
                     "changed_files": checkpoint_changed,
                     "verification_stamp": verification_stamp,
+                    "trace": final_trace,
                 },
             )
 
@@ -826,6 +887,36 @@ class DeepAgentHarness:
                     )
                 )
         return current_mtimes, events
+
+
+def _extract_token_usage(msg: object) -> tuple[int, int]:
+    """Extract `(input_tokens, output_tokens)` from LangChain AIMessage metadata."""
+    usage_meta = getattr(msg, "usage_metadata", None)
+    if isinstance(usage_meta, Mapping):
+        in_tok = usage_meta.get("input_tokens")
+        out_tok = usage_meta.get("output_tokens")
+        if isinstance(in_tok, int) or isinstance(out_tok, int):
+            return (int(in_tok or 0), int(out_tok or 0))
+    resp_meta = getattr(msg, "response_metadata", None)
+    if isinstance(resp_meta, Mapping):
+        tok_usage = resp_meta.get("token_usage") or resp_meta.get("usage")
+        if isinstance(tok_usage, Mapping):
+            p_tok = tok_usage.get("prompt_tokens") or tok_usage.get("input_tokens") or 0
+            c_tok = tok_usage.get("completion_tokens") or tok_usage.get("output_tokens") or 0
+            return (int(p_tok), int(c_tok))
+    return (0, 0)
+
+
+def _message_has_thinking(msg: object) -> bool:
+    additional = getattr(msg, "additional_kwargs", None)
+    if isinstance(additional, Mapping) and additional.get("reasoning_content"):
+        return True
+    content = getattr(msg, "content", None)
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, Mapping) and block.get("type") in {"thinking", "reasoning"}:
+                return True
+    return False
 
 
 def _extract_steered_entries(

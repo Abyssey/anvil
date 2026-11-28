@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from backend.app.domains.agent.git_utils import run_git
+from backend.app.domains.agent.shell_guard import ShellGuard
 from backend.app.domains.artifacts.entities import DiffHunk, FileDiff
 from backend.app.domains.artifacts.walkthrough_diff import parse_unified_diff
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
@@ -136,6 +137,44 @@ class WorkspaceInspector:
                 code="DIRECTORY_CREATE_FAILED",
             ) from exc
         return await self.validate_workspace(str(target))
+
+    async def save_trace_report(
+        self,
+        workspace_path: str,
+        rel_path: str,
+        content: str,
+    ) -> str:
+        """Write a secret-scrubbed Markdown trace report safely inside `workspace_path`."""
+        root = self._resolve_root(workspace_path)
+        clean_rel = rel_path.strip().lstrip("/")
+        if not clean_rel or not clean_rel.lower().endswith(".md"):
+            raise DomainError(
+                "Trace report path must be a relative '.md' file inside the workspace.",
+                status_code=400,
+                code="INVALID_REPORT_PATH",
+            )
+        target = self._resolve_inside(root, clean_rel)
+        if target == root or target.is_dir():
+            raise DomainError(
+                "Trace report path must point to a Markdown file, not a directory.",
+                status_code=400,
+                code="INVALID_REPORT_PATH",
+            )
+        norm_rel = target.relative_to(root).as_posix()
+        if ShellGuard.is_verifier_rule_path(norm_rel):
+            raise DomainError(
+                f"Overwriting governance or check file '{norm_rel}' is forbidden.",
+                status_code=403,
+                code="GOVERNANCE_PATH_PROTECTED",
+            )
+        scrubbed = ShellGuard().scrub_output(content)
+
+        def _write_report() -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(scrubbed, encoding="utf-8")
+
+        await asyncio.to_thread(_write_report)
+        return str(target)
 
     @staticmethod
     def _list_child_dirs(target: Path) -> list[DirectoryEntry]:

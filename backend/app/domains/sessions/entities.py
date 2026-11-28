@@ -33,6 +33,23 @@ class ToolCallRecord(BaseModel):
     duration_ms: int | None = None
 
 
+class ModelStepMetric(BaseModel):
+    step_index: int
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    has_thinking: bool = False
+    tool_names: list[str] = Field(default_factory=list)
+    subagent: str | None = None
+
+
+class TurnTrace(BaseModel):
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    steps: list[ModelStepMetric] = Field(default_factory=list)
+
+
 class ChatMessage(BaseModel):
     id: str
     session_id: str
@@ -43,6 +60,7 @@ class ChatMessage(BaseModel):
     checkpoint_id: str | None = None
     changed_files: list[str] = Field(default_factory=list)
     verification_stamp: Literal["passed", "failed", "none", "not_needed"] | None = None
+    trace: TurnTrace | None = None
     created_at: datetime
 
 

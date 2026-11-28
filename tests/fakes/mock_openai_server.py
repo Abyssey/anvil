@@ -29,6 +29,8 @@ class WireTurn:
     reasoning: str = ""
     content: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    input_tokens: int = 120
+    output_tokens: int = 45
 
 
 class MockOpenAIState:
@@ -352,6 +354,21 @@ def create_mock_openai_app(state: MockOpenAIState | None = None) -> Starlette:
                         await asyncio.sleep(0.005)
 
             yield _frame({}, finish="tool_calls" if turn.tool_calls else "stop")
+            stream_opts = payload.get("stream_options")
+            if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                usage_frame = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": turn.input_tokens,
+                        "completion_tokens": turn.output_tokens,
+                        "total_tokens": turn.input_tokens + turn.output_tokens,
+                    },
+                }
+                yield f"data: {json.dumps(usage_frame, ensure_ascii=False)}\n\n".encode()
             yield b"data: [DONE]\n\n"
 
         return StreamingResponse(_sse_chunks(), media_type="text/event-stream")

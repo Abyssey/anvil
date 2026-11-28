@@ -109,5 +109,6 @@ flowchart TD
 
 ## 5. 프론트엔드 연동 원칙 (`frontend/`)
 
-- **원본 보존 + 순수 파생 뷰**: 백엔드 SSE 스트림과 메시지 배열 원본은 변형 없이 유지하고, 렌더링 직전 순수 셀렉터 함수로만 연속 탐색 묶음(`ExplorationGroup`), 서브에이전트 실행 카드(`SubagentGroupView`), 되돌리기 영향 요약을 파생합니다.
+- **원본 보존 + 순수 파생 뷰**: 백엔드 SSE 스트림과 메시지 배열 원본은 변형 없이 유지하고, 렌더링 직전 순수 셀렉터 함수(`toolCallGroups.ts`, `sessionTrace.ts`)로만 연속 탐색 묶음(`ExplorationGroup`), 서브에이전트 실행 카드(`SubagentGroupView`), 실시간 모듈 활동 맵·스텝 워터폴·L&L 리포트(`TraceDrawer`), 되돌리기 영향 요약을 파생합니다.
+- **오프라인 관측성(`Trace` 드로어)**: 외부 수집 서버나 추가 패키지 없이 `ReasoningChatOpenAI`(`stream_usage=True` 및 미지원 서버 자동 폴백)와 `messages.metadata_json`을 활용해 턴·스텝별 지연시간, 입출력 토큰, 모듈별 Read/Edit/Block 히트맵, 오프라인 `pele` Mermaid 흐름도, 시크릿 마스킹된 L&L Markdown 내보내기를 단일 프로세스 내에서 제공합니다.
 - **Astryx 컴포넌트 기반 구성**: 커스텀 CSS 파일이나 인라인 스타일 없이 `@astryxdesign/core` 프리미티브와 워크벤치 테마(`frontend/themes/workbench`) 조합만으로 UI를 구성합니다.

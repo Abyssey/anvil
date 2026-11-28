@@ -15,6 +15,23 @@ export interface ToolCallRecord {
 
 export type VerificationStamp = "passed" | "failed" | "none" | "not_needed";
 
+export interface ModelStepMetric {
+  step_index: number;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  has_thinking: boolean;
+  tool_names: string[];
+  subagent?: string | null;
+}
+
+export interface TurnTrace {
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  steps: ModelStepMetric[];
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
@@ -25,6 +42,7 @@ export interface ChatMessage {
   checkpoint_id?: string | null;
   changed_files?: string[];
   verification_stamp?: VerificationStamp | null;
+  trace?: TurnTrace | null;
   created_at: string;
 }
 
