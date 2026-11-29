@@ -25,6 +25,9 @@
   - 내장 스킬(`codebase-onboarding`, `verify`) 및 `skills.sh` 카탈로그 검색·설치·`/skill-name` 핀 고정 지원
   - 대량 탐색(`Explorer`)과 독립 코드 리뷰(`Code Reviewer`)를 별도 읽기 전용 서브에이전트 문맥으로 격리해 메인 컨텍스트 오염 방지
   - 세션 단기 기억(`/artifacts/`, 대화 스레드)과 프로젝트 장기 기억(`/memories/project/AGENTS.md`, 레포지토리 `/AGENTS.md`) 분리
+- **실시간 실행 파이프라인 시각화 (`Trail` / `AgentTrail` & Inspector)**
+  - 상단 `Chat | Trail` 뷰 전환으로 프롬프트 조립 → 탐색/서브에이전트 → 코드 수정/실행 → 검증/응답 4단계 파이프라인의 실시간 진행 상태를 풀 스테이지 캔버스로 확인
+  - 각 스테이지·태스크 클릭 시 실제 조립된 시스템 프롬프트 프리뷰, `<think>` 추론 과정, `ShellGuard` 차단 사유 및 오류 상세를 인스펙터에서 점검
 - **무저장 자격증명 보안 & Astryx 기반 워크벤치**
   - API 키는 브라우저(`localStorage`)에만 보관하고 요청 헤더(`X-LLM-*`)로만 전달하며, 서버 DB·체크포인트·로그(`SecretRedactionFilter`)에 평문 저장하지 않음
   - 프론트엔드는 원본 SSE 이벤트를 보존한 채 순수 파생 뷰와 `@astryxdesign/core` 컴포넌트로 간결하게 구성
@@ -65,7 +68,7 @@ DATA_DIR=/mnt/shared/agent-data SQLITE_JOURNAL_MODE=DELETE \
 
 ### 3. LLM 엔드포인트 설정
 
-좌측 하단 **LLM Settings** 버튼을 눌러 OpenAI 호환 엔드포인트 정보를 입력합니다:
+좌측 하단 아이콘 독의 **LLM Settings** 버튼(또는 초기 안내 배너의 **Open Settings**)을 눌러 OpenAI 호환 엔드포인트 정보를 입력합니다:
 - **Endpoint URL**: 예) `http://localhost:8001/v1` 또는 OpenAI 호환 게이트웨이 URL
 - **Model ID**: 예) `qwen3.8-flash` 등 사용 모델 ID
 - **API Key**: 발급받은 API 키 (브라우저에만 저장됨)

@@ -135,7 +135,12 @@ class DeepAgentHarness:
         self._checkpoint_store = TurnCheckpointStore(config.checkpoints_root)
         self._active_captures: dict[str, CheckpointCapture] = {}
         self._active_steers: dict[str, SteeringInbox] = {}
+        self._unconsumed_steers: dict[str, list[SteerItem]] = {}
         self._active_allowances: dict[str, CjkAllowance] = {}
+
+    def pop_unconsumed_steers(self, session_id: str) -> list[SteerItem]:
+        """Retrieve buffered steering messages left unconsumed on pause or stop."""
+        return self._unconsumed_steers.pop(session_id, [])
 
     def enqueue_steer(
         self,
@@ -424,7 +429,10 @@ class DeepAgentHarness:
         graph_input: dict[str, Any] | Command,
         creds: LLMCredentials,
     ) -> AsyncIterator[HarnessEvent]:
-        config: dict[str, Any] = {"configurable": {"thread_id": catalog.session_id}}
+        config: dict[str, Any] = {
+            "configurable": {"thread_id": catalog.session_id},
+            "recursion_limit": self._config.max_recursion_limit,
+        }
         prev_mtimes = self._artifact_store.snapshot_mtimes(catalog.session_id)
         interrupted = False
         active_tasks: dict[str, str] = {}
@@ -441,6 +449,7 @@ class DeepAgentHarness:
                 return only_name, only_id
             return _subagent_name(ns), None
 
+        self._unconsumed_steers.pop(catalog.session_id, None)
         if catalog.checkpoint_capture is not None:
             self._active_captures[catalog.session_id] = catalog.checkpoint_capture
         if catalog.steering_inbox is not None:
@@ -456,7 +465,7 @@ class DeepAgentHarness:
         current_input: dict[str, Any] | Command = graph_input
         step_counter = 0
         segment_started_at = time.perf_counter()
-        step_started_at = segment_started_at
+        step_started_by_ns: dict[tuple[Any, ...], float] = {}
         segment_steps: list[dict[str, Any]] = []
 
         def _build_trace_summary() -> dict[str, Any] | None:
@@ -475,7 +484,7 @@ class DeepAgentHarness:
         async def _emit_steer_batch(
             steer_entries: list[dict[str, Any]],
         ) -> HarnessEvent:
-            nonlocal segment_started_at, step_started_at
+            nonlocal segment_started_at
             seg_cid: str | None = None
             seg_changed: list[str] = []
             if catalog.checkpoint_capture is not None:
@@ -488,7 +497,8 @@ class DeepAgentHarness:
             seg_trace = _build_trace_summary()
             segment_steps.clear()
             segment_started_at = time.perf_counter()
-            step_started_at = segment_started_at
+            step_started_by_ns.clear()
+            step_started_by_ns[()] = segment_started_at
             return HarnessEvent(
                 event="steer_applied",
                 data={
@@ -503,6 +513,16 @@ class DeepAgentHarness:
         try:
             async with RunContext.activate(catalog):
                 try:
+                    # Capture pre-turn checkpoint baseline on BOTH initial runs and HITL resumes,
+                    # while keeping `git_tracker.baseline` as `None` on resume for `diff_changed`.
+                    if isinstance(graph_input, dict) and catalog.git_tracker is not None:
+                        await catalog.git_tracker.capture_baseline()
+                    if catalog.checkpoint_capture is not None and catalog.mode in {"plan", "auto"}:
+                        await catalog.checkpoint_capture.capture_baseline()
+
+                    segment_started_at = time.perf_counter()
+                    step_started_by_ns[()] = segment_started_at
+
                     while True:
                         async for item in graph.astream(
                             current_input,
@@ -515,6 +535,8 @@ class DeepAgentHarness:
                             namespace, stream_mode_name, payload = item
 
                             if stream_mode_name == "messages" and isinstance(payload, tuple):
+                                if namespace not in step_started_by_ns:
+                                    step_started_by_ns[namespace] = time.perf_counter()
                                 chunk = payload[0]
                                 meta = (
                                     payload[1]
@@ -566,8 +588,9 @@ class DeepAgentHarness:
                                 model_upd = payload.get("model")
                                 if isinstance(model_upd, Mapping):
                                     now_perf = time.perf_counter()
-                                    step_ms = max(0, round((now_perf - step_started_at) * 1000))
-                                    step_started_at = now_perf
+                                    ns_start = step_started_by_ns.get(namespace, segment_started_at)
+                                    step_ms = max(0, round((now_perf - ns_start) * 1000))
+                                    step_started_by_ns[namespace] = now_perf
                                     for msg in model_upd.get("messages") or []:
                                         step_counter += 1
                                         in_tok, out_tok = _extract_token_usage(msg)
@@ -615,7 +638,7 @@ class DeepAgentHarness:
                                     yield ev
 
                                 if "tools" in payload:
-                                    step_started_at = time.perf_counter()
+                                    step_started_by_ns[namespace] = time.perf_counter()
 
                                 prev_mtimes, art_events = self._collect_artifact_changes(
                                     catalog.session_id,
@@ -689,7 +712,11 @@ class DeepAgentHarness:
                     )
                     return
         finally:
-            self._active_steers.pop(catalog.session_id, None)
+            inbox = self._active_steers.pop(catalog.session_id, None)
+            if inbox is not None:
+                rem = inbox.drain()
+                if rem:
+                    self._unconsumed_steers[catalog.session_id] = rem
             self._active_allowances.pop(catalog.session_id, None)
 
         _, final_art_events = self._collect_artifact_changes(catalog.session_id, prev_mtimes)

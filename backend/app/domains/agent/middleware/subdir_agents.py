@@ -1,29 +1,68 @@
-"""Auto-inject ancestor AGENTS.md instructions when reading files."""
+"""Lazy subdirectory AGENTS.md context injector with strict symlink confinement."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
-from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from backend.app.domains.agent.run_context import RunContext
 
-_MAX_INJECTED_BYTES = 64 * 1024
+_MAX_INJECTED_BYTES = 16 * 1024
+
+
+def _read_confined_ancestor_agents(
+    workspace: Path,
+    candidates: list[Path],
+    *,
+    root_already_loaded: bool,
+    root_agents_file: Path,
+    seen: set[str],
+) -> list[str]:
+    additions: list[str] = []
+    total_bytes = 0
+    for agents_file in candidates:
+        if agents_file.is_symlink():
+            continue
+        try:
+            resolved_agents = agents_file.resolve()
+            rel_agents = resolved_agents.relative_to(workspace).as_posix()
+        except (OSError, ValueError):
+            continue
+        if root_already_loaded and resolved_agents == root_agents_file:
+            continue
+        key = str(resolved_agents)
+        if key in seen or not resolved_agents.is_file():
+            continue
+        try:
+            st = resolved_agents.stat()
+            if st.st_size > _MAX_INJECTED_BYTES or total_bytes + st.st_size > _MAX_INJECTED_BYTES:
+                continue
+            raw_bytes = resolved_agents.read_bytes()
+        except OSError:
+            continue
+        seen.add(key)
+        total_bytes += len(raw_bytes)
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if text:
+            additions.append(f'<agents_md path="/{rel_agents}">\n{text}\n</agents_md>')
+    return additions
 
 
 class SubdirAgentsReadMiddleware(AgentMiddleware):
-    """Loads ancestor AGENTS.md files once per session when `read_file` reads a workspace file."""
+    """Appends ancestor subdirectory AGENTS.md instructions the first time a file is read."""
 
-    def __init__(self, *, skip_root: bool = False) -> None:
+    def __init__(self, *, skip_root: bool = False, stateless_per_call: bool = False) -> None:
         self._skip_root = skip_root
+        self._stateless_per_call = stateless_per_call
         self._loaded_by_session: dict[str, set[str]] = {}
 
     def clear_session(self, session_id: str) -> None:
-        """Evict cached ancestor tracking for a deleted or reset session."""
         self._loaded_by_session.pop(session_id, None)
 
     async def awrap_tool_call(
@@ -32,16 +71,19 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
         result = await handler(request)
-        if not isinstance(result, ToolMessage) or result.status == "error":
+        if not isinstance(result, ToolMessage) or not isinstance(result.content, str):
             return result
-        if request.tool_call.get("name") != "read_file":
+
+        tc = request.tool_call
+        if tc.get("name") != "read_file":
             return result
 
         catalog = RunContext.current_or_none()
         if catalog is None:
             return result
 
-        raw_path = request.tool_call.get("args", {}).get("file_path")
+        args = tc.get("args")
+        raw_path = args.get("file_path") if isinstance(args, Mapping) else None
         if not isinstance(raw_path, str):
             return result
         clean_virtual = raw_path.strip().lstrip("/")
@@ -49,10 +91,10 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
             return result
 
         workspace = catalog.workspace_path.resolve()
-        target = (workspace / clean_virtual).resolve()
         try:
+            target = (workspace / clean_virtual).resolve()
             rel = target.relative_to(workspace)
-        except ValueError:
+        except (OSError, ValueError):
             return result
 
         memory_contents = (
@@ -60,33 +102,25 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
             if isinstance(request.state, Mapping)
             else None
         )
-        root_already_loaded = (
-            self._skip_root
-            or (isinstance(memory_contents, Mapping) and "/AGENTS.md" in memory_contents)
+        root_already_loaded = self._skip_root or (
+            isinstance(memory_contents, Mapping) and "/AGENTS.md" in memory_contents
         )
-        root_agents_file = (workspace / "AGENTS.md").resolve()
+        root_agents_file = workspace / "AGENTS.md"
 
-        seen = self._loaded_by_session.setdefault(catalog.session_id, set())
+        seen: set[str] = (
+            set()
+            if self._stateless_per_call
+            else self._loaded_by_session.setdefault(catalog.session_id, set())
+        )
         candidates = self._ancestor_agents_files(workspace, workspace / rel.parent)
-        additions: list[str] = []
-        total_bytes = 0
-
-        for agents_file in candidates:
-            if root_already_loaded and agents_file.resolve() == root_agents_file:
-                continue
-            key = str(agents_file)
-            if key in seen or not agents_file.is_file():
-                continue
-            raw_bytes = agents_file.read_bytes()
-            if total_bytes + len(raw_bytes) > _MAX_INJECTED_BYTES:
-                continue
-            seen.add(key)
-            total_bytes += len(raw_bytes)
-            rel_agents = agents_file.relative_to(workspace).as_posix()
-            text = raw_bytes.decode("utf-8", errors="replace").strip()
-            if text:
-                additions.append(f"<agents_md path=\"/{rel_agents}\">\n{text}\n</agents_md>")
-
+        additions = await asyncio.to_thread(
+            _read_confined_ancestor_agents,
+            workspace,
+            candidates,
+            root_already_loaded=root_already_loaded,
+            root_agents_file=root_agents_file,
+            seen=seen,
+        )
         if not additions:
             return result
 
@@ -99,7 +133,8 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
         chain: list[Path] = []
         current = start_dir.resolve()
         while True:
-            chain.append(current / "AGENTS.md")
+            if not current.is_symlink():
+                chain.append(current / "AGENTS.md")
             if current == workspace or current.parent == current:
                 break
             current = current.parent

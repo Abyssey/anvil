@@ -3,26 +3,39 @@ import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
+import { ButtonGroup } from "@astryxdesign/core/ButtonGroup";
 import { Drawer } from "@astryxdesign/core/Drawer";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { Layout, LayoutContent, LayoutPanel } from "@astryxdesign/core/Layout";
+import {
+  Layout,
+  LayoutContent,
+  LayoutHeader,
+  LayoutPanel,
+} from "@astryxdesign/core/Layout";
 import { MoreMenu } from "@astryxdesign/core/MoreMenu";
 import { ResizeHandle, useResizable } from "@astryxdesign/core/Resizable";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
 import {
   SideNavHeading,
   SideNavItem,
   SideNavSection,
 } from "@astryxdesign/core/SideNav";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot, type StatusDotVariant } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { Toolbar } from "@astryxdesign/core/Toolbar";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
+  BookOpenIcon,
   Cog6ToothIcon,
   FolderPlusIcon,
   MoonIcon,
   PlusIcon,
+  SparklesIcon,
   SunIcon,
   TrashIcon,
   XMarkIcon,
@@ -30,12 +43,16 @@ import {
 import type { Project, Session, SessionStatus } from "../../api/types";
 import { APP_NAME } from "../../constants";
 import { useColorMode } from "../../state/colorMode";
-import { useWorkspace, type RightDrawerTab } from "../../state/workspaceContext";
+import {
+  useWorkspace,
+  type RightDrawerTab,
+  type WorkspaceView,
+} from "../../state/workspaceContext";
 import { ArtifactDrawer } from "../artifacts/ArtifactDrawer";
 import { MessageStream } from "../chat/MessageStream";
 import { DiffDrawer } from "../diff/DiffDrawer";
 import { FileExplorerDrawer } from "../explorer/FileExplorerDrawer";
-import { TraceDrawer } from "../trace/TraceDrawer";
+import { AgentTrailView } from "../trace/AgentTrailView";
 
 function statusVariant(status: SessionStatus): StatusDotVariant {
   if (status === "awaiting_approval") return "warning";
@@ -73,6 +90,8 @@ export function WorkspaceShell() {
     try {
       await actions.removeSession(pendingDeleteSession.id);
       setPendingDeleteSession(null);
+    } catch {
+      setPendingDeleteSession(null);
     } finally {
       setIsDeletingSession(false);
     }
@@ -83,6 +102,8 @@ export function WorkspaceShell() {
     setIsDeletingProject(true);
     try {
       await actions.removeProject(pendingDeleteProject.id);
+      setPendingDeleteProject(null);
+    } catch {
       setPendingDeleteProject(null);
     } finally {
       setIsDeletingProject(false);
@@ -141,6 +162,17 @@ export function WorkspaceShell() {
           ]
         : [];
 
+  const colorModeButton = (
+    <IconButton
+      label={effectiveDark ? "Switch to light mode" : "Switch to dark mode"}
+      tooltip={effectiveDark ? "Switch to light mode" : "Switch to dark mode"}
+      variant="ghost"
+      size="sm"
+      icon={<Icon icon={effectiveDark ? SunIcon : MoonIcon} size="sm" />}
+      onClick={toggleColorMode}
+    />
+  );
+
   const sidebarInnerLayout = (
     <Layout
       height="fill"
@@ -177,12 +209,12 @@ export function WorkspaceShell() {
                 title={project.name}
                 subtitle={project.is_git_repo ? `git: ${project.branch}` : project.path}
                 endContent={
-                  <HStack gap={0.5} vAlign="center">
-                    <Button
+                  <HStack gap={1} vAlign="center">
+                    <IconButton
                       label={`New session in ${project.name}`}
+                      tooltip="New session"
                       variant="ghost"
                       size="sm"
-                      isIconOnly
                       icon={<Icon icon={PlusIcon} size="sm" />}
                       onClick={() => {
                         setMobileSidebarOpen(false);
@@ -190,11 +222,11 @@ export function WorkspaceShell() {
                       }}
                     />
                     {state.projects.length > 1 && (
-                      <Button
+                      <IconButton
                         label={`Remove project ${project.name}`}
+                        tooltip="Remove project"
                         variant="ghost"
                         size="sm"
-                        isIconOnly
                         icon={<Icon icon={TrashIcon} size="sm" />}
                         onClick={() => setPendingDeleteProject(project)}
                       />
@@ -203,36 +235,51 @@ export function WorkspaceShell() {
                 }
               >
                 {projectSessions.length > 0 ? (
-                  projectSessions.map((session) => (
-                    <SideNavItem
-                      key={session.id}
-                      label={session.title}
-                      isSelected={session.id === state.activeSession?.id}
-                      endContent={
-                        <StatusDot
-                          variant={statusVariant(session.status)}
-                          label={session.status}
-                        />
-                      }
-                      actions={
-                        <Button
-                          label={`Delete ${session.title}`}
-                          variant="ghost"
-                          size="sm"
-                          isIconOnly
-                          icon={<Icon icon={TrashIcon} size="sm" />}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPendingDeleteSession(session);
-                          }}
-                        />
-                      }
-                      onClick={() => {
-                        setMobileSidebarOpen(false);
-                        void actions.selectSession(session.id);
-                      }}
-                    />
-                  ))
+                  projectSessions.map((session) => {
+                    const needsTooltip = session.title.length > 22;
+                    const navItem = (
+                      <SideNavItem
+                        key={session.id}
+                        label={session.title}
+                        isSelected={session.id === state.activeSession?.id}
+                        endContent={
+                          <StatusDot
+                            variant={statusVariant(session.status)}
+                            label={session.status}
+                          />
+                        }
+                        actions={
+                          <IconButton
+                            label={`Delete ${session.title}`}
+                            tooltip="Delete session"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={TrashIcon} size="sm" />}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDeleteSession(session);
+                            }}
+                          />
+                        }
+                        onClick={() => {
+                          setMobileSidebarOpen(false);
+                          void actions.selectSession(session.id);
+                        }}
+                      />
+                    );
+                    return needsTooltip ? (
+                      <Tooltip
+                        key={session.id}
+                        content={session.title}
+                        placement="end"
+                        hasHoverIndication={false}
+                      >
+                        {navItem}
+                      </Tooltip>
+                    ) : (
+                      navItem
+                    );
+                  })
                 ) : (
                   <SideNavItem
                     label={`Open ${project.name}`}
@@ -249,17 +296,69 @@ export function WorkspaceShell() {
         </LayoutContent>
       }
       footer={
-        <VStack padding={3}>
-          <Button
-            label={meta.configured ? "LLM Settings" : "Configure LLM"}
-            variant={meta.configured ? "secondary" : "primary"}
-            width="100%"
-            icon={<Icon icon={Cog6ToothIcon} size="sm" />}
-            onClick={() => {
-              setMobileSidebarOpen(false);
-              actions.openSettings();
-            }}
-          />
+        <VStack padding={2}>
+          <HStack gap={1.5} vAlign="center" width="100%">
+            <StackItem size="fill">
+              <IconButton
+                label="Skills"
+                tooltip={
+                  state.pinnedSkills.length > 0
+                    ? `Skills (${state.pinnedSkills.length} pinned)`
+                    : "Skills"
+                }
+                variant={state.skillsOpen ? "primary" : "secondary"}
+                size="md"
+                width="100%"
+                icon={<Icon icon={SparklesIcon} size="sm" />}
+                onClick={() => {
+                  setMobileSidebarOpen(false);
+                  actions.openSkills();
+                }}
+              />
+            </StackItem>
+            <StackItem size="fill">
+              <IconButton
+                label="Memory"
+                tooltip="Project Memory"
+                variant={state.memoryOpen ? "primary" : "secondary"}
+                size="md"
+                width="100%"
+                icon={<Icon icon={BookOpenIcon} size="sm" />}
+                onClick={() => {
+                  setMobileSidebarOpen(false);
+                  actions.openMemory();
+                }}
+              />
+            </StackItem>
+            <StackItem size="fill">
+              <IconButton
+                label="LLM Settings"
+                tooltip={
+                  meta.configured
+                    ? `LLM Settings (${state.settings.model})`
+                    : "Configure LLM Settings"
+                }
+                variant={state.settingsOpen ? "primary" : "secondary"}
+                size="md"
+                width="100%"
+                icon={<Icon icon={Cog6ToothIcon} size="sm" />}
+                onClick={() => {
+                  setMobileSidebarOpen(false);
+                  actions.openSettings();
+                }}
+              />
+            </StackItem>
+            <StackItem size="fill">
+              <IconButton
+                label={effectiveDark ? "Switch to light mode" : "Switch to dark mode"}
+                variant="secondary"
+                size="md"
+                width="100%"
+                icon={<Icon icon={effectiveDark ? SunIcon : MoonIcon} size="sm" />}
+                onClick={toggleColorMode}
+              />
+            </StackItem>
+          </HStack>
         </VStack>
       }
     />
@@ -286,6 +385,9 @@ export function WorkspaceShell() {
     </>
   );
 
+  const workspaceView: WorkspaceView = state.workspaceView ?? "chat";
+  const activeTitle = state.activeSession?.title ?? "New Session";
+
   const drawerContent =
     state.rightDrawerTab === "artifacts" ? (
       <ArtifactDrawer />
@@ -293,8 +395,6 @@ export function WorkspaceShell() {
       <FileExplorerDrawer />
     ) : state.rightDrawerTab === "diff" ? (
       <DiffDrawer />
-    ) : state.rightDrawerTab === "trace" ? (
-      <TraceDrawer />
     ) : null;
 
   const inspectorInner = (
@@ -308,17 +408,14 @@ export function WorkspaceShell() {
               ? "Artifacts"
               : state.rightDrawerTab === "files"
                 ? "Files"
-                : state.rightDrawerTab === "trace"
-                  ? "Trace"
-                  : "Diff"}
+                : "Diff"}
           </Text>
         }
         endContent={
-          <Button
+          <IconButton
             label="Close drawer"
             variant="ghost"
             size="sm"
-            isIconOnly
             icon={<Icon icon={XMarkIcon} size="sm" />}
             onClick={() => actions.openRightDrawer(null)}
           />
@@ -326,16 +423,6 @@ export function WorkspaceShell() {
       />
       {drawerContent}
     </>
-  );
-
-  const colorModeButton = (
-    <IconButton
-      label={effectiveDark ? "Switch to light mode" : "Switch to dark mode"}
-      variant="ghost"
-      size="sm"
-      icon={<Icon icon={effectiveDark ? SunIcon : MoonIcon} size="sm" />}
-      onClick={toggleColorMode}
-    />
   );
 
   return (
@@ -349,114 +436,116 @@ export function WorkspaceShell() {
             <Layout
               height="fill"
               header={
-                <Toolbar
-                  label="Workspace header"
-                  dividers={["bottom"]}
-                  startContent={
-                    <HStack gap={2} vAlign="center">
-                      {isCompactShell && (
-                        <IconButton
-                          label="Open projects sidebar"
-                          variant="ghost"
-                          size="sm"
-                          icon={<Icon icon="menu" size="sm" />}
-                          onClick={() => setMobileSidebarOpen(true)}
-                        />
-                      )}
-                      <Text type="label" weight="semibold" maxLines={1}>
-                        {state.activeSession?.title ?? "New Session"}
-                      </Text>
-                      {!isCompactShell && state.workspaceInfo && (
-                        <Text type="supporting" color="secondary">
-                          {state.workspaceInfo.name}
-                        </Text>
-                      )}
-                      {!isCompactShell &&
-                        state.workspaceInfo?.is_git_repo &&
-                        state.workspaceInfo.branch && (
-                          <Badge label={state.workspaceInfo.branch} variant="neutral" />
+                <LayoutHeader hasDivider padding={2}>
+                  <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+                    <StackItem size="fill">
+                      <HStack gap={2} vAlign="center" width="100%">
+                        {isCompactShell && (
+                          <StackItem size="static">
+                            <IconButton
+                              label="Open projects sidebar"
+                              variant="ghost"
+                              size="sm"
+                              icon={<Icon icon="menu" size="sm" />}
+                              onClick={() => setMobileSidebarOpen(true)}
+                            />
+                          </StackItem>
                         )}
-                    </HStack>
-                  }
-                  endContent={
-                    isCompactShell ? (
-                      <HStack gap={1} vAlign="center">
-                        {colorModeButton}
-                        <MoreMenu
-                          label="Workspace tools"
-                          alignment="end"
-                          size="sm"
-                          items={[
-                            { label: "Skills", onClick: actions.openSkills },
-                            { label: "Memory", onClick: actions.openMemory },
-                            { label: "Trace", onClick: () => toggleDrawer("trace") },
-                            { label: "Artifacts", onClick: () => toggleDrawer("artifacts") },
-                            { label: "Files", onClick: () => toggleDrawer("files") },
-                            {
-                              label: dirtyCount > 0 ? `Diff (${dirtyCount})` : "Diff",
-                              onClick: () => toggleDrawer("diff"),
-                            },
-                          ]}
-                        />
+                        <StackItem size="fill">
+                          {activeTitle.length > 24 ? (
+                            <Tooltip
+                              content={activeTitle}
+                              placement="below"
+                              hasHoverIndication={false}
+                            >
+                              <Text type="label" weight="semibold" maxLines={1}>
+                                {activeTitle}
+                              </Text>
+                            </Tooltip>
+                          ) : (
+                            <Text type="label" weight="semibold" maxLines={1}>
+                              {activeTitle}
+                            </Text>
+                          )}
+                        </StackItem>
                       </HStack>
-                    ) : (
-                      <HStack gap={1} vAlign="center">
-                        <Button
-                          label="Skills"
-                          variant={state.skillsOpen ? "primary" : "ghost"}
-                          size="sm"
-                          endContent={
-                            state.pinnedSkills.length > 0 ? (
-                              <Badge label={String(state.pinnedSkills.length)} variant="purple" />
-                            ) : undefined
-                          }
-                          onClick={actions.openSkills}
-                        />
-                        <Button
-                          label="Memory"
-                          variant={state.memoryOpen ? "primary" : "ghost"}
-                          size="sm"
-                          onClick={actions.openMemory}
-                        />
-                        <Button
-                          label="Trace"
-                          variant={state.rightDrawerTab === "trace" ? "primary" : "ghost"}
-                          size="sm"
-                          onClick={() => toggleDrawer("trace")}
-                        />
-                        <Button
-                          label="Artifacts"
-                          variant={state.rightDrawerTab === "artifacts" ? "primary" : "ghost"}
-                          size="sm"
-                          onClick={() => toggleDrawer("artifacts")}
-                        />
-                        <Button
-                          label="Files"
-                          variant={state.rightDrawerTab === "files" ? "primary" : "ghost"}
-                          size="sm"
-                          onClick={() => toggleDrawer("files")}
-                        />
-                        <Button
-                          label="Diff"
-                          variant={state.rightDrawerTab === "diff" ? "primary" : "ghost"}
-                          size="sm"
-                          endContent={
-                            dirtyCount > 0 ? (
-                              <Badge label={String(dirtyCount)} variant="info" />
-                            ) : undefined
-                          }
-                          onClick={() => toggleDrawer("diff")}
-                        />
-                        {colorModeButton}
-                      </HStack>
-                    )
-                  }
-                />
+                    </StackItem>
+
+                    <StackItem size="static">
+                      {isCompactShell ? (
+                        <HStack gap={1} vAlign="center">
+                          {colorModeButton}
+                          <MoreMenu
+                            label="Workspace tools"
+                            alignment="end"
+                            size="sm"
+                            items={[
+                              {
+                                label: workspaceView === "trail" ? "Chat" : "Trail",
+                                onClick: () =>
+                                  actions.setWorkspaceView?.(
+                                    workspaceView === "trail" ? "chat" : "trail",
+                                  ),
+                              },
+                              { label: "Skills", onClick: actions.openSkills },
+                              { label: "Memory", onClick: actions.openMemory },
+                              { label: "Artifacts", onClick: () => toggleDrawer("artifacts") },
+                              { label: "Files", onClick: () => toggleDrawer("files") },
+                              {
+                                label: dirtyCount > 0 ? `Diff (${dirtyCount})` : "Diff",
+                                onClick: () => toggleDrawer("diff"),
+                              },
+                            ]}
+                          />
+                        </HStack>
+                      ) : (
+                        <HStack gap={2} vAlign="center">
+                          <SegmentedControl
+                            label="Workspace view"
+                            size="sm"
+                            value={workspaceView}
+                            onChange={(val) => actions.setWorkspaceView?.(val as WorkspaceView)}
+                          >
+                            <SegmentedControlItem value="chat" label="Chat" />
+                            <SegmentedControlItem value="trail" label="Trail" />
+                          </SegmentedControl>
+                          <ButtonGroup label="Right inspector panels" size="sm">
+                            <Button
+                              label="Files"
+                              variant={state.rightDrawerTab === "files" ? "primary" : "secondary"}
+                              size="sm"
+                              onClick={() => toggleDrawer("files")}
+                            />
+                            <Button
+                              label="Diff"
+                              variant={state.rightDrawerTab === "diff" ? "primary" : "secondary"}
+                              size="sm"
+                              endContent={
+                                dirtyCount > 0 ? (
+                                  <Badge label={String(dirtyCount)} variant="info" />
+                                ) : undefined
+                              }
+                              onClick={() => toggleDrawer("diff")}
+                            />
+                            <Button
+                              label="Artifacts"
+                              variant={
+                                state.rightDrawerTab === "artifacts" ? "primary" : "secondary"
+                              }
+                              size="sm"
+                              onClick={() => toggleDrawer("artifacts")}
+                            />
+                          </ButtonGroup>
+                        </HStack>
+                      )}
+                    </StackItem>
+                  </HStack>
+                </LayoutHeader>
               }
               content={
                 <LayoutContent padding={0} isScrollable={false}>
                   <VStack height="100%" minHeight={0}>
-                    <MessageStream />
+                    {workspaceView === "trail" ? <AgentTrailView /> : <MessageStream />}
                   </VStack>
                 </LayoutContent>
               }
@@ -468,7 +557,7 @@ export function WorkspaceShell() {
                       isReversed
                       hasDivider
                       isAlwaysVisible
-                      label="Resize inspector drawer"
+                      label="Resize right panel"
                     />
                     <LayoutPanel
                       resizable={drawerResizable}

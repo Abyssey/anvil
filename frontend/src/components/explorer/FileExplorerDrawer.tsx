@@ -2,25 +2,19 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Icon } from "@astryxdesign/core/Icon";
-import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { TreeList, type TreeListItemData } from "@astryxdesign/core/TreeList";
 import {
   ArrowLeftIcon,
   DocumentTextIcon,
   FolderIcon,
-  FolderOpenIcon,
 } from "@heroicons/react/24/outline";
 import { apiClient } from "../../api/client";
 import type { FilePreview, TreeNode } from "../../api/types";
 import { useWorkspace } from "../../state/workspaceContext";
 import { inferCodeLanguage } from "../../utils/codeLanguage";
-
-interface FlatTreeItem {
-  node: TreeNode;
-  depth: number;
-}
 
 function mergeChildrenAtPath(
   nodes: TreeNode[],
@@ -58,26 +52,11 @@ function filterTree(nodes: TreeNode[], query: string): TreeNode[] {
   return matched;
 }
 
-function flattenNodes(
-  nodes: TreeNode[],
-  expanded: Set<string>,
-  forceExpand: boolean,
-  depth = 0,
-): FlatTreeItem[] {
-  const out: FlatTreeItem[] = [];
-  for (const node of nodes) {
-    out.push({ node, depth });
-    if (node.is_dir && (forceExpand || expanded.has(node.path))) {
-      out.push(...flattenNodes(node.children, expanded, forceExpand, depth + 1));
-    }
-  }
-  return out;
-}
-
 export function FileExplorerDrawer() {
   const { state } = useWorkspace();
   const [nodes, setNodes] = useState<TreeNode[]>([]);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
+  const [treeEpoch, setTreeEpoch] = useState(0);
   const [filterQuery, setFilterQuery] = useState("");
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -86,8 +65,9 @@ export function FileExplorerDrawer() {
     if (!state.workspacePath) return;
     setError(null);
     try {
-      const tree = await apiClient.getWorkspaceTree(state.workspacePath, "", 3);
+      const tree = await apiClient.getWorkspaceTree(state.workspacePath, "", 4);
       setNodes(tree);
+      setTreeEpoch((n) => n + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load files");
     }
@@ -96,7 +76,7 @@ export function FileExplorerDrawer() {
   useEffect(() => {
     setPreview(null);
     setFilterQuery("");
-    setExpanded(new Set());
+    setExpandedDirs(new Set());
     void loadTree();
   }, [loadTree]);
 
@@ -106,35 +86,38 @@ export function FileExplorerDrawer() {
     }
   }, [state.treeRevision, loadTree]);
 
-  const handleSelectNode = async (node: TreeNode) => {
-    if (node.is_dir) {
-      const willExpand = !expanded.has(node.path);
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(node.path)) {
-          next.delete(node.path);
-        } else {
-          next.add(node.path);
-        }
-        return next;
-      });
-      if (willExpand && node.children.length === 0 && state.workspacePath) {
-        try {
-          const deeper = await apiClient.getWorkspaceTree(state.workspacePath, node.path, 2);
+  const handleLoadDeepFolder = useCallback(
+    async (node: TreeNode) => {
+      if (!state.workspacePath) return;
+      try {
+        const deeper = await apiClient.getWorkspaceTree(state.workspacePath, node.path, 3);
+        if (deeper.length > 0) {
           setNodes((prev) => mergeChildrenAtPath(prev, node.path, deeper));
-        } catch (err) {
-          setError(err instanceof Error ? err.message : "Failed to load folder");
+          setExpandedDirs((prev) => {
+            const next = new Set(prev);
+            next.add(node.path);
+            return next;
+          });
+          setTreeEpoch((n) => n + 1);
         }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load folder");
       }
-      return;
-    }
-    try {
-      const fileData = await apiClient.getWorkspaceFile(state.workspacePath, node.path);
-      setPreview(fileData);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to read file");
-    }
-  };
+    },
+    [state.workspacePath],
+  );
+
+  const handleOpenFile = useCallback(
+    async (node: TreeNode) => {
+      try {
+        const fileData = await apiClient.getWorkspaceFile(state.workspacePath, node.path);
+        setPreview(fileData);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to read file");
+      }
+    },
+    [state.workspacePath],
+  );
 
   if (preview) {
     return (
@@ -166,7 +149,29 @@ export function FileExplorerDrawer() {
 
   const isFiltering = filterQuery.trim().length > 0;
   const filteredNodes = filterTree(nodes, filterQuery);
-  const visibleItems = flattenNodes(filteredNodes, expanded, isFiltering);
+
+  const toTreeItems = (list: TreeNode[]): TreeListItemData[] =>
+    list.map((node) => {
+      if (node.is_dir) {
+        const hasChildren = node.children.length > 0;
+        return {
+          id: node.path,
+          label: node.name,
+          isExpanded: isFiltering || expandedDirs.has(node.path),
+          startContent: <Icon icon={FolderIcon} size="sm" color="accent" />,
+          children: hasChildren ? toTreeItems(node.children) : undefined,
+          onClick: hasChildren ? undefined : () => void handleLoadDeepFolder(node),
+        };
+      }
+      return {
+        id: node.path,
+        label: node.name,
+        startContent: <Icon icon={DocumentTextIcon} size="sm" color="secondary" />,
+        onClick: () => void handleOpenFile(node),
+      };
+    });
+
+  const treeItems = toTreeItems(filteredNodes);
 
   return (
     <VStack gap={3} padding={3}>
@@ -193,29 +198,13 @@ export function FileExplorerDrawer() {
         </Text>
       )}
 
-      {visibleItems.length > 0 ? (
-        <List density="compact" hasDividers={false}>
-          {visibleItems.map(({ node, depth }) => (
-            <ListItem
-              key={node.path}
-              label={`${"  ".repeat(depth)}${node.name}`}
-              startContent={
-                <Icon
-                  icon={
-                    node.is_dir
-                      ? expanded.has(node.path) || isFiltering
-                        ? FolderOpenIcon
-                        : FolderIcon
-                      : DocumentTextIcon
-                  }
-                  size="sm"
-                  color={node.is_dir ? "accent" : "secondary"}
-                />
-              }
-              onClick={() => void handleSelectNode(node)}
-            />
-          ))}
-        </List>
+      {treeItems.length > 0 ? (
+        <TreeList
+          key={isFiltering ? `filter:${filterQuery}` : `root:${state.workspacePath}:${treeEpoch}`}
+          density="compact"
+          variant="lineGuides"
+          items={treeItems}
+        />
       ) : (
         <Text type="supporting" color="secondary">
           {isFiltering ? "No matching files." : "No files found in this folder."}

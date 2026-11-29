@@ -71,6 +71,29 @@ _MODE_PROMPTS: dict[str, str] = {
     ),
 }
 
+BASE_AGENT_GUIDANCE = _BASE_AGENT_GUIDANCE
+MODE_PROMPTS = _MODE_PROMPTS
+
+
+def build_assembled_system_prompt(
+    mode: str,
+    workspace_path: str,
+    session_id: str = "<active-session>",
+) -> str:
+    """Assemble the static guidance, mode instructions, and workspace header."""
+    normalized_mode = mode if mode in MODE_PROMPTS else "ask"
+    sections = [
+        BASE_AGENT_GUIDANCE,
+        MODE_PROMPTS[normalized_mode],
+        (
+            f"## Active Workspace\n"
+            f"- Workspace Path: `{workspace_path}`\n"
+            f"- Session ID: `{session_id}`\n"
+            f"- Mode: `{normalized_mode}`"
+        ),
+    ]
+    return "\n\n".join(part for part in sections if part.strip())
+
 
 def _extract_text(system_message: SystemMessage | None) -> str:
     if system_message is None or not system_message.content:
@@ -99,18 +122,22 @@ class RunPromptMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         catalog = RunContext.current_or_none()
         active_mode = catalog.mode if catalog is not None else self._mode
-        sections = [
-            _extract_text(request.system_message),
-            _BASE_AGENT_GUIDANCE,
-            _MODE_PROMPTS.get(active_mode, _MODE_PROMPTS["ask"]),
-        ]
+        existing = _extract_text(request.system_message)
         if catalog is not None:
-            sections.append(
-                f"## Active Workspace\n"
-                f"- Workspace Path: `{catalog.workspace_path}`\n"
-                f"- Session ID: `{catalog.session_id}`\n"
-                f"- Mode: `{active_mode}`"
-            )
+            sections = [
+                existing,
+                build_assembled_system_prompt(
+                    active_mode,
+                    catalog.workspace_path,
+                    catalog.session_id,
+                ),
+            ]
+        else:
+            sections = [
+                existing,
+                BASE_AGENT_GUIDANCE,
+                MODE_PROMPTS.get(active_mode, MODE_PROMPTS["ask"]),
+            ]
         merged = "\n\n".join(part for part in sections if part.strip())
         updated = request.override(system_message=SystemMessage(content=merged))
         return await handler(updated)

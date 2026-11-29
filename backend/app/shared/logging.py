@@ -22,10 +22,15 @@ _MIN_SECRET_LEN = 6
 _REDACTED = "[REDACTED]"
 
 _AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+")
+_AUTH_OTHER_RE = re.compile(
+    r"(?i)(authorization\s*:\s*(?:basic|digest|token|apikey)\s+)(?!\[REDACTED\])\S+"
+)
 _BEARER_RE = re.compile(r"(?i)(\bbearer\s+)(?!\[REDACTED\])[A-Za-z0-9._-]{6,}")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://[^/\s:@]+:)([^@\s/]+)(@)")
 _KEY_VALUE_RE = re.compile(
-    r"(?i)(['\"]?(?:x-llm-api-key|api[_-]?key|authorization|access_token|secret|password)"
-    r"['\"]?\s*[:=]\s*['\"]?)(?!bearer\s+\[REDACTED\])(?!\[REDACTED\])[^\s,'\"&};]+"
+    r"(?i)(\\?['\"]?(?:x-llm-api-key|api[_-]?key|authorization|access_token|secret|password)"
+    r"\\?['\"]?\s*[:=]\s*\\?['\"]?)"
+    r"(?!(?:bearer|basic|digest|token|apikey)\s+)(?!\[REDACTED\])[^\s,'\"\\&};]+"
 )
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:sk-|AIza|ghp_|gho_|xox[baprs]-)[A-Za-z0-9._-]{4,}")
 
@@ -145,7 +150,9 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
             result = result.replace(secret, _REDACTED)
 
     result = _AUTH_BEARER_RE.sub(rf"\1{_REDACTED}", result)
+    result = _AUTH_OTHER_RE.sub(rf"\1{_REDACTED}", result)
     result = _BEARER_RE.sub(rf"\1{_REDACTED}", result)
+    result = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}\3", result)
     result = _KEY_VALUE_RE.sub(rf"\1{_REDACTED}", result)
     result = _TOKEN_PREFIX_RE.sub(_REDACTED, result)
     return result
@@ -313,6 +320,8 @@ def configure_logging(
     for existing in list(root.handlers):
         if getattr(existing, "_structured_log_handler", False):
             root.removeHandler(existing)
+        elif not any(isinstance(f, SecretRedactionFilter) for f in existing.filters):
+            existing.addFilter(SecretRedactionFilter())
 
     handler = logging.StreamHandler(sys.stderr)
     handler._structured_log_handler = True  # type: ignore[attr-defined]
@@ -321,6 +330,12 @@ def configure_logging(
     handler.setFormatter(JsonFormatter() if fmt_name == "json" else ConsoleFormatter())
     root.addHandler(handler)
     root.setLevel(target_level)
+
+    for uv_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(uv_name)
+        for uv_handler in uv_logger.handlers:
+            if not any(isinstance(f, SecretRedactionFilter) for f in uv_handler.filters):
+                uv_handler.addFilter(SecretRedactionFilter())
 
     for noisy_name in _CLAMPED_THIRD_PARTY_LOGGERS:
         logging.getLogger(noisy_name).setLevel(logging.WARNING)

@@ -1,3 +1,4 @@
+import { createParser } from "eventsource-parser";
 import type {
   ArtifactBundle,
   ArtifactKind,
@@ -9,6 +10,7 @@ import type {
   MessagePageResponse,
   Project,
   ProjectMemory,
+  PromptPreviewResponse,
   RemoteSkillSummary,
   RevertSessionResponse,
   RunMode,
@@ -107,6 +109,12 @@ export const apiClient = {
         content,
       }),
     });
+  },
+
+  getPromptPreview(path: string, mode: RunMode): Promise<PromptPreviewResponse> {
+    return fetchJson(
+      `/api/workspace/prompt-preview?path=${encodeURIComponent(path)}&mode=${encodeURIComponent(mode)}`,
+    );
   },
 
   listProjects(): Promise<Project[]> {
@@ -369,53 +377,35 @@ export const apiClient = {
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = "";
-    let eventName = "message";
-    let dataLines: string[] = [];
-
-    const flushEvent = () => {
-      if (dataLines.length === 0) {
-        eventName = "message";
-        return;
-      }
-      const rawData = dataLines.join("\n");
-      dataLines = [];
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = JSON.parse(rawData) as Record<string, unknown>;
-      } catch {
-        parsed = { raw: rawData };
-      }
-      onEvent({ event: eventName, data: parsed });
-      eventName = "message";
-    };
-
-    const consumeLines = (lines: string[]) => {
-      for (const line of lines) {
-        if (line === "") {
-          flushEvent();
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
+    const parser = createParser({
+      onEvent(ev) {
+        if (!ev.data) return;
+        let parsed: Record<string, unknown>;
+        try {
+          const json = JSON.parse(ev.data) as unknown;
+          if (!json || typeof json !== "object" || Array.isArray(json)) {
+            return;
+          }
+          parsed = json as Record<string, unknown>;
+        } catch {
+          return;
         }
-      }
-    };
+        onEvent({ event: ev.event || "message", data: parsed });
+      },
+    });
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          const tail = decoder.decode();
+          parser.feed(`${tail}\n\n`);
+          break;
+        }
+        parser.feed(decoder.decode(value, { stream: true }));
       }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-      consumeLines(lines);
+    } finally {
+      reader.releaseLock();
     }
-    if (buffer) {
-      consumeLines(buffer.split(/\r?\n/));
-    }
-    flushEvent();
   },
 };

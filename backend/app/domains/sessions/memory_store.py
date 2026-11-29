@@ -39,10 +39,13 @@ class ProjectMemoryStore:
 
     def read(self, project_id: str) -> tuple[str, datetime | None]:
         path = self.memory_file(project_id)
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                return "", None
+            stat = path.stat()
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
             return "", None
-        stat = path.stat()
-        text = path.read_text(encoding="utf-8", errors="replace")
         return text, datetime.fromtimestamp(stat.st_mtime, tz=UTC)
 
     def write(self, project_id: str, content: str) -> tuple[str, datetime]:
@@ -71,8 +74,7 @@ class ProjectMemoryStore:
 
     def clear(self, project_id: str) -> None:
         path = self.memory_file(project_id)
-        if path.is_file():
-            path.unlink()
+        path.unlink(missing_ok=True)
 
     def delete_project_dir(self, project_id: str) -> None:
         target = self.project_dir(project_id)

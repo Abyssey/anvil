@@ -168,5 +168,25 @@ export const workbenchTheme = defineTheme({
         fontVariantNumeric: 'tabular-nums',
       },
     },
+    'segmented-control-item': {
+      'size:sm': {
+        minHeight: '24px',
+      },
+    },
+    'tree-list': {
+      base: {
+        '--tree-list-indent': '16px',
+      },
+    },
+    button: {
+      base: {
+        transitionProperty: 'transform, opacity, box-shadow',
+      },
+    },
+    banner: {
+      base: {
+        alignItems: 'center',
+      },
+    },
   },
 });

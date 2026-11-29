@@ -382,20 +382,74 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(screen.getByPlaceholderText(/Filter files/i)).toBeInTheDocument();
   });
 
-  it("opens Skills and Memory dialogs from header and renders dismissible pinned skill tokens in Composer", () => {
-    const val = makeMockValue({ pinnedSkills: ["react-patterns"] });
+  it("renders 1x4 icon-only Skills, Memory, LLM Settings, and theme dock in SideNav footer while keeping pure view and Right inspector panels controls in header", () => {
+    const val = makeMockValue({
+      pinnedSkills: ["react-patterns"],
+      settings: { baseUrl: "", model: "", apiKey: "", enableThinking: true },
+    });
     renderWorkspace(val);
 
-    fireEvent.click(screen.getByRole("button", { name: /Skills/i }));
+    const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
+    const skillsBtn = within(sideNav).getByRole("button", { name: "Skills" });
+    const memoryBtn = within(sideNav).getByRole("button", { name: "Memory" });
+    const settingsBtn = within(sideNav).getByRole("button", { name: "LLM Settings" });
+    const themeBtn = within(sideNav).getByRole("button", {
+      name: /Switch to (light|dark) mode/i,
+    });
+
+    // Icon-only dock omits visible button label text in SideNav footer
+    expect(within(sideNav).queryByText("Skills")).not.toBeInTheDocument();
+    expect(within(sideNav).queryByText("Memory")).not.toBeInTheDocument();
+    expect(within(sideNav).queryByText("LLM Settings")).not.toBeInTheDocument();
+
+    // All 4 dock buttons share identical calm secondary styling at rest even when unconfigured
+    expect(skillsBtn).toHaveAttribute("data-variant", "secondary");
+    expect(memoryBtn).toHaveAttribute("data-variant", "secondary");
+    expect(settingsBtn).toHaveAttribute("data-variant", "secondary");
+    expect(themeBtn).toHaveAttribute("data-variant", "secondary");
+
+    fireEvent.click(skillsBtn);
     expect(val.actions.openSkills).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+    fireEvent.click(memoryBtn);
     expect(val.actions.openMemory).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(settingsBtn);
+    expect(val.actions.openSettings).toHaveBeenCalledTimes(1);
+
+    const panelsGroup = screen.getByRole("group", { name: "Right inspector panels" });
+    fireEvent.click(within(panelsGroup).getByRole("button", { name: "Files" }));
+    expect(val.actions.openRightDrawer).toHaveBeenCalledWith("files");
+    fireEvent.click(within(panelsGroup).getByRole("button", { name: "Diff" }));
+    expect(val.actions.openRightDrawer).toHaveBeenCalledWith("diff");
+    fireEvent.click(within(panelsGroup).getByRole("button", { name: "Artifacts" }));
+    expect(val.actions.openRightDrawer).toHaveBeenCalledWith("artifacts");
+
+    // Duplicate standalone branch badge was removed from top header (SideNav keeps `git: main`)
+    expect(screen.queryByText("main")).not.toBeInTheDocument();
 
     expect(screen.getByText("/react-patterns")).toBeInTheDocument();
     const removeTokenBtn = screen.getByRole("button", { name: /Remove \/react-patterns/i });
     fireEvent.click(removeTokenBtn);
     expect(val.actions.unpinSkill).toHaveBeenCalledWith("react-patterns");
+  });
+
+  it("highlights only the active SideNav footer icon tile when its modal is open", () => {
+    const val = makeMockValue({
+      skillsOpen: true,
+      memoryOpen: false,
+      settingsOpen: false,
+    });
+    renderWorkspace(val);
+
+    const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
+    const skillsBtn = within(sideNav).getByRole("button", { name: "Skills" });
+    const memoryBtn = within(sideNav).getByRole("button", { name: "Memory" });
+    const settingsBtn = within(sideNav).getByRole("button", { name: "LLM Settings" });
+
+    expect(skillsBtn).toHaveAttribute("data-variant", "primary");
+    expect(memoryBtn).toHaveAttribute("data-variant", "secondary");
+    expect(settingsBtn).toHaveAttribute("data-variant", "secondary");
   });
 
   it("opens AddProjectDialog at parent directory and shows Already added / Open Existing Project for registered paths", async () => {

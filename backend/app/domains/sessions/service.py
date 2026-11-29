@@ -131,6 +131,14 @@ class SessionService:
         self._memory_store = ProjectMemoryStore(memories_root or config.memories_root)
         self._on_delete_session_thread = on_delete_session_thread
         self._active_stream_sessions: set[str] = set()
+        self._session_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
 
     async def recover_interrupted_runs(self) -> int:
         """Reset stale RUNNING sessions left over from a prior crashed/restarted process."""
@@ -202,16 +210,31 @@ class SessionService:
             await self._harness.delete_thread(session_id)
 
     async def delete_project(self, project_id: str) -> None:
+        all_sessions = await self._repo.list_sessions()
+        if any(
+            s.project_id == project_id and s.id in self._active_stream_sessions
+            for s in all_sessions
+        ):
+            raise DomainError(
+                "Cannot delete project while one of its sessions is actively streaming.",
+                status_code=409,
+                code="SESSION_RUNNING",
+            )
         deleted_sessions = await self._repo.delete_project(project_id)
         for sid in deleted_sessions:
-            self._artifact_store.delete_session_artifacts(sid)
+            self._session_locks.pop(sid, None)
+            await asyncio.to_thread(self._artifact_store.delete_session_artifacts, sid)
             await self._delete_session_thread(sid)
-        self._memory_store.delete_project_dir(project_id)
+        await asyncio.to_thread(self._memory_store.delete_project_dir, project_id)
 
     async def get_project_memory(self, project_id: str) -> ProjectMemory:
         project = await self._repo.get_project(project_id)
-        content, updated_at = self._memory_store.read(project.id)
-        has_repo_agents_md = (Path(project.path) / "AGENTS.md").is_file()
+        content, updated_at, has_repo_agents_md = await asyncio.to_thread(
+            lambda: (
+                *self._memory_store.read(project.id),
+                (Path(project.path) / "AGENTS.md").is_file(),
+            )
+        )
         return ProjectMemory(
             project_id=project.id,
             content=content,
@@ -222,8 +245,12 @@ class SessionService:
 
     async def update_project_memory(self, project_id: str, content: str) -> ProjectMemory:
         project = await self._repo.get_project(project_id)
-        saved, updated_at = self._memory_store.write(project.id, content)
-        has_repo_agents_md = (Path(project.path) / "AGENTS.md").is_file()
+        saved, updated_at, has_repo_agents_md = await asyncio.to_thread(
+            lambda: (
+                *self._memory_store.write(project.id, content),
+                (Path(project.path) / "AGENTS.md").is_file(),
+            )
+        )
         return ProjectMemory(
             project_id=project.id,
             content=saved,
@@ -234,7 +261,7 @@ class SessionService:
 
     async def clear_project_memory(self, project_id: str) -> None:
         project = await self._repo.get_project(project_id)
-        self._memory_store.clear(project.id)
+        await asyncio.to_thread(self._memory_store.clear, project.id)
 
     async def _enrich_project(self, proj: Project) -> Project:
         try:
@@ -338,6 +365,19 @@ class SessionService:
                         "requested_workspace_path": candidate_resolved,
                     },
                 )
+        if mode is not None and mode != session.mode:
+            if session.id in self._active_stream_sessions:
+                raise DomainError(
+                    "Cannot change session mode while actively streaming.",
+                    status_code=409,
+                    code="SESSION_RUNNING",
+                )
+            if session.pending_interrupt is not None:
+                raise DomainError(
+                    "Resolve or cancel the pending approval/question before changing mode.",
+                    status_code=409,
+                    code="INTERRUPT_PENDING",
+                )
         updated = session.model_copy(
             update={
                 "title": title.strip() if title and title.strip() else session.title,
@@ -347,9 +387,17 @@ class SessionService:
         return await self._repo.update_session(updated)
 
     async def delete_session(self, session_id: str) -> None:
-        await self._repo.delete_session(session_id)
-        self._artifact_store.delete_session_artifacts(session_id)
-        await self._delete_session_thread(session_id)
+        if session_id in self._active_stream_sessions:
+            raise DomainError(
+                "Cannot delete session while it is actively streaming. Stop the run first.",
+                status_code=409,
+                code="SESSION_RUNNING",
+            )
+        async with self._lock_for(session_id):
+            await self._repo.delete_session(session_id)
+            await asyncio.to_thread(self._artifact_store.delete_session_artifacts, session_id)
+            await self._delete_session_thread(session_id)
+        self._session_locks.pop(session_id, None)
 
     async def revert_from_message(
         self,
@@ -357,8 +405,16 @@ class SessionService:
         message_id: str,
     ) -> RevertSessionResult:
         """Revert workspace files, transcript, and LangGraph state to before the target turn."""
+        async with self._lock_for(session_id):
+            return await self._revert_from_message_locked(session_id, message_id)
+
+    async def _revert_from_message_locked(
+        self,
+        session_id: str,
+        message_id: str,
+    ) -> RevertSessionResult:
         session = await self._repo.get_session(session_id)
-        if session.status == SessionStatus.RUNNING:
+        if session.status == SessionStatus.RUNNING or session.id in self._active_stream_sessions:
             raise DomainError(
                 "Cannot revert while the session is actively streaming. Stop the run first.",
                 status_code=409,
@@ -540,13 +596,19 @@ class SessionService:
                 status_code=400,
                 code="EMPTY_MESSAGE",
             )
+        if session.id not in self._active_stream_sessions:
+            raise DomainError(
+                "Session is not actively streaming.",
+                status_code=409,
+                code="SESSION_NOT_RUNNING",
+            )
         enqueue_fn = getattr(self._harness, "enqueue_steer", None)
         steered = (
             enqueue_fn(session.id, cleaned, pinned_skills=pinned_skills)
             if callable(enqueue_fn)
             else None
         )
-        if steered is None or session.id not in self._active_stream_sessions:
+        if steered is None:
             raise DomainError(
                 "Session is not actively streaming.",
                 status_code=409,
@@ -1000,19 +1062,43 @@ class SessionService:
                 )
             )
 
+        pop_unconsumed_fn = getattr(self._harness, "pop_unconsumed_steers", None)
+        if callable(pop_unconsumed_fn):
+            for unconsumed in pop_unconsumed_fn(session.id) or []:
+                raw_txt = str(getattr(unconsumed, "raw_content", "") or "").strip()
+                if raw_txt:
+                    await self._repo.append_message(
+                        ChatMessage(
+                            id=uuid.uuid4().hex[:12],
+                            session_id=session.id,
+                            role="user",
+                            content=raw_txt,
+                            created_at=datetime.now(UTC),
+                        )
+                    )
+
         next_status = (
             SessionStatus.AWAITING_APPROVAL
             if pending_interrupt is not None and not was_cancelled
             else (SessionStatus.ERROR if had_error and not was_cancelled else SessionStatus.IDLE)
         )
-        await self._repo.update_session(
-            session.model_copy(
-                update={
-                    "status": next_status,
-                    "pending_interrupt": pending_interrupt if not was_cancelled else None,
-                }
+        effective_interrupt = pending_interrupt if not was_cancelled else None
+        update_status_fn = getattr(self._repo, "update_session_status", None)
+        if callable(update_status_fn):
+            await update_status_fn(
+                session.id,
+                status=next_status,
+                pending_interrupt=effective_interrupt,
             )
-        )
+        else:
+            await self._repo.update_session(
+                session.model_copy(
+                    update={
+                        "status": next_status,
+                        "pending_interrupt": effective_interrupt,
+                    }
+                )
+            )
         return next_status
 
     async def _refresh_walkthrough_plan(self, session_id: str, workspace_path: str) -> None:

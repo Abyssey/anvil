@@ -29,7 +29,7 @@
 
 Four Bounded Contexts (`sessions`, `agent`, `artifacts`, `skills`) plus `shared` — see `GLOSSARY.md` for Ubiquitous Language:
 
-1. `backend/app/domains/agent/shell_guard.py`, `backend/app/domains/artifacts/walkthrough_diff.py`, and `backend/app/shared/logging.py`: **Python stdlib ONLY**.
+1. `backend/app/domains/agent/cjk_guard.py` and `backend/app/shared/logging.py`: **Python stdlib ONLY**; `backend/app/domains/agent/shell_guard.py`: **Python stdlib + `tree_sitter`/`tree_sitter_bash` ONLY**; `backend/app/domains/artifacts/walkthrough_diff.py`: **Python stdlib + `unidiff` ONLY**.
 2. `backend/app/domains/{sessions,artifacts,skills}/entities.py`: **Python stdlib + `pydantic` ONLY**.
 3. `backend/app/shared/{errors,llm_credentials,config,logging}.py`: ZERO `fastapi`/`starlette` imports (keep HTTP adapters in `shared/http.py`).
 4. `backend/app/domains/agent/*` (including `middleware/*`, except `router.py`): ZERO imports from `domains.sessions` or `fastapi`/`starlette`.

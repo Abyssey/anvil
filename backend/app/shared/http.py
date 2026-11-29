@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 import uuid
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.app.shared.errors import (
@@ -150,8 +153,58 @@ def _extract_request_headers(scope: Scope) -> tuple[str, tuple[str, ...]]:
     return request_id or uuid.uuid4().hex[:16], tuple(secrets)
 
 
+_SECURITY_RESPONSE_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+)
+_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def attach_security_middlewares(app: FastAPI) -> None:
+    """Attach Starlette TrustedHostMiddleware (if configured) and Origin/Header protection."""
+    raw_hosts = os.environ.get("ALLOWED_HOSTS", "").strip()
+    if raw_hosts:
+        allowed_hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        if allowed_hosts:
+            app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
+
+def _is_cross_origin_api_mutation(scope: Scope) -> bool:
+    method = str(scope.get("method") or "GET").upper()
+    path = str(scope.get("path") or "/")
+    if method not in _MUTATING_METHODS or not path.startswith("/api/"):
+        return False
+
+    origin_val: str | None = None
+    host_val: str | None = None
+    for raw_name, raw_val in scope.get("headers") or ():
+        name = raw_name.decode("latin-1").lower()
+        if name == "origin":
+            origin_val = raw_val.decode("latin-1").strip()
+        elif name == "host":
+            host_val = raw_val.decode("latin-1").strip().lower()
+
+    if not origin_val:
+        return False
+    if origin_val.lower() == "null":
+        return True
+
+    raw_allowed = os.environ.get("ALLOWED_ORIGINS", "").strip()
+    if raw_allowed:
+        allowed_set = {o.strip().lower() for o in raw_allowed.split(",") if o.strip()}
+        if origin_val.lower() in allowed_set:
+            return False
+
+    parsed_origin = urlsplit(origin_val)
+    origin_netloc = parsed_origin.netloc.lower()
+    if not origin_netloc or not host_val:
+        return True
+    return origin_netloc != host_val
+
+
 class RequestLoggingMiddleware:
-    """Streaming-safe ASGI middleware binding X-Request-ID and emitting http.request logs."""
+    """Streaming-safe ASGI middleware binding X-Request-ID, security headers, and Origin check."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -171,21 +224,46 @@ class RequestLoggingMiddleware:
         status_code = 500
         start = time.perf_counter()
 
-        async def _send_with_request_id(message: Message) -> None:
+        async def _send_with_headers(message: Message) -> None:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = int(message.get("status", 500))
                 headers = list(message.get("headers") or [])
-                has_req_id = any(k.lower() == b"x-request-id" for k, _ in headers)
-                if not has_req_id:
+                existing = {k.lower() for k, _ in headers}
+                if b"x-request-id" not in existing:
                     headers.append((b"x-request-id", request_id.encode("latin-1")))
+                for hdr_k, hdr_v in _SECURITY_RESPONSE_HEADERS:
+                    if hdr_k not in existing:
+                        headers.append((hdr_k, hdr_v))
                 message = {**message, "headers": headers}
             await send(message)
 
         with bind_log_context(request_id=request_id, secrets=active_secrets):
             try:
-                await self.app(scope, receive, _send_with_request_id)
+                if _is_cross_origin_api_mutation(scope):
+                    resp = JSONResponse(
+                        status_code=403,
+                        content=ErrorResponse(
+                            error=ErrorDetail(
+                                code="CROSS_ORIGIN_FORBIDDEN",
+                                message="Cross-origin state-changing API requests are forbidden.",
+                            )
+                        ).model_dump(),
+                    )
+                    await resp(scope, receive, _send_with_headers)
+                    return
+                await self.app(scope, receive, _send_with_headers)
             finally:
+                sse_gens = state.get("_sse_stream_generators") if isinstance(state, dict) else None
+                if isinstance(sse_gens, list):
+                    for gen in sse_gens:
+                        if not getattr(gen, "ag_running", False):
+                            aclose_fn = getattr(gen, "aclose", None)
+                            if callable(aclose_fn):
+                                try:
+                                    await aclose_fn()
+                                except Exception:
+                                    logger.debug("http.sse_gen_cleanup_failed", exc_info=True)
                 duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
                 log_fn = logger.debug if path.startswith("/assets/") else logger.info
                 log_fn(

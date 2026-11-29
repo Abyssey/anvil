@@ -247,8 +247,18 @@ export function MessageStream() {
       ? formatWorkingDuration(Math.max(0, liveNowMs - streamingStartedAtMs))
       : null;
 
+  const isPinnedToBottomRef = useRef(true);
+  const prevLastMsgIdRef = useRef(lastMsgId);
+  const hasPersistedMsgRef = useRef(false);
+  hasPersistedMsgRef.current = state.messages.some((m) => !m.id.startsWith("local-"));
+
   const triggerLoadOlder = useCallback(() => {
-    if (!isTopObserverArmedRef.current || !hasMoreRef.current || isLoadingOlderRef.current) {
+    if (
+      !isTopObserverArmedRef.current ||
+      !hasMoreRef.current ||
+      isLoadingOlderRef.current ||
+      !hasPersistedMsgRef.current
+    ) {
       return;
     }
     const el = chatScrollRef.current;
@@ -267,10 +277,23 @@ export function MessageStream() {
     triggerLoadOlder();
   }, [triggerLoadOlder]);
 
+  // Track whether the user is near the bottom so upward reading during streaming is respected.
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      isPinnedToBottomRef.current = dist <= 72;
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [sessionKey, hasContent]);
+
   // Reset and arm the top-sentinel observer only after the session has settled at the bottom.
   useLayoutEffect(() => {
     setIsTopObserverArmed(false);
     pendingScrollRestoreRef.current = null;
+    isPinnedToBottomRef.current = true;
     const el = chatScrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
@@ -285,9 +308,16 @@ export function MessageStream() {
     return () => window.cancelAnimationFrame(rafId);
   }, [sessionKey]);
 
-  // Always follow newly appended messages and streaming assistant responses at the bottom.
+  // Follow newly appended user turns and streaming responses only while pinned to the bottom.
   useLayoutEffect(() => {
-    if (pendingScrollRestoreRef.current) {
+    const lastMsg = state.messages[state.messages.length - 1];
+    if (lastMsgId !== prevLastMsgIdRef.current) {
+      prevLastMsgIdRef.current = lastMsgId;
+      if (lastMsg?.role === "user") {
+        isPinnedToBottomRef.current = true;
+      }
+    }
+    if (pendingScrollRestoreRef.current || !isPinnedToBottomRef.current) {
       return;
     }
     const el = chatScrollRef.current;
@@ -296,7 +326,11 @@ export function MessageStream() {
     }
     el.scrollTop = el.scrollHeight;
     const rafId = window.requestAnimationFrame(() => {
-      if (!pendingScrollRestoreRef.current && chatScrollRef.current) {
+      if (
+        !pendingScrollRestoreRef.current &&
+        isPinnedToBottomRef.current &&
+        chatScrollRef.current
+      ) {
         chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
       }
     });
@@ -304,6 +338,7 @@ export function MessageStream() {
   }, [
     sessionKey,
     lastMsgId,
+    state.messages,
     streamingContentLen,
     streamingThinkingLen,
     streamingToolSig,
@@ -358,6 +393,7 @@ export function MessageStream() {
       {!meta.configured && (
         <Banner
           status="info"
+          collapsible={false}
           title="Configure your LLM endpoint"
           description="Set Endpoint URL, Model ID (e.g. qwen3.8-flash), and API Key in Settings."
           endContent={
@@ -407,7 +443,11 @@ export function MessageStream() {
               if (msg.role === "user") {
                 return (
                   <ChatMessage key={msg.id} sender="user">
-                    <ChatMessageBubble>{msg.content}</ChatMessageBubble>
+                    <ChatMessageBubble>
+                      <Markdown density="compact" plugins={MARKDOWN_PLUGINS}>
+                        {msg.content}
+                      </Markdown>
+                    </ChatMessageBubble>
                   </ChatMessage>
                 );
               }

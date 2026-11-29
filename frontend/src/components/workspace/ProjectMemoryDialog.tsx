@@ -4,10 +4,12 @@ import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
+import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
+import { TrashIcon } from "@heroicons/react/24/outline";
 import { apiClient } from "../../api/client";
 import type { ProjectMemory } from "../../api/types";
 import { useWorkspace } from "../../state/workspaceContext";
@@ -224,6 +226,7 @@ export function ProjectMemoryDialog() {
                   label="Clear Memory"
                   variant="ghost"
                   size="sm"
+                  icon={<Icon icon={TrashIcon} size="sm" />}
                   isDisabled={!projectId || isLoading || (!draft && !memory?.content)}
                   onClick={() => setConfirmClear(true)}
                 />

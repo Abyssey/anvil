@@ -345,6 +345,9 @@ export const workbenchTheme = {
       "variant:destructive": {
         "backgroundColor": "var(--color-error-muted)",
         "color": "var(--color-on-error-muted)"
+      },
+      "base": {
+        "transitionProperty": "transform, opacity, box-shadow"
       }
     },
     "badge": {
@@ -403,7 +406,8 @@ export const workbenchTheme = {
         "--color-text-secondary": "light-dark(#474747, #c6c6c6)"
       },
       "size:sm": {
-        "height": "calc(var(--size-element-sm) - 8px)"
+        "height": "calc(var(--size-element-sm) - 8px)",
+        "minHeight": "24px"
       },
       "size:md": {
         "height": "calc(var(--size-element-md) - 8px)"
@@ -587,6 +591,16 @@ export const workbenchTheme = {
         "height": "20px",
         "borderRadius": "5px",
         "fontVariantNumeric": "tabular-nums"
+      }
+    },
+    "tree-list": {
+      "base": {
+        "--tree-list-indent": "16px"
+      }
+    },
+    "banner": {
+      "base": {
+        "alignItems": "center"
       }
     }
   },

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import posixpath
+from pathlib import Path, PurePosixPath
 
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from deepagents.backends.protocol import (
@@ -38,8 +39,22 @@ def _safe_shell_env() -> dict[str, str]:
     }
 
 
+_MAX_PROJECT_MEMORY_BYTES = 32 * 1024
+
+
+def _has_dotdot_segment(path: str) -> bool:
+    raw = path.strip().replace("\\", "/")
+    return ".." in PurePosixPath(raw).parts
+
+
 def _normalize_virtual_path(path: str) -> str:
-    return "/" + path.strip().lstrip("/")
+    raw = path.strip().replace("\\", "/")
+    if _has_dotdot_segment(raw):
+        return raw
+    norm = posixpath.normpath("/" + raw.lstrip("/"))
+    if norm in {"", ".", "//"}:
+        return "/"
+    return "/" + norm.lstrip("/")
 
 
 def _is_artifacts_path(path: str) -> bool:
@@ -217,6 +232,8 @@ class DynamicRunBackend(CompositeBackend):
         return catalog, composite
 
     def _read_only_write_error(self, file_path: str) -> str | None:
+        if _has_dotdot_segment(file_path):
+            return "Path traversal '..' is not allowed."
         if not self._read_only_workspace or _is_artifacts_path(file_path):
             return None
         if _is_project_memory_path(file_path):
@@ -224,32 +241,52 @@ class DynamicRunBackend(CompositeBackend):
         return "Workspace is read-only in Ask mode."
 
     def ls(self, path: str) -> LsResult:
+        norm = _normalize_virtual_path(path)
         _, comp = self._composite()
-        return comp.ls(path)
+        return comp.ls(norm)
 
     async def als(self, path: str) -> LsResult:
+        norm = _normalize_virtual_path(path)
         _, comp = self._composite()
-        return await comp.als(path)
+        return await comp.als(norm)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        norm = _normalize_virtual_path(file_path)
         _, comp = self._composite()
-        return comp.read(file_path, offset=offset, limit=limit)
+        return comp.read(norm, offset=offset, limit=limit)
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        norm = _normalize_virtual_path(file_path)
         _, comp = self._composite()
-        return await comp.aread(file_path, offset=offset, limit=limit)
+        return await comp.aread(norm, offset=offset, limit=limit)
 
     def write(self, file_path: str, content: str) -> WriteResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return WriteResult(error=err)
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(file_path))
-        return comp.write(file_path, content)
+        if (
+            _is_project_memory_path(norm)
+            and len(content.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
+        ):
+            return WriteResult(
+                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
+            )
+        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
+        return comp.write(norm, content)
 
     async def awrite(self, file_path: str, content: str) -> WriteResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return WriteResult(error=err)
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(file_path))
-        return await comp.awrite(file_path, content)
+        if (
+            _is_project_memory_path(norm)
+            and len(content.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
+        ):
+            return WriteResult(
+                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
+            )
+        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
+        return await comp.awrite(norm, content)
 
     def edit(
         self,
@@ -258,10 +295,18 @@ class DynamicRunBackend(CompositeBackend):
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return EditResult(error=err)
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(file_path))
-        return comp.edit(file_path, old_string, new_string, replace_all=replace_all)
+        if (
+            _is_project_memory_path(norm)
+            and len(new_string.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
+        ):
+            return EditResult(
+                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
+            )
+        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
+        return comp.edit(norm, old_string, new_string, replace_all=replace_all)
 
     async def aedit(
         self,
@@ -270,30 +315,42 @@ class DynamicRunBackend(CompositeBackend):
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return EditResult(error=err)
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(file_path))
-        return await comp.aedit(file_path, old_string, new_string, replace_all=replace_all)
+        if (
+            _is_project_memory_path(norm)
+            and len(new_string.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
+        ):
+            return EditResult(
+                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
+            )
+        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
+        return await comp.aedit(norm, old_string, new_string, replace_all=replace_all)
 
     def delete(self, file_path: str) -> DeleteResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return DeleteResult(error=err)
         _, comp = self._composite()
-        return comp.delete(file_path)
+        return comp.delete(norm)
 
     async def adelete(self, file_path: str) -> DeleteResult:
-        if err := self._read_only_write_error(file_path):
+        norm = _normalize_virtual_path(file_path)
+        if err := self._read_only_write_error(norm):
             return DeleteResult(error=err)
         _, comp = self._composite()
-        return await comp.adelete(file_path)
+        return await comp.adelete(norm)
 
     def glob(self, pattern: str, path: str = "/") -> GlobResult:
+        norm = _normalize_virtual_path(path)
         _, comp = self._composite()
-        return comp.glob(pattern, path=path)
+        return comp.glob(pattern, path=norm)
 
     async def aglob(self, pattern: str, path: str = "/") -> GlobResult:
+        norm = _normalize_virtual_path(path)
         _, comp = self._composite()
-        return await comp.aglob(pattern, path=path)
+        return await comp.aglob(pattern, path=norm)
 
     def grep(
         self,
@@ -301,8 +358,9 @@ class DynamicRunBackend(CompositeBackend):
         path: str | None = None,
         glob: str | None = None,
     ) -> GrepResult:
+        norm = _normalize_virtual_path(path) if path is not None else None
         _, comp = self._composite()
-        return comp.grep(pattern, path=path, glob=glob)
+        return comp.grep(pattern, path=norm, glob=glob)
 
     async def agrep(
         self,
@@ -310,15 +368,17 @@ class DynamicRunBackend(CompositeBackend):
         path: str | None = None,
         glob: str | None = None,
     ) -> GrepResult:
+        norm = _normalize_virtual_path(path) if path is not None else None
         _, comp = self._composite()
-        return await comp.agrep(pattern, path=path, glob=glob)
+        return await comp.agrep(pattern, path=norm, glob=glob)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        normalized_files = [(_normalize_virtual_path(p), content) for p, content in files]
         if self._read_only_workspace:
             blocked: list[FileUploadResponse] = []
             allowed: list[tuple[str, bytes]] = []
-            for p, content in files:
-                if _is_artifacts_path(p):
+            for p, content in normalized_files:
+                if not _has_dotdot_segment(p) and _is_artifacts_path(p):
                     allowed.append((p, content))
                 else:
                     blocked.append(FileUploadResponse(path=p, error="permission_denied"))
@@ -326,16 +386,17 @@ class DynamicRunBackend(CompositeBackend):
                 return blocked
             _, comp = self._composite()
             return blocked + comp.upload_files(allowed)
-        needs_mem = any(_is_project_memory_path(p) for p, _ in files)
+        needs_mem = any(_is_project_memory_path(p) for p, _ in normalized_files)
         _, comp = self._composite(ensure_memory_dir=needs_mem)
-        return comp.upload_files(files)
+        return comp.upload_files(normalized_files)
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        normalized_files = [(_normalize_virtual_path(p), content) for p, content in files]
         if self._read_only_workspace:
             blocked: list[FileUploadResponse] = []
             allowed: list[tuple[str, bytes]] = []
-            for p, content in files:
-                if _is_artifacts_path(p):
+            for p, content in normalized_files:
+                if not _has_dotdot_segment(p) and _is_artifacts_path(p):
                     allowed.append((p, content))
                 else:
                     blocked.append(FileUploadResponse(path=p, error="permission_denied"))
@@ -343,17 +404,19 @@ class DynamicRunBackend(CompositeBackend):
                 return blocked
             _, comp = self._composite()
             return blocked + await comp.aupload_files(allowed)
-        needs_mem = any(_is_project_memory_path(p) for p, _ in files)
+        needs_mem = any(_is_project_memory_path(p) for p, _ in normalized_files)
         _, comp = self._composite(ensure_memory_dir=needs_mem)
-        return await comp.aupload_files(files)
+        return await comp.aupload_files(normalized_files)
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        norm_paths = [_normalize_virtual_path(p) for p in paths]
         _, comp = self._composite()
-        return comp.download_files(paths)
+        return comp.download_files(norm_paths)
 
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        norm_paths = [_normalize_virtual_path(p) for p in paths]
         _, comp = self._composite()
-        return await comp.adownload_files(paths)
+        return await comp.adownload_files(norm_paths)
 
 
 class DynamicGuardedShellBackend(DynamicRunBackend, SandboxBackendProtocol):

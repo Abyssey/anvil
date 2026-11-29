@@ -169,3 +169,40 @@ def test_wire_sse_emits_model_steps_persists_turn_trace_and_exports_ll_markdown(
                 },
             )
             assert gov_resp.status_code == 403
+
+
+def test_workspace_prompt_preview_returns_mode_memory_and_subagent_prompts(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "repo-prompt"
+    _init_git_workspace(workspace)
+    (workspace / "AGENTS.md").write_text(
+        "# Repo Guidelines\nUse strict typing.\n",
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.for_data_dir(tmp_path / ".data-prompt", default_workspace_path=workspace)
+    app = create_app(config=cfg)
+    with TestClient(app) as client:
+        auto_resp = client.get(
+            "/api/workspace/prompt-preview",
+            params={"path": str(workspace), "mode": "auto"},
+        )
+        assert auto_resp.status_code == 200
+        auto_data = auto_resp.json()
+        assert auto_data["mode"] == "auto"
+        assert "Auto mode" in auto_data["assembled_system_prompt"]
+        assert str(workspace) in auto_data["assembled_system_prompt"]
+        assert "Repo Guidelines" in auto_data["repo_agents_md"]
+        assert "<agent_memory>" in auto_data["memory_template"]
+        assert sorted(auto_data["subagent_prompts"].keys()) == ["explorer", "reviewer"]
+
+        ask_resp = client.get(
+            "/api/workspace/prompt-preview",
+            params={"path": str(workspace), "mode": "ask"},
+        )
+        assert ask_resp.status_code == 200
+        ask_data = ask_resp.json()
+        assert ask_data["mode"] == "ask"
+        assert "Ask mode" in ask_data["assembled_system_prompt"]
+        assert list(ask_data["subagent_prompts"].keys()) == ["explorer"]

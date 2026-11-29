@@ -16,6 +16,7 @@
     "@probelabs/maid": "^0.0.29",
     "@stylexjs/stylex": "^0.19.2",
     "dompurify": "^3.5.0",
+    "eventsource-parser": "^3.1.1",
     "pele": "^1.13.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

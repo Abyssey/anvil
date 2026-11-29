@@ -75,6 +75,22 @@ def _resolve_confined(root: Path, rel_path: str) -> Path:
     return target
 
 
+def _resolve_lexical_confined(root: Path, rel_path: str) -> tuple[Path, str]:
+    clean = rel_path.strip().replace("\\", "/").lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        raise PathEscapeError(rel_path)
+    lexical = root / clean
+    parent_resolved = lexical.parent.resolve()
+    try:
+        parent_resolved.relative_to(root)
+    except ValueError as exc:
+        raise PathEscapeError(rel_path) from exc
+    final_lexical = parent_resolved / lexical.name
+    if final_lexical == root:
+        raise PathEscapeError(rel_path)
+    return final_lexical, final_lexical.relative_to(root).as_posix()
+
+
 @dataclass
 class CheckpointCapture:
     """In-flight pre-turn snapshot capture bound on RunCatalog for one agent run."""
@@ -85,6 +101,8 @@ class CheckpointCapture:
     _baseline_hashes: dict[str, tuple[str, int]] = field(default_factory=dict)
     _baseline_stats: dict[str, FileStatStamp] = field(default_factory=dict)
     _baseline_started_ns: int = 0
+    _skipped_existing: set[str] = field(default_factory=set)
+    _scan_truncated: bool = False
     _extra_pre_write: dict[str, BaselineEntry] = field(default_factory=dict)
     _captured: bool = False
     _finalized: bool = False
@@ -94,14 +112,16 @@ class CheckpointCapture:
     async def capture_baseline(self) -> None:
         if self._captured:
             return
-        hashes, stats, started_ns = await asyncio.to_thread(
-            self.store.scan_baseline_with_stats,
+        hashes, stats, started_ns, skipped, truncated = await asyncio.to_thread(
+            self.store.scan_baseline_full,
             self.session_id,
             self.workspace_path,
         )
         self._baseline_hashes = hashes
         self._baseline_stats = stats
         self._baseline_started_ns = started_ns
+        self._skipped_existing = skipped
+        self._scan_truncated = truncated
         self._captured = True
 
     async def snapshot_before_write(self, virtual_or_rel_path: str) -> None:
@@ -133,6 +153,9 @@ class CheckpointCapture:
             self._extra_pre_write,
             self._baseline_stats,
             self._baseline_started_ns,
+            self._skipped_existing,
+            self._scan_truncated,
+            not self._captured,
         )
         self.checkpoint_id = cid
         self.changed_files = changed
@@ -146,6 +169,8 @@ class CheckpointCapture:
         self._baseline_hashes = {}
         self._baseline_stats = {}
         self._baseline_started_ns = 0
+        self._skipped_existing = set()
+        self._scan_truncated = False
         self._extra_pre_write = {}
         self._captured = False
         self._finalized = False
@@ -226,18 +251,19 @@ class TurnCheckpointStore:
             mode=stat.S_IMODE(st.st_mode),
         )
 
-    def scan_baseline_with_stats(
+    def scan_baseline_full(
         self,
         session_id: str,
         workspace_path: Path,
-    ) -> tuple[dict[str, tuple[str, int]], dict[str, FileStatStamp], int]:
+    ) -> tuple[dict[str, tuple[str, int]], dict[str, FileStatStamp], int, set[str], bool]:
         started_ns = time.time_ns()
         root = workspace_path.resolve()
         if not root.is_dir():
-            return {}, {}, started_ns
+            return {}, {}, started_ns, set(), False
         blobs_dir = self.session_dir(session_id) / "blobs"
         manifest: dict[str, tuple[str, int]] = {}
         stats: dict[str, FileStatStamp] = {}
+        skipped_existing: set[str] = set()
         scanned = 0
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -249,6 +275,8 @@ class TurnCheckpointStore:
             for fname in sorted(filenames):
                 if fname in _IGNORED_NAMES:
                     continue
+                full = Path(dirpath) / fname
+                rel = full.relative_to(root).as_posix()
                 if scanned >= _MAX_SCANNED_FILES:
                     logger.warning(
                         "checkpoint.scan_limit_reached",
@@ -258,22 +286,32 @@ class TurnCheckpointStore:
                             "limit": _MAX_SCANNED_FILES,
                         },
                     )
-                    return manifest, stats, started_ns
-                full = Path(dirpath) / fname
+                    return manifest, stats, started_ns, skipped_existing, True
                 if full.is_symlink():
+                    skipped_existing.add(rel)
                     continue
                 try:
                     st = full.stat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SNAPSHOT_FILE_BYTES:
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size > _MAX_SNAPSHOT_FILE_BYTES:
+                        skipped_existing.add(rel)
                         continue
                     raw = full.read_bytes()
                 except OSError:
                     continue
-                rel = full.relative_to(root).as_posix()
                 digest = self._write_blob(blobs_dir, raw)
                 manifest[rel] = (digest, stat.S_IMODE(st.st_mode))
                 stats[rel] = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
                 scanned += 1
+        return manifest, stats, started_ns, skipped_existing, False
+
+    def scan_baseline_with_stats(
+        self,
+        session_id: str,
+        workspace_path: Path,
+    ) -> tuple[dict[str, tuple[str, int]], dict[str, FileStatStamp], int]:
+        manifest, stats, started_ns, _, _ = self.scan_baseline_full(session_id, workspace_path)
         return manifest, stats, started_ns
 
     def scan_and_store_blobs(
@@ -360,18 +398,32 @@ class TurnCheckpointStore:
         extra_pre_write: dict[str, BaselineEntry],
         baseline_stats: dict[str, FileStatStamp] | None = None,
         baseline_started_ns: int = 0,
+        skipped_existing: set[str] | None = None,
+        scan_truncated: bool = False,
+        only_extra_keys: bool = False,
     ) -> tuple[str | None, list[str]]:
         root = workspace_path.resolve()
-        current_hashes = self._scan_hashes_only(
-            root,
-            session_id=session_id,
-            baseline_hashes=baseline_hashes,
-            baseline_stats=baseline_stats,
-            baseline_started_ns=baseline_started_ns,
+        current_hashes = (
+            {}
+            if only_extra_keys
+            else self._scan_hashes_only(
+                root,
+                session_id=session_id,
+                baseline_hashes=baseline_hashes,
+                baseline_stats=baseline_stats,
+                baseline_started_ns=baseline_started_ns,
+            )
         )
+        known_skipped = skipped_existing or set()
 
-        candidate_paths = set(baseline_hashes.keys()) | set(current_hashes.keys()) | set(
-            extra_pre_write.keys()
+        candidate_paths = (
+            set(extra_pre_write.keys())
+            if only_extra_keys
+            else (
+                set(baseline_hashes.keys())
+                | set(current_hashes.keys())
+                | set(extra_pre_write.keys())
+            )
         )
         baseline_files: dict[str, BaselineEntry] = {}
 
@@ -398,9 +450,18 @@ class TurnCheckpointStore:
                     if cur_sha != old_sha:
                         baseline_files[rel] = entry
                 else:
-                    if target.exists():
+                    if target.exists() or target.is_symlink():
                         baseline_files[rel] = BaselineEntry(existed=False)
             else:
+                if rel in known_skipped:
+                    continue
+                if scan_truncated and baseline_started_ns > 0:
+                    try:
+                        st = (root / rel).lstat()
+                        if st.st_mtime_ns < baseline_started_ns:
+                            continue
+                    except OSError:
+                        continue
                 # Newly created in workspace during this turn
                 if rel in current_hashes:
                     baseline_files[rel] = BaselineEntry(existed=False)
@@ -451,8 +512,9 @@ class TurnCheckpointStore:
         sdir = self.session_dir(session_id)
         turns_dir = sdir / "turns"
         blobs_dir = sdir / "blobs"
-        restored_paths: set[str] = set()
 
+        loaded_manifests: list[tuple[Path, dict[str, BaselineEntry]]] = []
+        # Phase 1: pre-verify all manifests and SHA-256 blobs before mutating any file
         for cid in checkpoint_ids_newest_first:
             safe_cid = _validate_safe_id(cid)
             manifest_path = turns_dir / f"{safe_cid}.json"
@@ -460,34 +522,54 @@ class TurnCheckpointStore:
                 continue
             raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             baseline_files = raw_manifest.get("baseline_files") or {}
-
+            validated_entries: dict[str, BaselineEntry] = {}
             for rel_path, entry in baseline_files.items():
                 if not isinstance(rel_path, str) or not isinstance(entry, dict):
                     continue
-                target = _resolve_confined(root, rel_path)
+                _resolve_lexical_confined(root, rel_path)
                 if entry.get("existed"):
                     sha = str(entry.get("sha256") or "")
                     safe_sha = _validate_safe_id(sha)
-                    blob_path = blobs_dir / safe_sha
-                    if not blob_path.is_file():
+                    if not (blobs_dir / safe_sha).is_file():
                         raise DomainError(
                             f"Checkpoint blob missing for '{rel_path}'.",
                             status_code=409,
                             code="CHECKPOINT_BLOB_MISSING",
                         )
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_target = target.parent / f".{target.name}.{uuid.uuid4().hex[:6]}.revert"
+                validated_entries[rel_path] = entry  # type: ignore[assignment]
+            loaded_manifests.append((manifest_path, validated_entries))
+
+        # Phase 2: apply reverse-chronological file restorations without leaf symlink dereference
+        restored_paths: set[str] = set()
+        for _manifest_path, baseline_files in loaded_manifests:
+            for rel_path, entry in baseline_files.items():
+                lexical_target, _ = _resolve_lexical_confined(root, rel_path)
+                if entry.get("existed"):
+                    safe_sha = _validate_safe_id(str(entry.get("sha256") or ""))
+                    blob_path = blobs_dir / safe_sha
+                    lexical_target.parent.mkdir(parents=True, exist_ok=True)
+                    if lexical_target.is_symlink():
+                        lexical_target.unlink(missing_ok=True)
+                    elif lexical_target.is_dir():
+                        shutil.rmtree(lexical_target)
+                    tmp_target = (
+                        lexical_target.parent
+                        / f".{lexical_target.name}.{uuid.uuid4().hex[:6]}.revert"
+                    )
                     tmp_target.write_bytes(blob_path.read_bytes())
                     mode_val = entry.get("mode")
                     if isinstance(mode_val, int) and mode_val > 0:
                         os.chmod(tmp_target, mode_val)
-                    os.replace(tmp_target, target)
+                    os.replace(tmp_target, lexical_target)
                 else:
-                    if target.is_file() or target.is_symlink():
-                        target.unlink()
-                    self._prune_empty_parents(root, target.parent)
+                    if lexical_target.is_symlink() or lexical_target.is_file():
+                        lexical_target.unlink(missing_ok=True)
+                    elif lexical_target.is_dir():
+                        shutil.rmtree(lexical_target, ignore_errors=True)
+                    self._prune_empty_parents(root, lexical_target.parent)
                 restored_paths.add(rel_path)
 
+        for manifest_path, _ in loaded_manifests:
             manifest_path.unlink(missing_ok=True)
 
         return sorted(restored_paths)

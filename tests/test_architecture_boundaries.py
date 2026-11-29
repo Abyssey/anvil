@@ -34,12 +34,13 @@ def _top_level(module_name: str) -> str:
     return module_name.split(".", 1)[0]
 
 
-def _assert_stdlib_only(py_file: Path) -> None:
+def _assert_stdlib_only(py_file: Path, *, extra: frozenset[str] = frozenset()) -> None:
     if not py_file.exists():
         return
+    allowed = STDLIB_MODULES | extra
     imports = _extract_imports(py_file)
-    non_stdlib = sorted(m for m in imports if _top_level(m) not in STDLIB_MODULES)
-    assert not non_stdlib, f"{py_file} must import stdlib only; found: {non_stdlib}"
+    non_stdlib = sorted(m for m in imports if _top_level(m) not in allowed)
+    assert not non_stdlib, f"{py_file} must import allowed modules only; found: {non_stdlib}"
 
 
 def _assert_stdlib_or_pydantic(py_file: Path) -> None:
@@ -57,8 +58,14 @@ def _has_prefix(module_name: str, prefixes: tuple[str, ...]) -> bool:
 
 def test_pure_stdlib_domain_modules() -> None:
     _assert_stdlib_only(BACKEND_APP / "domains" / "agent" / "cjk_guard.py")
-    _assert_stdlib_only(BACKEND_APP / "domains" / "agent" / "shell_guard.py")
-    _assert_stdlib_only(BACKEND_APP / "domains" / "artifacts" / "walkthrough_diff.py")
+    _assert_stdlib_only(
+        BACKEND_APP / "domains" / "agent" / "shell_guard.py",
+        extra=frozenset({"tree_sitter", "tree_sitter_bash"}),
+    )
+    _assert_stdlib_only(
+        BACKEND_APP / "domains" / "artifacts" / "walkthrough_diff.py",
+        extra=frozenset({"unidiff"}),
+    )
     _assert_stdlib_only(BACKEND_APP / "shared" / "logging.py")
 
 

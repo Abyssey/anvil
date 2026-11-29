@@ -21,6 +21,7 @@ from backend.app.domains.skills.entities import (
     SkillScope,
 )
 from backend.app.domains.skills.frontmatter import (
+    MAX_SKILL_FILE_SIZE,
     parse_skill_frontmatter,
     validate_skill_name,
 )
@@ -75,9 +76,11 @@ def _read_installed_entry(
     if skill_dir.is_symlink() or not skill_dir.is_dir():
         return None
     skill_md_path = skill_dir / "SKILL.md"
-    if not skill_md_path.is_file():
+    if skill_md_path.is_symlink() or not skill_md_path.is_file():
         return None
     try:
+        if skill_md_path.stat().st_size > MAX_SKILL_FILE_SIZE:
+            return None
         raw_text = skill_md_path.read_text(encoding="utf-8")
         parsed = parse_skill_frontmatter(raw_text, strict_name=False)
     except (OSError, ValueError) as exc:

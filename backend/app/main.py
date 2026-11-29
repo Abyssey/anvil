@@ -23,7 +23,11 @@ from backend.app.domains.skills.router import router as skills_router
 from backend.app.domains.skills.store import SkillStore
 from backend.app.shared.config import APP_NAME, AppConfig
 from backend.app.shared.dependencies import AppContainer
-from backend.app.shared.http import RequestLoggingMiddleware, register_exception_handlers
+from backend.app.shared.http import (
+    RequestLoggingMiddleware,
+    attach_security_middlewares,
+    register_exception_handlers,
+)
 from backend.app.shared.logging import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,7 @@ def create_app(
                 app_config.sqlite_path,
                 journal_mode=app_config.sqlite_journal_mode,
             )
+            await session_repo.open()
             await session_repo.initialize()
             artifact_store = ArtifactStore(app_config.artifacts_root)
             workspace_inspector = WorkspaceInspector()
@@ -105,6 +110,7 @@ def create_app(
             try:
                 yield
             finally:
+                await session_repo.close()
                 await resolved_model_factory.aclose()
                 logger.info("app.shutdown", extra={"event": "app.shutdown"})
 
@@ -113,6 +119,7 @@ def create_app(
         version=APP_VERSION,
         lifespan=lifespan,
     )
+    attach_security_middlewares(fastapi_app)
     fastapi_app.add_middleware(RequestLoggingMiddleware)
     register_exception_handlers(fastapi_app)
     fastapi_app.include_router(projects_router)

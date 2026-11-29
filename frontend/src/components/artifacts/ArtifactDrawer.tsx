@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Collapsible } from "@astryxdesign/core/Collapsible";
@@ -16,6 +16,9 @@ import { MARKDOWN_PLUGINS } from "../markdown/markdownPlugins";
 
 export function ArtifactDrawer() {
   const { state, actions } = useWorkspace();
+  const planPanelId = useId();
+  const taskPanelId = useId();
+  const walkthroughPanelId = useId();
   const [feedback, setFeedback] = useState("");
   const [saveRelPath, setSaveRelPath] = useState("docs/ONBOARDING.md");
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -41,17 +44,25 @@ export function ArtifactDrawer() {
     }
   };
 
+  const activePanelId =
+    state.activeArtifactTab === "implementation_plan"
+      ? planPanelId
+      : state.activeArtifactTab === "task"
+        ? taskPanelId
+        : walkthroughPanelId;
+
   return (
     <VStack gap={3} padding={3}>
       <TabList
+        role="tablist"
         value={state.activeArtifactTab}
         onChange={(val) => actions.setActiveArtifactTab(val as ArtifactKind)}
         size="sm"
         hasDivider
       >
-        <Tab value="implementation_plan" label="Plan" />
-        <Tab value="task" label="Tasks" />
-        <Tab value="walkthrough" label="Walkthrough" />
+        <Tab value="implementation_plan" panelId={planPanelId} label="Plan" />
+        <Tab value="task" panelId={taskPanelId} label="Tasks" />
+        <Tab value="walkthrough" panelId={walkthroughPanelId} label="Walkthrough" />
       </TabList>
 
       {pendingPlanReview && (
@@ -101,75 +112,77 @@ export function ArtifactDrawer() {
         </Banner>
       )}
 
-      <Section variant="transparent" padding={2}>
-        {activeDoc ? (
-          <VStack gap={4}>
-            <Markdown density="compact" plugins={MARKDOWN_PLUGINS}>
-              {activeDoc.content}
-            </Markdown>
+      <VStack id={activePanelId} role="tabpanel">
+        <Section variant="transparent" padding={2}>
+          {activeDoc ? (
+            <VStack gap={4}>
+              <Markdown density="compact" plugins={MARKDOWN_PLUGINS}>
+                {activeDoc.content}
+              </Markdown>
 
-            {state.activeArtifactTab === "walkthrough" && chunks.length > 0 && (
-              <VStack gap={2}>
-                <Heading level={4}>Walkthrough Chunks</Heading>
-                <List density="compact" hasDividers>
-                  {chunks.map((chunk) => (
-                    <ListItem
-                      key={chunk.id}
-                      label={chunk.title}
-                      description={chunk.explanation}
-                      endContent={
-                        <HStack gap={1} wrap="wrap">
-                          {chunk.file_hunks.map((fh) => (
-                            <Button
-                              key={fh.path}
-                              label={`${fh.path} (${fh.hunks.join(", ")})`}
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => void actions.jumpToDiffHunk(fh.path, fh.hunks[0])}
-                            />
-                          ))}
-                        </HStack>
-                      }
-                    />
-                  ))}
-                </List>
-              </VStack>
-            )}
+              {state.activeArtifactTab === "walkthrough" && chunks.length > 0 && (
+                <VStack gap={2}>
+                  <Heading level={4}>Walkthrough Chunks</Heading>
+                  <List density="compact" hasDividers>
+                    {chunks.map((chunk) => (
+                      <ListItem
+                        key={chunk.id}
+                        label={chunk.title}
+                        description={chunk.explanation}
+                        endContent={
+                          <HStack gap={1} wrap="wrap">
+                            {chunk.file_hunks.map((fh) => (
+                              <Button
+                                key={fh.path}
+                                label={`${fh.path} (${fh.hunks.join(", ")})`}
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => void actions.jumpToDiffHunk(fh.path, fh.hunks[0])}
+                              />
+                            ))}
+                          </HStack>
+                        }
+                      />
+                    ))}
+                  </List>
+                </VStack>
+              )}
 
-            <Collapsible
-              defaultIsOpen={false}
-              trigger={<Text type="label">Save to Workspace</Text>}
-            >
-              <VStack gap={2} paddingBlockStart={2}>
-                <TextInput
-                  label="Target workspace path"
-                  width="100%"
-                  value={saveRelPath}
-                  onChange={setSaveRelPath}
-                  placeholder="docs/ONBOARDING.md"
-                />
-                <HStack hAlign="start">
-                  <Button
-                    label="Save File"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void handleSave()}
+              <Collapsible
+                defaultIsOpen={false}
+                trigger={<Text type="label">Save to Workspace</Text>}
+              >
+                <VStack gap={2} paddingBlockStart={2}>
+                  <TextInput
+                    label="Target workspace path"
+                    width="100%"
+                    value={saveRelPath}
+                    onChange={setSaveRelPath}
+                    placeholder="docs/ONBOARDING.md"
                   />
-                </HStack>
-                {saveMessage && (
-                  <Text type="supporting" color="secondary">
-                    {saveMessage}
-                  </Text>
-                )}
-              </VStack>
-            </Collapsible>
-          </VStack>
-        ) : (
-          <Text color="secondary">
-            No {state.activeArtifactTab.replace("_", " ")} generated yet for this session.
-          </Text>
-        )}
-      </Section>
+                  <HStack hAlign="start">
+                    <Button
+                      label="Save File"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleSave()}
+                    />
+                  </HStack>
+                  {saveMessage && (
+                    <Text type="supporting" color="secondary">
+                      {saveMessage}
+                    </Text>
+                  )}
+                </VStack>
+              </Collapsible>
+            </VStack>
+          ) : (
+            <Text color="secondary">
+              No {state.activeArtifactTab.replace("_", " ")} generated yet for this session.
+            </Text>
+          )}
+        </Section>
+      </VStack>
     </VStack>
   );
 }

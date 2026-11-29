@@ -255,7 +255,16 @@ class _StreamChunkReader(io.RawIOBase):
         if needed == 0:
             return 0
         while not self._buf and not self._eof:
-            item = self._queue.get()
+            if self._stop_event.is_set() and self._queue.empty():
+                self._eof = True
+                break
+            try:
+                item = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    self._eof = True
+                    break
+                continue
             if item is None:
                 self._eof = True
                 break
@@ -279,6 +288,10 @@ class _StreamChunkReader(io.RawIOBase):
         super().close()
 
 
+MAX_TOTAL_BUFFERED_BYTES = 32 * 1024 * 1024  # 32 MiB global in-memory extraction cap
+MAX_ARCHIVE_MEMBERS = 10_000
+
+
 def _is_potentially_relevant_path(
     p: PurePosixPath,
     *,
@@ -291,7 +304,7 @@ def _is_potentially_relevant_path(
         return True
     if norm_target is not None:
         return any(_normalize_slug(seg) == norm_target for seg in ancestors)
-    return True
+    return False
 
 
 def extract_skill_from_tar_stream(
@@ -313,10 +326,21 @@ def extract_skill_from_tar_stream(
     parsed_candidates: list[tuple[str, str, str, str | None, str | None, str]] = []
     early_match_dir: str | None = None
     non_priority_bytes = 0
+    total_buffered_bytes = 0
+    member_count = 0
 
     try:
         with tarfile.open(fileobj=fileobj, mode="r|gz") as tf:
             for member in tf:
+                member_count += 1
+                if member_count > MAX_ARCHIVE_MEMBERS:
+                    if stop_event is not None:
+                        stop_event.set()
+                    raise DomainError(
+                        f"Skill archive exceeds maximum of {MAX_ARCHIVE_MEMBERS} entries.",
+                        status_code=413,
+                        code="SKILL_TOO_LARGE",
+                    )
                 parts = _safe_tar_parts(member.name)
                 if not parts:
                     continue
@@ -406,6 +430,15 @@ def extract_skill_from_tar_stream(
                     buffered_entries[rel_path] = _BufferedEntry(size=len(data), data=None)
                     continue
 
+                total_buffered_bytes += len(data)
+                if total_buffered_bytes > MAX_TOTAL_BUFFERED_BYTES:
+                    if stop_event is not None:
+                        stop_event.set()
+                    raise DomainError(
+                        f"Extracted archive content exceeds {MAX_TOTAL_BUFFERED_BYTES} bytes cap.",
+                        status_code=413,
+                        code="SKILL_TOO_LARGE",
+                    )
                 if not is_priority:
                     non_priority_bytes += len(data)
                 buffered_entries[rel_path] = _BufferedEntry(size=len(data), data=data)
@@ -636,25 +669,33 @@ class SkillsShClient:
     ) -> None:
         env_skills = os.environ.get("SKILLS_SH_BASE_URL", "").strip()
         env_codeload = os.environ.get("SKILLS_CODELOAD_BASE_URL", "").strip()
+        env_verify = os.environ.get("SKILLS_VERIFY_SSL", "").strip().lower()
         resolved_skills = skills_sh_base_url or env_skills or SKILLS_SH_BASE_URL
         resolved_codeload = codeload_base_url or env_codeload or CODELOAD_BASE_URL
         self._skills_sh_base_url = resolved_skills.rstrip("/")
         self._codeload_base_url = resolved_codeload.rstrip("/")
         self._allow_scheme_fallback = skills_sh_base_url is None and not env_skills
-        self._verify_ssl = verify_ssl
+        self._verify_ssl = (
+            True if env_verify in {"1", "true", "yes"} else verify_ssl
+        )
         self._timeout = timeout
         self._transport = transport
 
     def _new_client(self, *, archive_stream: bool = False) -> httpx.AsyncClient:
         effective_timeout: float | httpx.Timeout = (
             httpx.Timeout(
-                connect=self._timeout,
+                connect=min(self._timeout, 10.0),
                 read=max(self._timeout, 60.0),
                 write=10.0,
                 pool=10.0,
             )
             if archive_stream
-            else self._timeout
+            else httpx.Timeout(
+                connect=min(self._timeout, 5.0),
+                read=self._timeout,
+                write=10.0,
+                pool=10.0,
+            )
         )
         return httpx.AsyncClient(
             trust_env=False,
@@ -733,7 +774,14 @@ class SkillsShClient:
                 code="SKILLS_REGISTRY_ERROR",
             )
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise DomainError(
+                "Invalid non-JSON response received from skills.sh catalog.",
+                status_code=502,
+                code="SKILLS_REGISTRY_ERROR",
+            ) from exc
         if not isinstance(data, Mapping):
             raise DomainError(
                 "Unexpected skills.sh catalog response format.",
@@ -807,7 +855,14 @@ class SkillsShClient:
                 code="SKILLS_REGISTRY_ERROR",
             )
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise DomainError(
+                "Invalid non-JSON response received from skills.sh catalog.",
+                status_code=502,
+                code="SKILLS_REGISTRY_ERROR",
+            ) from exc
         raw_skills = data.get("skills") if isinstance(data, Mapping) else None
         results: list[RemoteSkillSummary] = []
         if isinstance(raw_skills, list):
@@ -912,6 +967,7 @@ class SkillsShClient:
                             raise err
                         if not await _enqueue(chunk):
                             break
+                    await _enqueue(None)
                 except BaseException as stream_exc:
                     if not worker_fut.done():
                         stop_event.set()
@@ -919,13 +975,13 @@ class SkillsShClient:
                             chunk_queue.get_nowait()
                         with contextlib.suppress(queue.Full):
                             chunk_queue.put_nowait(stream_exc)
+                    await asyncio.gather(worker_fut, return_exceptions=True)
                     raise
                 finally:
                     if not worker_fut.done():
-                        try:
+                        stop_event.set()
+                        with contextlib.suppress(queue.Full):
                             chunk_queue.put_nowait(None)
-                        except queue.Full:
-                            stop_event.set()
 
                 return await worker_fut
         except DomainError:

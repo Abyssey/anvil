@@ -8,7 +8,14 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from backend.app.domains.agent.git_utils import run_git
+from backend.app.domains.agent.middleware.memory import PROJECT_MEMORY_SYSTEM_PROMPT
+from backend.app.domains.agent.middleware.run_prompt import (
+    BASE_AGENT_GUIDANCE,
+    MODE_PROMPTS,
+    build_assembled_system_prompt,
+)
 from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.subagents import SUBAGENT_PROMPTS
 from backend.app.domains.artifacts.entities import DiffHunk, FileDiff
 from backend.app.domains.artifacts.walkthrough_diff import parse_unified_diff
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
@@ -61,6 +68,17 @@ class DirectoryBrowseResponse(BaseModel):
     is_git_repo: bool = False
     branch: str = ""
     directories: list[DirectoryEntry] = Field(default_factory=list)
+
+
+class PromptPreviewResponse(BaseModel):
+    workspace_path: str
+    mode: str
+    base_guidance: str
+    mode_prompt: str
+    assembled_system_prompt: str
+    repo_agents_md: str = ""
+    memory_template: str
+    subagent_prompts: dict[str, str] = Field(default_factory=dict)
 
 
 class WorkspaceInspector:
@@ -146,22 +164,39 @@ class WorkspaceInspector:
     ) -> str:
         """Write a secret-scrubbed Markdown trace report safely inside `workspace_path`."""
         root = self._resolve_root(workspace_path)
-        clean_rel = rel_path.strip().lstrip("/")
+        clean_rel = rel_path.strip().replace("\\", "/").lstrip("/")
+        if ".." in Path(clean_rel).parts:
+            raise PathEscapeError(rel_path)
         if not clean_rel or not clean_rel.lower().endswith(".md"):
             raise DomainError(
                 "Trace report path must be a relative '.md' file inside the workspace.",
                 status_code=400,
                 code="INVALID_REPORT_PATH",
             )
-        target = self._resolve_inside(root, clean_rel)
-        if target == root or target.is_dir():
+        lexical_target = root / clean_rel
+        cur = lexical_target
+        while cur != root and root in cur.parents:
+            if cur.is_symlink():
+                raise PathEscapeError(rel_path)
+            cur = cur.parent
+
+        target = lexical_target.resolve()
+        try:
+            norm_rel = target.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise PathEscapeError(rel_path) from exc
+
+        if target == root or target.is_dir() or not norm_rel.lower().endswith(".md"):
             raise DomainError(
                 "Trace report path must point to a Markdown file, not a directory.",
                 status_code=400,
                 code="INVALID_REPORT_PATH",
             )
-        norm_rel = target.relative_to(root).as_posix()
-        if ShellGuard.is_verifier_rule_path(norm_rel):
+        if (
+            norm_rel == ".git"
+            or norm_rel.startswith(".git/")
+            or ShellGuard.is_verifier_rule_path(norm_rel)
+        ):
             raise DomainError(
                 f"Overwriting governance or check file '{norm_rel}' is forbidden.",
                 status_code=403,
@@ -170,8 +205,17 @@ class WorkspaceInspector:
         scrubbed = ShellGuard().scrub_output(content)
 
         def _write_report() -> None:
+            import os
+            import uuid
+
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(scrubbed, encoding="utf-8")
+            tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp_path.write_text(scrubbed, encoding="utf-8")
+                os.replace(tmp_path, target)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
 
         await asyncio.to_thread(_write_report)
         return str(target)
@@ -218,12 +262,20 @@ class WorkspaceInspector:
     async def read_file(self, workspace_path: str, rel_path: str) -> FilePreview:
         root = self._resolve_root(workspace_path)
         target = self._resolve_inside(root, rel_path)
-        if not target.is_file():
+
+        def _read_bounded() -> tuple[bytes, int] | None:
+            if not target.is_file():
+                return None
+            size = target.stat().st_size
+            with target.open("rb") as fh:
+                sample = fh.read(_MAX_FILE_PREVIEW_BYTES)
+            return sample, size
+
+        loaded = await asyncio.to_thread(_read_bounded)
+        if loaded is None:
             raise InvalidWorkspaceError(rel_path, reason="File not found")
-        raw = await asyncio.to_thread(target.read_bytes)
-        size = len(raw)
+        sample, size = loaded
         truncated = size > _MAX_FILE_PREVIEW_BYTES
-        sample = raw[:_MAX_FILE_PREVIEW_BYTES]
         if b"\x00" in sample:
             return FilePreview(
                 path=target.relative_to(root).as_posix(),
@@ -277,33 +329,40 @@ class WorkspaceInspector:
         ]
 
         seen_paths = {f.path for f in files}
-        status_raw = await run_git(root, "status", "--porcelain", "-uall")
-        for line in status_raw.splitlines():
-            if not line.startswith("?? "):
-                continue
-            untracked_rel = line[3:].strip()
-            if not untracked_rel or untracked_rel in seen_paths:
-                continue
-            target = (root / untracked_rel).resolve()
-            try:
-                target.relative_to(root)
-            except ValueError:
-                continue
-            if not target.is_file():
-                continue
-            preview = ""
-            if target.is_file():
-                raw = target.read_bytes()[:16_384]
-                if b"\x00" not in raw:
-                    preview = raw.decode("utf-8", errors="replace")
-            files.append(
-                FileDiff(
-                    path=untracked_rel,
-                    status="untracked",
-                    hunks=[],
-                    preview_content=preview,
+        status_raw = await run_git(root, "status", "--porcelain", "-z", "-uall")
+
+        def _collect_untracked() -> list[FileDiff]:
+            extra: list[FileDiff] = []
+            for entry in status_raw.split("\x00"):
+                if not entry.startswith("?? "):
+                    continue
+                untracked_rel = entry[3:]
+                if not untracked_rel or untracked_rel in seen_paths:
+                    continue
+                lexical = root / untracked_rel
+                if lexical.is_symlink():
+                    continue
+                try:
+                    target = lexical.resolve()
+                    target.relative_to(root)
+                    if not target.is_file():
+                        continue
+                    with target.open("rb") as fh:
+                        raw = fh.read(16_384)
+                except (OSError, ValueError):
+                    continue
+                preview = raw.decode("utf-8", errors="replace") if b"\x00" not in raw else ""
+                extra.append(
+                    FileDiff(
+                        path=untracked_rel,
+                        status="untracked",
+                        hunks=[],
+                        preview_content=preview,
+                    )
                 )
-            )
+            return extra
+
+        files.extend(await asyncio.to_thread(_collect_untracked))
 
         return WorkspaceDiffResponse(
             workspace_path=str(root),
@@ -330,39 +389,97 @@ class WorkspaceInspector:
                 code="GIT_REPO_REQUIRED",
             )
 
+        def _lexical_confined(rel_item: str) -> tuple[Path, str]:
+            clean = rel_item.strip().replace("\\", "/").lstrip("/")
+            if not clean or ".." in Path(clean).parts:
+                raise PathEscapeError(rel_item)
+            lexical = root / clean
+            parent_resolved = lexical.parent.resolve()
+            try:
+                parent_resolved.relative_to(root)
+            except ValueError as exc:
+                raise PathEscapeError(rel_item) from exc
+            norm_rel = (parent_resolved / lexical.name).relative_to(root).as_posix()
+            return parent_resolved / lexical.name, norm_rel
+
         if files is not None:
             for rel in files:
-                target = self._resolve_inside(root, rel)
-                if target == root:
-                    raise PathEscapeError(rel)
-                norm_rel = target.relative_to(root).as_posix()
+                lexical_target, norm_rel = _lexical_confined(rel)
                 tracked_probe = await run_git(root, "ls-files", "--error-unmatch", "--", norm_rel)
                 if tracked_probe:
                     await run_git(root, "checkout", "HEAD", "--", norm_rel)
-                else:
-                    if target.is_file() or target.is_symlink():
-                        await asyncio.to_thread(target.unlink)
+                elif lexical_target.is_symlink() or lexical_target.is_file():
+                    await asyncio.to_thread(lexical_target.unlink, True)
         else:
-            status_raw = await run_git(root, "status", "--porcelain", "-uall")
+            status_raw = await run_git(root, "status", "--porcelain", "-z", "-uall")
             untracked: list[Path] = []
             has_tracked = False
-            for line in status_raw.splitlines():
-                if not line.strip() or len(line) < 4:
+            entries = status_raw.split("\x00")
+            idx = 0
+            while idx < len(entries):
+                entry = entries[idx]
+                idx += 1
+                if len(entry) < 4:
                     continue
-                if line.startswith("?? "):
-                    rel_untracked = line[3:].strip()
-                    target = self._resolve_inside(root, rel_untracked)
-                    if target != root:
-                        untracked.append(target)
+                status_code = entry[:2]
+                rel_item = entry[3:]
+                if status_code.startswith(("R", "C")) and idx < len(entries):
+                    idx += 1
+                if status_code == "??":
+                    try:
+                        lexical_target, _ = _lexical_confined(rel_item)
+                        untracked.append(lexical_target)
+                    except PathEscapeError:
+                        continue
                 else:
                     has_tracked = True
             if has_tracked:
                 await run_git(root, "checkout", "HEAD", "--", ".")
-            for target in untracked:
-                if target.is_file() or target.is_symlink():
-                    await asyncio.to_thread(target.unlink)
+            for lexical_target in untracked:
+                if lexical_target.is_symlink() or lexical_target.is_file():
+                    await asyncio.to_thread(lexical_target.unlink, True)
 
         return await self.get_diff(str(root))
+
+    async def inspect_prompt_preview(
+        self,
+        workspace_path: str,
+        mode: str = "ask",
+    ) -> PromptPreviewResponse:
+        """Return effective mode/base/memory/subagent system prompts for Trail inspection."""
+        root = self._resolve_root(workspace_path)
+        raw_mode = (mode or "ask").strip().lower()
+        normalized_mode = raw_mode if raw_mode in MODE_PROMPTS else "ask"
+        guard = ShellGuard()
+
+        def _read_agents_md() -> str:
+            try:
+                target = self._resolve_inside(root, "AGENTS.md")
+            except PathEscapeError:
+                return ""
+            if not target.exists() or not target.is_file():
+                return ""
+            data = target.read_bytes()[:_MAX_FILE_PREVIEW_BYTES]
+            if b"\x00" in data[:4096]:
+                return ""
+            return guard.scrub_output(data.decode("utf-8", errors="replace"))
+
+        repo_agents_md = await asyncio.to_thread(_read_agents_md)
+        active_subagents = (
+            {"explorer": SUBAGENT_PROMPTS["explorer"]}
+            if normalized_mode == "ask"
+            else dict(SUBAGENT_PROMPTS)
+        )
+        return PromptPreviewResponse(
+            workspace_path=str(root),
+            mode=normalized_mode,
+            base_guidance=BASE_AGENT_GUIDANCE,
+            mode_prompt=MODE_PROMPTS[normalized_mode],
+            assembled_system_prompt=build_assembled_system_prompt(normalized_mode, str(root)),
+            repo_agents_md=repo_agents_md,
+            memory_template=PROJECT_MEMORY_SYSTEM_PROMPT,
+            subagent_prompts=active_subagents,
+        )
 
     @staticmethod
     def _resolve_root(workspace_path: str) -> Path:

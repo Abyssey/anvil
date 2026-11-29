@@ -7,7 +7,7 @@ import { Icon } from "@astryxdesign/core/Icon";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
-import { ArrowUturnLeftIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, TrashIcon } from "@heroicons/react/24/outline";
 import type { FileDiff } from "../../api/types";
 import { useWorkspace } from "../../state/workspaceContext";
 import { inferCodeLanguage } from "../../utils/codeLanguage";
@@ -90,12 +90,13 @@ export function DiffDrawer() {
           <Text type="label" weight="semibold">
             {`Working Tree Changes (${files.length})`}
           </Text>
-          <HStack gap={1} vAlign="center">
+          <HStack gap={1.5} vAlign="center">
             {files.length > 0 && (
               <Button
                 label="Discard All"
                 size="sm"
                 variant="ghost"
+                icon={<Icon icon={TrashIcon} size="sm" />}
                 isDisabled={state.isStreaming || isReverting}
                 onClick={() => setConfirmTarget({ scope: "all" })}
               />

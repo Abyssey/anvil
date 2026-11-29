@@ -40,6 +40,7 @@ class AppConfig:
     default_workspace_path: Path
     frontend_dist_dir: Path
     sqlite_journal_mode: SqliteJournalMode = "WAL"
+    max_recursion_limit: int = 120
 
     @classmethod
     def for_data_dir(
@@ -57,6 +58,8 @@ class AppConfig:
         skills_dir = bundled_skills_dir or default_bundled
         dist_dir = frontend_dist_dir or (repo_root / "frontend" / "dist")
         journal_mode = normalize_sqlite_journal_mode(sqlite_journal_mode)
+        raw_rec = os.environ.get("MAX_RECURSION_LIMIT", "").strip()
+        rec_limit = max(20, int(raw_rec)) if raw_rec.isdigit() else 120
         return cls(
             data_dir=resolved_data,
             sqlite_path=resolved_data / "sessions.db",
@@ -65,6 +68,7 @@ class AppConfig:
             default_workspace_path=(default_workspace_path or repo_root).resolve(),
             frontend_dist_dir=dist_dir.resolve(),
             sqlite_journal_mode=journal_mode,
+            max_recursion_limit=rec_limit,
         )
 
     @classmethod

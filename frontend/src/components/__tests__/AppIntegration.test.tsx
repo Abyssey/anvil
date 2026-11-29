@@ -856,7 +856,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     await screen.findByText("Auto-drained turn finished!");
   });
 
-  it("opens Trace drawer from header toolbar, streams live model_step metrics, and exports L&L report", async () => {
+  it("switches to full-stage Trail view, streams live AgentTrail updates from docked composer, and reaches Verified state", async () => {
     window.localStorage.setItem(
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
@@ -891,11 +891,10 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     const enc = new TextEncoder();
     let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
     let storedMessages: Array<Record<string, unknown>> = [];
-    const savedReports: Array<Record<string, unknown>> = [];
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/api/projects") return jsonResponse([project]);
         if (url === "/api/sessions") return jsonResponse([session]);
@@ -906,11 +905,6 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
         }
         if (url.startsWith("/api/workspace/diff")) {
           return jsonResponse({ workspace_path: "/repo", branch: "main", git_head: "abc", files: [] });
-        }
-        if (url === "/api/workspace/trace-report" && init?.method === "POST") {
-          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
-          savedReports.push(parsed);
-          return jsonResponse({ saved_path: "/repo/docs/AGENT_TRACE_LL.md" });
         }
         if (url === "/api/sessions/sess-t/artifacts") {
           return jsonResponse({ artifacts: [], walkthrough_plan: null });
@@ -950,21 +944,18 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       </Theme>,
     );
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Trace" })).toBeInTheDocument();
-    });
+    const trailRadio = await screen.findByRole("radio", { name: "Trail" });
+    fireEvent.click(trailRadio);
 
-    // Open Trace drawer from top header toolbar
-    fireEvent.click(screen.getByRole("button", { name: "Trace" }));
-
+    // Docked composer works directly inside AgentTrailView
     const textbox = screen.getByRole("textbox", { name: "Message input" });
     textbox.textContent = "Inspect main.py";
     fireEvent.input(textbox);
     fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
 
-    // Live model_step & active file touch appear immediately while streaming!
+    // Live model_step & active file touch appear immediately in the AgentTrail stage while streaming!
     await waitFor(() => {
-      expect(screen.getByText("310 in / 60 out tok")).toBeInTheDocument();
+      expect(screen.getAllByText("310 in / 60 out tok").length).toBeGreaterThan(0);
       expect(screen.getByText("backend/app")).toBeInTheDocument();
     });
 
@@ -994,6 +985,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
             duration_ms: 12,
           },
         ],
+        verification_stamp: "passed",
         trace: {
           duration_ms: 140,
           input_tokens: 310,
@@ -1022,16 +1014,9 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       streamCtrl?.close();
     });
 
-    await screen.findByText("Inspected main.py.");
-
-    // Export L&L Markdown report from Trace drawer
-    fireEvent.click(screen.getByRole("tab", { name: /L&L Export/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Save Report" }));
-
     await waitFor(() => {
-      expect(savedReports).toHaveLength(1);
-      expect(savedReports[0].rel_path).toBe("docs/AGENT_TRACE_LL.md");
-      expect(String(savedReports[0].content)).toContain("```mermaid");
+      expect(screen.getAllByText(/Verified/).length).toBeGreaterThan(0);
     });
+    expect(screen.queryByText(/L&L Export/i)).not.toBeInTheDocument();
   });
 });

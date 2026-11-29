@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Awaitable, Callable, Mapping
+from pathlib import PurePosixPath
 from typing import Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -58,8 +60,12 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
             return result
 
         if tool_name in _MUTATING_WORKSPACE_TOOLS:
-            file_path = str(args.get("file_path") or "")
-            normalized_path = "/" + file_path.strip().lstrip("/")
+            file_path = str(args.get("file_path") or "").strip().replace("\\", "/")
+            if ".." in PurePosixPath(file_path).parts:
+                normalized_path = file_path
+            else:
+                norm = posixpath.normpath("/" + file_path.lstrip("/"))
+                normalized_path = "/" if norm in {"", ".", "//"} else ("/" + norm.lstrip("/"))
             is_artifact_write = normalized_path == "/artifacts" or normalized_path.startswith(
                 "/artifacts/"
             )

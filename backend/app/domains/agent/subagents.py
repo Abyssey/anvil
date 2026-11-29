@@ -36,6 +36,11 @@ _REVIEWER_PROMPT = (
     "unless quoting existing repository content."
 )
 
+SUBAGENT_PROMPTS: dict[str, str] = {
+    "explorer": _EXPLORER_PROMPT,
+    "reviewer": _REVIEWER_PROMPT,
+}
+
 
 def build_subagents(
     *,
@@ -43,13 +48,16 @@ def build_subagents(
     model: BaseChatModel,
 ) -> list[SubAgent]:
     """Build mode-appropriate read-only subagent specs with zero HITL conflict."""
-    shared_middleware = [
-        ReadOnlyToolGuardMiddleware(),
-        LanguageGuardMiddleware(),
-        SubdirAgentsReadMiddleware(),
-        ToolErrorMiddleware(),
-        ModelRetryMiddleware(),
-    ]
+
+    def _make_middleware() -> list[object]:
+        return [
+            ReadOnlyToolGuardMiddleware(),
+            LanguageGuardMiddleware(),
+            SubdirAgentsReadMiddleware(stateless_per_call=True),
+            ToolErrorMiddleware(),
+            ModelRetryMiddleware(),
+        ]
+
     subagents: list[SubAgent] = [
         {
             "name": "explorer",
@@ -59,7 +67,7 @@ def build_subagents(
             ),
             "system_prompt": _EXPLORER_PROMPT,
             "model": model,
-            "middleware": list(shared_middleware),
+            "middleware": _make_middleware(),  # type: ignore[typeddict-item]
             "permissions": None,  # type: ignore[typeddict-item]
         }
     ]
@@ -73,7 +81,7 @@ def build_subagents(
                 ),
                 "system_prompt": _REVIEWER_PROMPT,
                 "model": model,
-                "middleware": list(shared_middleware),
+                "middleware": _make_middleware(),  # type: ignore[typeddict-item]
                 "permissions": None,  # type: ignore[typeddict-item]
             }
         )

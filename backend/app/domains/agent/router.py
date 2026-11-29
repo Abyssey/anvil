@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from backend.app.domains.agent.workspace import (
     DirectoryBrowseResponse,
     FilePreview,
+    PromptPreviewResponse,
     TreeNode,
     WorkspaceDiffResponse,
     WorkspaceInfo,
@@ -126,3 +127,12 @@ async def save_workspace_trace_report(
         body.content,
     )
     return {"saved_path": saved_path}
+
+
+@router.get("/prompt-preview")
+async def get_workspace_prompt_preview(
+    path: Annotated[str, Query(min_length=1)],
+    inspector: WorkspaceInspectorDep,
+    mode: Annotated[str, Query()] = "ask",
+) -> PromptPreviewResponse:
+    return await inspector.inspect_prompt_preview(path, mode=mode)

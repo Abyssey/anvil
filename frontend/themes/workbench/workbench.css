@@ -440,6 +440,10 @@
     color: var(--color-on-error-muted);
   }
 
+  .astryx-button {
+    transition-property: transform, opacity, box-shadow;
+  }
+
   .astryx-badge[data-variant="neutral"] {
     background-color: var(--color-background-gray);
     color: var(--color-text-gray);
@@ -506,6 +510,7 @@
 
   .astryx-segmented-control-item[data-size="sm"] {
     height: calc(var(--size-element-sm) - 8px);
+    min-height: 24px;
   }
 
   .astryx-segmented-control-item[data-size="md"] {
@@ -706,6 +711,14 @@
     height: 20px;
     border-radius: 5px;
     font-variant-numeric: tabular-nums;
+  }
+
+  .astryx-tree-list {
+    --tree-list-indent: 16px;
+  }
+
+  .astryx-banner {
+    align-items: center;
   }
 
   .astryx-text[data-color="primary"] { color: var(--color-text-primary); }

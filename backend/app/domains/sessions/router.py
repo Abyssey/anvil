@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterable
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, Field
 
@@ -223,22 +224,37 @@ async def _validate_stream_dep(
     return await service.validate_stream_start(session_id)
 
 
+def _register_request_cleanup(request: Request, stream_gen: object) -> None:
+    aclose_cb = getattr(stream_gen, "aclose", None)
+    if not callable(aclose_cb):
+        return
+    callbacks = getattr(request.state, "_sse_stream_generators", None)
+    if isinstance(callbacks, list):
+        callbacks.append(stream_gen)
+    else:
+        request.state._sse_stream_generators = [stream_gen]
+
+
 @router.post("/{session_id}/messages/stream", response_class=EventSourceResponse)
 async def stream_session_message(
+    request: Request,
     session_id: str,
     body: StreamMessageRequest,
     creds: LLMCredentialsDep,
     service: SessionServiceDep,
     _validated: Annotated[Session, Depends(_validate_stream_dep)],
 ) -> AsyncIterable[ServerSentEvent]:
-    async for ev in service.stream_message(
+    stream_gen = service.stream_message(
         session_id=session_id,
         content=body.content,
         mode=body.mode,
         creds=creds,
         pinned_skills=body.pinned_skills,
-    ):
-        yield ServerSentEvent(event=ev.event, data=ev.data)
+    )
+    _register_request_cleanup(request, stream_gen)
+    async with contextlib.aclosing(stream_gen):
+        async for ev in stream_gen:
+            yield ServerSentEvent(event=ev.event, data=ev.data)
 
 
 async def _validate_resume_dep(
@@ -251,17 +267,21 @@ async def _validate_resume_dep(
 
 @router.post("/{session_id}/resume", response_class=EventSourceResponse)
 async def resume_session_interrupt(
+    request: Request,
     session_id: str,
     body: ResumeInterruptRequest,
     creds: LLMCredentialsDep,
     service: SessionServiceDep,
     _validated: Annotated[Session, Depends(_validate_resume_dep)],
 ) -> AsyncIterable[ServerSentEvent]:
-    async for ev in service.stream_resume(
+    stream_gen = service.stream_resume(
         session_id=session_id,
         decision=body.decision,
         feedback=body.feedback,
         creds=creds,
         answers=body.answers,
-    ):
-        yield ServerSentEvent(event=ev.event, data=ev.data)
+    )
+    _register_request_cleanup(request, stream_gen)
+    async with contextlib.aclosing(stream_gen):
+        async for ev in stream_gen:
+            yield ServerSentEvent(event=ev.event, data=ev.data)

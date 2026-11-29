@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -37,6 +38,14 @@ class SessionRepository(Protocol):
     async def create_session(self, session: Session) -> Session: ...
     async def get_session(self, session_id: str) -> Session: ...
     async def update_session(self, session: Session) -> Session: ...
+    async def update_session_status(
+        self,
+        session_id: str,
+        *,
+        status: SessionStatus,
+        pending_interrupt: PendingInterrupt | None,
+    ) -> None: ...
+
     async def delete_session(self, session_id: str) -> None: ...
     async def append_message(self, message: ChatMessage) -> ChatMessage: ...
     async def list_messages(self, session_id: str) -> list[ChatMessage]: ...
@@ -68,9 +77,29 @@ class SQLiteSessionRepository:
         self._journal_mode = normalize_sqlite_journal_mode(journal_mode)
         self._busy_timeout_ms = max(1_000, busy_timeout_ms)
         self._synchronous = "FULL" if self._journal_mode == "DELETE" else "NORMAL"
+        self._conn: aiosqlite.Connection | None = None
+        self._lock: asyncio.Lock | None = None
+
+    async def open(self) -> None:
+        """Open a persistent SQLite connection for the application lifespan."""
+        if self._conn is not None:
+            return
+        timeout_sec = max(5.0, self._busy_timeout_ms / 1000.0)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(self._db_path, timeout=timeout_sec)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
+        await conn.execute(f"PRAGMA synchronous={self._synchronous};")
+        self._conn = conn
+        self._lock = asyncio.Lock()
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
+        if self._conn is not None and self._lock is not None:
+            async with self._lock:
+                yield self._conn
+            return
         timeout_sec = max(5.0, self._busy_timeout_ms / 1000.0)
         async with aiosqlite.connect(self._db_path, timeout=timeout_sec) as db:
             db.row_factory = aiosqlite.Row
@@ -78,6 +107,13 @@ class SQLiteSessionRepository:
             await db.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
             await db.execute(f"PRAGMA synchronous={self._synchronous};")
             yield db
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            conn = self._conn
+            self._conn = None
+            self._lock = None
+            await conn.close()
 
     async def initialize(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +214,13 @@ class SQLiteSessionRepository:
                 await db.execute(
                     "ALTER TABLE messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_project_updated "
+                "ON sessions(project_id, updated_at DESC);"
+            )
             await db.commit()
 
     async def list_projects(self) -> list[Project]:
@@ -309,6 +352,26 @@ class SQLiteSessionRepository:
             await db.commit()
         return updated
 
+    async def update_session_status(
+        self,
+        session_id: str,
+        *,
+        status: SessionStatus,
+        pending_interrupt: PendingInterrupt | None,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        pending_json = pending_interrupt.model_dump_json() if pending_interrupt else None
+        async with self._connect() as db:
+            await db.execute(
+                """
+                UPDATE sessions
+                SET status = ?, pending_interrupt_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status.value, pending_json, now_iso, session_id),
+            )
+            await db.commit()
+
     async def delete_session(self, session_id: str) -> None:
         async with self._connect() as db:
             cursor = await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -352,12 +415,15 @@ class SQLiteSessionRepository:
         return message
 
     async def list_messages(self, session_id: str) -> list[ChatMessage]:
-        await self.get_session(session_id)
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
-            (session_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
+        async with self._connect() as db:
+            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
+                if await scur.fetchone() is None:
+                    raise SessionNotFoundError(session_id)
+            async with db.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC",
+                (session_id,),
+            ) as cursor:
+                rows = await cursor.fetchall()
         return [self._row_to_message(row) for row in rows]
 
     async def list_messages_page(
@@ -367,11 +433,13 @@ class SQLiteSessionRepository:
         before_id: str | None = None,
         limit: int = 20,
     ) -> tuple[list[ChatMessage], bool]:
-        await self.get_session(session_id)
         async with self._connect() as db:
+            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
+                if await scur.fetchone() is None:
+                    raise SessionNotFoundError(session_id)
             if before_id is not None:
                 async with db.execute(
-                    "SELECT created_at, rowid FROM messages WHERE session_id = ? AND id = ?",
+                    "SELECT rowid FROM messages WHERE session_id = ? AND id = ?",
                     (session_id, before_id),
                 ) as cur:
                     anchor = await cur.fetchone()
@@ -380,18 +448,11 @@ class SQLiteSessionRepository:
                 async with db.execute(
                     """
                     SELECT * FROM messages
-                    WHERE session_id = ?
-                      AND (created_at < ? OR (created_at = ? AND rowid < ?))
-                    ORDER BY created_at DESC, rowid DESC
+                    WHERE session_id = ? AND rowid < ?
+                    ORDER BY rowid DESC
                     LIMIT ?
                     """,
-                    (
-                        session_id,
-                        anchor["created_at"],
-                        anchor["created_at"],
-                        anchor["rowid"],
-                        limit + 1,
-                    ),
+                    (session_id, anchor["rowid"], limit + 1),
                 ) as cursor:
                     rows = await cursor.fetchall()
             else:
@@ -399,7 +460,7 @@ class SQLiteSessionRepository:
                     """
                     SELECT * FROM messages
                     WHERE session_id = ?
-                    ORDER BY created_at DESC, rowid DESC
+                    ORDER BY rowid DESC
                     LIMIT ?
                     """,
                     (session_id, limit + 1),
@@ -415,10 +476,12 @@ class SQLiteSessionRepository:
         session_id: str,
         from_message_id: str,
     ) -> list[ChatMessage]:
-        await self.get_session(session_id)
         async with self._connect() as db:
+            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
+                if await scur.fetchone() is None:
+                    raise SessionNotFoundError(session_id)
             async with db.execute(
-                "SELECT created_at, rowid FROM messages WHERE session_id = ? AND id = ?",
+                "SELECT rowid FROM messages WHERE session_id = ? AND id = ?",
                 (session_id, from_message_id),
             ) as cur:
                 anchor = await cur.fetchone()
@@ -428,28 +491,22 @@ class SQLiteSessionRepository:
                     status_code=404,
                     code="MESSAGE_NOT_FOUND",
                 )
+            anchor_rowid = int(anchor["rowid"])
             async with db.execute(
                 """
                 SELECT * FROM messages
-                WHERE session_id = ?
-                  AND (created_at > ? OR (created_at = ? AND rowid >= ?))
-                ORDER BY created_at ASC, rowid ASC
+                WHERE session_id = ? AND rowid >= ?
+                ORDER BY rowid ASC
                 """,
-                (
-                    session_id,
-                    anchor["created_at"],
-                    anchor["created_at"],
-                    anchor["rowid"],
-                ),
+                (session_id, anchor_rowid),
             ) as cursor:
                 rows = await cursor.fetchall()
 
             deleted = [self._row_to_message(row) for row in rows]
             if deleted:
-                placeholders = ", ".join("?" for _ in deleted)
                 await db.execute(
-                    f"DELETE FROM messages WHERE session_id = ? AND id IN ({placeholders})",
-                    (session_id, *[m.id for m in deleted]),
+                    "DELETE FROM messages WHERE session_id = ? AND rowid >= ?",
+                    (session_id, anchor_rowid),
                 )
                 await db.commit()
         return deleted

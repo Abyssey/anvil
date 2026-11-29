@@ -35,6 +35,102 @@ def _extract_reasoning(obj: object) -> str | None:
     return None
 
 
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def _trailing_prefix_len(text: str, tag: str) -> int:
+    max_k = min(len(text), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if text.endswith(tag[:k]):
+            return k
+    return 0
+
+
+class _ThinkStreamSplitter:
+    """Stateful lookahead splitter separating inline `<think>...</think>` deltas."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+        self._strip_post_close_newline = False
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        if not text:
+            return []
+        if self._strip_post_close_newline:
+            self._strip_post_close_newline = False
+            if text.startswith("\r\n"):
+                text = text[2:]
+            elif text.startswith("\n"):
+                text = text[1:]
+            if not text:
+                return []
+
+        self._buf += text
+        emitted: list[tuple[str, str]] = []
+
+        while self._buf:
+            if not self._in_think:
+                idx = self._buf.find(_THINK_OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        emitted.append(("content", self._buf[:idx]))
+                    after = self._buf[idx + len(_THINK_OPEN) :]
+                    if after.startswith("\r\n"):
+                        after = after[2:]
+                    elif after.startswith("\n"):
+                        after = after[1:]
+                    self._buf = after
+                    self._in_think = True
+                    continue
+                hold = _trailing_prefix_len(self._buf, _THINK_OPEN)
+                safe_len = len(self._buf) - hold
+                if safe_len > 0:
+                    emitted.append(("content", self._buf[:safe_len]))
+                    self._buf = self._buf[safe_len:]
+                break
+            else:
+                idx = self._buf.find(_THINK_CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        emitted.append(("reasoning", self._buf[:idx]))
+                    after = self._buf[idx + len(_THINK_CLOSE) :]
+                    if after.startswith("\r\n"):
+                        after = after[2:]
+                    elif after.startswith("\n"):
+                        after = after[1:]
+                    elif after == "":
+                        self._strip_post_close_newline = True
+                    self._buf = after
+                    self._in_think = False
+                    continue
+                hold = _trailing_prefix_len(self._buf, _THINK_CLOSE)
+                safe_len = len(self._buf) - hold
+                if safe_len > 0:
+                    emitted.append(("reasoning", self._buf[:safe_len]))
+                    self._buf = self._buf[safe_len:]
+                break
+
+        return emitted
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        kind = "reasoning" if self._in_think else "content"
+        return [(kind, rem)]
+
+
+def _split_complete_think_tags(content: str) -> tuple[str, str]:
+    splitter = _ThinkStreamSplitter()
+    parts = splitter.feed(content) + splitter.flush()
+    reasoning = "".join(txt for kind, txt in parts if kind == "reasoning").strip()
+    cleaned = "".join(txt for kind, txt in parts if kind == "content")
+    return cleaned, reasoning
+
+
 class ReasoningChatOpenAI(ChatOpenAI):
     """ChatOpenAI subclass preserving provider delta/message `reasoning_content`."""
 
@@ -60,7 +156,14 @@ class ReasoningChatOpenAI(ChatOpenAI):
 
         rejection_hint = any(
             token in lowered
-            for token in ("unsupported", "not supported", "unrecognized", "extra inputs", "invalid")
+            for token in (
+                "unsupported",
+                "not supported",
+                "unrecognized",
+                "extra inputs",
+                "invalid",
+                "unknown",
+            )
         )
         if rejection_hint and self.temperature is not None and "temperature" in lowered:
             self.temperature = None
@@ -120,6 +223,70 @@ class ReasoningChatOpenAI(ChatOpenAI):
                     raise
         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
+    @staticmethod
+    def _clone_chunk_with_split(
+        base_chunk: ChatGenerationChunk,
+        *,
+        content_text: str,
+        reasoning_text: str | None,
+    ) -> ChatGenerationChunk:
+        msg_copy = base_chunk.message.model_copy(deep=True)
+        msg_copy.content = content_text
+        if reasoning_text:
+            prev_r = msg_copy.additional_kwargs.get("reasoning_content")
+            msg_copy.additional_kwargs["reasoning_content"] = (
+                f"{prev_r}{reasoning_text}"
+                if isinstance(prev_r, str) and prev_r
+                else reasoning_text
+            )
+        return ChatGenerationChunk(
+            message=msg_copy,
+            generation_info=base_chunk.generation_info,
+        )
+
+    async def _stream_with_think_split(
+        self,
+        raw_iter: AsyncIterator[ChatGenerationChunk],
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        splitter = _ThinkStreamSplitter()
+        saw_native_reasoning = False
+        last_template: ChatGenerationChunk | None = None
+
+        async for chunk in raw_iter:
+            last_template = chunk
+            if chunk.message.additional_kwargs.get("reasoning_content"):
+                saw_native_reasoning = True
+            if (
+                saw_native_reasoning
+                or not isinstance(chunk.message.content, str)
+                or not chunk.message.content
+            ):
+                yield chunk
+                continue
+
+            segments = splitter.feed(chunk.message.content)
+            if not segments:
+                yield self._clone_chunk_with_split(chunk, content_text="", reasoning_text=None)
+                continue
+
+            c_text = "".join(t for k, t in segments if k == "content")
+            r_text = "".join(t for k, t in segments if k == "reasoning")
+            yield self._clone_chunk_with_split(
+                chunk,
+                content_text=c_text,
+                reasoning_text=r_text or None,
+            )
+
+        if not saw_native_reasoning and last_template is not None:
+            tail = splitter.flush()
+            if tail:
+                c_tail = "".join(t for k, t in tail if k == "content")
+                r_tail = "".join(t for k, t in tail if k == "reasoning")
+                empty_msg = last_template.message.__class__(content=c_tail)
+                if r_tail:
+                    empty_msg.additional_kwargs["reasoning_content"] = r_tail
+                yield ChatGenerationChunk(message=empty_msg)
+
     async def _astream(
         self,
         messages: list[BaseMessage],
@@ -131,13 +298,16 @@ class ReasoningChatOpenAI(ChatOpenAI):
     ) -> AsyncIterator[ChatGenerationChunk]:
         for _ in range(4):
             emitted = False
+            effective_usage = False if self.stream_usage is False else stream_usage
             try:
-                async for chunk in super()._astream(
-                    messages,
-                    stop=stop,
-                    run_manager=run_manager,
-                    stream_usage=stream_usage,
-                    **kwargs,
+                async for chunk in self._stream_with_think_split(
+                    super()._astream(
+                        messages,
+                        stop=stop,
+                        run_manager=run_manager,
+                        stream_usage=effective_usage,
+                        **kwargs,
+                    )
                 ):
                     emitted = True
                     yield chunk
@@ -145,6 +315,18 @@ class ReasoningChatOpenAI(ChatOpenAI):
             except openai.BadRequestError as exc:
                 if emitted or not self._disable_rejected_params(exc):
                     raise
+
+        effective_usage = False if self.stream_usage is False else stream_usage
+        async for chunk in self._stream_with_think_split(
+            super()._astream(
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                stream_usage=effective_usage,
+                **kwargs,
+            )
+        ):
+            yield chunk
 
     def _convert_chunk_to_generation_chunk(
         self,
@@ -190,6 +372,16 @@ class ReasoningChatOpenAI(ChatOpenAI):
                         result.generations[idx].message.additional_kwargs[
                             "reasoning_content"
                         ] = reasoning
+        for gen in result.generations:
+            if (
+                not gen.message.additional_kwargs.get("reasoning_content")
+                and isinstance(gen.message.content, str)
+                and _THINK_OPEN in gen.message.content
+            ):
+                cleaned_c, extracted_r = _split_complete_think_tags(gen.message.content)
+                gen.message.content = cleaned_c
+                if extracted_r:
+                    gen.message.additional_kwargs["reasoning_content"] = extracted_r
         return result
 
 

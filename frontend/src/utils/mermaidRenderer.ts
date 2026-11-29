@@ -95,9 +95,6 @@ const ASTRYX_PELE_THEME_VARS: ReadonlyArray<readonly [string, string]> = [
   ["--pele-font-mono", "var(--font-family-code)"],
 ];
 
-const EXTERNAL_IMPORT_PATTERN =
-  /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;]*;?/gi;
-
 const SEQUENCE_HEADER_PATTERN =
   /^(?:\s*%%[^\r\n]*\r?\n)*\s*sequenceDiagram\b/;
 
@@ -285,8 +282,13 @@ export function normalizeMermaidSourceForRender(source: string): string {
 function stripExternalStyleImports(svg: string): string {
   return svg.replace(
     /<style\b([^>]*)>([\s\S]*?)<\/style>/gi,
-    (_match, attrs: string, cssBody: string) =>
-      `<style${attrs}>${cssBody.replace(EXTERNAL_IMPORT_PATTERN, "")}</style>`,
+    (_match, attrs: string, cssBody: string) => {
+      const withoutComments = cssBody.replace(/\/\*[\s\S]*?\*\//g, " ");
+      const withoutImports = withoutComments
+        .replace(/@import\b[^;{}]*;?/gi, "")
+        .replace(/url\(\s*(?:['"]?(?!#)[^)'"]+['"]?)\s*\)/gi, "none");
+      return `<style${attrs}>${withoutImports}</style>`;
+    },
   );
 }
 
@@ -369,9 +371,25 @@ export function sanitizeMermaidSvgToFragment(
   const cleaned = stripExternalStyleImports(svg);
   const fragment = DOMPurify.sanitize(cleaned, {
     USE_PROFILES: { svg: true, svgFilters: true },
-    FORBID_TAGS: ["foreignObject", "script", "iframe", "object", "embed"],
+    FORBID_TAGS: ["foreignObject", "script", "iframe", "object", "embed", "image", "feImage"],
     RETURN_DOM_FRAGMENT: true,
   });
+
+  for (const anchor of Array.from(fragment.querySelectorAll("a"))) {
+    const rawHref = (
+      anchor.getAttribute("href") ??
+      anchor.getAttribute("xlink:href") ??
+      ""
+    ).trim();
+    anchor.removeAttribute("xlink:href");
+    if (/^https?:\/\//i.test(rawHref)) {
+      anchor.setAttribute("href", rawHref);
+      anchor.setAttribute("target", "_blank");
+      anchor.setAttribute("rel", "noopener noreferrer");
+    } else if (!rawHref.startsWith("#")) {
+      anchor.removeAttribute("href");
+    }
+  }
 
   const svgElement = fragment.querySelector("svg");
   if (svgElement) {

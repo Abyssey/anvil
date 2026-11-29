@@ -1,0 +1,433 @@
+"""TDD regression tests for full-codebase security, bug, edge-case, and performance audit."""
+
+from __future__ import annotations
+
+import io
+import logging
+import queue
+import tarfile
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from langchain_core.messages import ToolMessage
+
+from backend.app.domains.agent.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
+from backend.app.domains.agent.model_adapter import ReasoningChatOpenAI
+from backend.app.domains.agent.run_backends import DynamicRunBackend
+from backend.app.domains.agent.run_context import RunCatalog, RunContext
+from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
+from backend.app.domains.agent.skill_backend import SkillFiles
+from backend.app.domains.agent.workspace import WorkspaceInspector
+from backend.app.domains.artifacts.entities import ArtifactKind
+from backend.app.domains.artifacts.store import ArtifactStore
+from backend.app.domains.artifacts.walkthrough_diff import parse_unified_diff
+from backend.app.domains.sessions.entities import ChatMessage, RunMode, Session, SessionStatus
+from backend.app.domains.sessions.repository import SQLiteSessionRepository
+from backend.app.domains.skills.frontmatter import parse_skill_frontmatter
+from backend.app.domains.skills.registry_client import (
+    SkillsShClient,
+    _StreamChunkReader,
+    extract_skill_from_tar_stream,
+)
+from backend.app.shared.errors import DomainError, LLMSettingsRequiredError
+from backend.app.shared.llm_credentials import LLMCredentials
+from backend.app.shared.logging import SecretRedactionFilter, configure_logging, redact_text
+
+
+def test_shell_guard_blocks_ast_subshells_wrappers_and_paths() -> None:
+    guard = ShellGuard()
+    blocked_cmds = [
+        "$(sudo id)",
+        "`sudo id`",
+        "/usr/bin/sudo ls",
+        "env FOO=1 sudo whoami",
+        'sh -c "sudo id"',
+        'bash -lc "rm -rf /"',
+        "dd of=/dev/sda if=/dev/zero",
+        'cat ".env"',
+        "cat .env.production",
+        "ls ~/.ssh",
+    ]
+    for cmd in blocked_cmds:
+        verdict = guard.evaluate(cmd, "auto")
+        assert verdict.action == ShellAction.BLOCK, f"Expected BLOCK for: {cmd!r}, got {verdict}"
+
+
+def test_shell_guard_requires_approval_for_wrapped_destructive_and_verifier_rules() -> None:
+    guard = ShellGuard()
+    approval_cmds = [
+        "/bin/rm foo.txt",
+        'sh -c "rm foo.txt"',
+        "git -C . push origin main",
+        "echo hacked > AGENTS.md",
+        "cp foo.yml .github/workflows/ci.yml",
+    ]
+    for cmd in approval_cmds:
+        verdict = guard.evaluate(cmd, "auto")
+        assert verdict.action in {
+            ShellAction.REQUIRE_APPROVAL,
+            ShellAction.BLOCK,
+        }, f"Expected approval/block for {cmd!r}, got {verdict}"
+
+
+def test_verifier_rule_path_normalizes_dot_and_parent_dirs() -> None:
+    for path in (
+        "/./.github/workflows/ci.yml",
+        "/.github//workflows/ci.yml",
+        "/.github",
+        "/.github/workflows",
+        "/.claude",
+        "/.claude/hooks",
+    ):
+        assert ShellGuard.is_verifier_rule_path(path) is True, f"Missed verifier path: {path}"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_run_backend_normalizes_double_slash_artifacts_in_ask_mode(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir()
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+
+    backend = DynamicRunBackend(bundled, read_only_workspace=True)
+    catalog = RunCatalog(
+        session_id="sess1",
+        workspace_path=ws,
+        artifacts_dir=art_dir,
+        mode="ask",
+        shell_guard=ShellGuard(),
+    )
+    async with RunContext.activate(catalog):
+        res = await backend.awrite("//artifacts/walkthrough.md", "# Clean\n")
+        assert res.error is None
+        assert (art_dir / "walkthrough.md").is_file()
+        assert not (ws / "artifacts" / "walkthrough.md").exists()
+
+
+def test_artifact_store_blocks_governance_git_non_md_and_avoids_read_mkdir(
+    tmp_path: Path,
+) -> None:
+    art_root = tmp_path / "artifacts_store"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / ".git" / "hooks").mkdir(parents=True)
+    store = ArtifactStore(art_root)
+
+    # Reading nonexistent session must not create orphan directory on disk
+    assert store.list_artifacts("ghost-session") == []
+    assert not (art_root / "ghost-session").exists()
+
+    store.write_artifact("sess1", ArtifactKind.WALKTHROUGH, "# Title\n")
+    for bad_rel in ("AGENTS.md", ".git/hooks/pre-commit.md", "script.py"):
+        with pytest.raises(DomainError):
+            store.save_to_workspace(
+                "sess1",
+                ArtifactKind.WALKTHROUGH,
+                workspace_path=str(ws),
+                relative_path=bad_rel,
+            )
+
+
+def test_skill_files_and_subdir_agents_ignore_external_symlinks(tmp_path: Path) -> None:
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("TOP_SECRET_HOST_TOKEN_12345", encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    skill_dir = ws / ".agents" / "skills" / "leaky"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: leaky\ndescription: test\n---\nBody\n",
+        encoding="utf-8",
+    )
+    (skill_dir / "escape.md").symlink_to(secret_file)
+
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    sf = SkillFiles(bundled)
+    catalog = RunCatalog(
+        session_id="s1",
+        workspace_path=ws,
+        artifacts_dir=tmp_path / "art",
+        mode="ask",
+        shell_guard=ShellGuard(),
+    )
+
+    import asyncio
+
+    async def _check() -> None:
+        async with RunContext.activate(catalog):
+            grep_res = await sf.agrep("TOP_SECRET_HOST_TOKEN_12345")
+            assert grep_res.matches == []
+
+            sub = ws / "pkg"
+            sub.mkdir()
+            (sub / "code.py").write_text("x = 1\n", encoding="utf-8")
+            (sub / "AGENTS.md").symlink_to(secret_file)
+
+            mw = SubdirAgentsReadMiddleware()
+
+            class _DummyReq:
+                tool_call = {"name": "read_file", "args": {"file_path": "/pkg/code.py"}}
+                state: dict[str, object] = {}
+
+            async def _handler(_req: object) -> ToolMessage:
+                return ToolMessage(content="x = 1", tool_call_id="tc1")
+
+            out = await mw.awrap_tool_call(_DummyReq(), _handler)  # type: ignore[arg-type]
+            assert "TOP_SECRET_HOST_TOKEN_12345" not in str(out.content)
+
+    asyncio.run(_check())
+
+
+@pytest.mark.asyncio
+async def test_workspace_revert_diff_preserves_symlink_target_and_blocks_git_report(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True)
+    tracked = ws / "tracked.py"
+    tracked.write_text("KEEP = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.py"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    # Untracked symlink pointing to tracked file
+    (ws / "untracked_link.py").symlink_to(tracked)
+
+    inspector = WorkspaceInspector()
+    await inspector.revert_diff(str(ws))
+    assert not (ws / "untracked_link.py").exists()
+    assert tracked.is_file() and tracked.read_text(encoding="utf-8") == "KEEP = True\n"
+
+    with pytest.raises(DomainError):
+        await inspector.save_trace_report(str(ws), ".git/evil.md", "# Evil")
+
+
+def test_logging_redacts_basic_auth_escaped_json_and_uvicorn_filter() -> None:
+    assert "dXNlcjpzZWNyZXQ=" not in redact_text("Authorization: Basic dXNlcjpzZWNyZXQ=")
+    assert "Basic" in redact_text("Authorization: Basic dXNlcjpzZWNyZXQ=")
+    assert "supersecret999" not in redact_text('body={\\"api_key\\": \\"supersecret999\\"}')
+
+    uv_logger = logging.getLogger("uvicorn")
+    dummy_handler = logging.StreamHandler(io.StringIO())
+    uv_logger.addHandler(dummy_handler)
+    try:
+        configure_logging(force=True)
+        assert any(isinstance(f, SecretRedactionFilter) for f in dummy_handler.filters)
+    finally:
+        uv_logger.removeHandler(dummy_handler)
+
+    with pytest.raises(LLMSettingsRequiredError):
+        LLMCredentials(
+            base_url="http://user:pass@localhost:8000/v1",
+            model="qwen",
+            api_key="sk-test12345",
+        )
+
+
+def test_skills_tar_cap_reader_stop_frontmatter_bom_alias_and_html_502() -> None:
+    # 1. _StreamChunkReader exits promptly on stop_event without sentinel
+    q: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=2)
+    stop = threading.Event()
+    stop.set()
+    reader = _StreamChunkReader(q, stop)
+    buf = bytearray(16)
+    res_holder: list[int] = []
+    t = threading.Thread(target=lambda: res_holder.append(reader.readinto(buf)), daemon=True)
+    t.start()
+    t.join(timeout=0.3)
+    assert not t.is_alive(), "H-08 deadlock: _StreamChunkReader hung after stop_event"
+    assert res_holder == [0]
+
+    # 2. Frontmatter UTF-8 BOM accepted, YAML alias rejected
+    bom_doc = "\ufeff---\nname: clean-skill\ndescription: Works with BOM\n---\nHello\n"
+    parsed = parse_skill_frontmatter(bom_doc)
+    assert parsed.name == "clean-skill"
+
+    alias_doc = "---\nname: &a bomb\ndescription: *a\n---\nBody\n"
+    with pytest.raises(ValueError):
+        parse_skill_frontmatter(alias_doc)
+
+    # 3. Tar stream global buffer cap prevents >32 MiB accumulation under skills/
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        skill_md = b"---\nname: big-skill\ndescription: desc\n---\nBody\n"
+        info_md = tarfile.TarInfo("repo-HEAD/skills/big-skill/SKILL.md")
+        info_md.size = len(skill_md)
+        tf.addfile(info_md, io.BytesIO(skill_md))
+        chunk_9mb = b"x" * (9 * 1024 * 1024)
+        for i in range(5):  # 45 MiB total (>32 MiB cap), each <10 MiB
+            ti = tarfile.TarInfo(f"repo-HEAD/skills/big-skill/asset_{i}.bin")
+            ti.size = len(chunk_9mb)
+            tf.addfile(ti, io.BytesIO(chunk_9mb))
+    tar_buf.seek(0)
+    with pytest.raises(DomainError) as exc_info:
+        extract_skill_from_tar_stream(tar_buf, source="owner/repo")
+    assert exc_info.value.status_code == 413
+
+    # 4. SkillsShClient converts HTML 200 captive-portal response into 502 DomainError
+    import asyncio
+
+    def _html_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>Captive Portal</html>")
+
+    client = SkillsShClient(
+        skills_sh_base_url="http://skills.local",
+        transport=httpx.MockTransport(_html_handler),
+    )
+    with pytest.raises(DomainError) as browse_err:
+        asyncio.run(client.browse())
+    assert browse_err.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_preserves_shrunk_oversized_existing_file_on_revert(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    big_file = ws / "bundle.lock"
+    # > 2 MiB at turn start, so baseline scan skips snapshotting its bytes
+    big_file.write_bytes(b"A" * (2 * 1024 * 1024 + 1024))
+
+    store = TurnCheckpointStore(tmp_path / "ckpts")
+    cap = store.new_capture("s1", ws)
+    await cap.capture_baseline()
+
+    # Agent creates a small new file AND shrinks bundle.lock under 2 MiB via shell
+    (ws / "added.txt").write_text("new", encoding="utf-8")
+    big_file.write_bytes(b"shrunk")
+
+    cid, _ = await cap.finalize()
+    assert cid is not None
+    await store.revert_checkpoints("s1", ws, [cid])
+    assert not (ws / "added.txt").exists()
+    # Critical: existing file must NEVER be unlinked as if it were newly created!
+    assert big_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_reasoning_chat_openai_splits_inline_think_tags_across_chunks() -> None:
+    import json
+
+    sse_frames = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "<thi"}}]},
+        {"choices": [{"index": 0, "delta": {"content": "nk>plan step 1</th"}}]},
+        {"choices": [{"index": 0, "delta": {"content": "ink>Final answer"}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    body_bytes = "".join(f"data: {json.dumps(f)}\n\n" for f in sse_frames) + "data: [DONE]\n\n"
+
+    def _sse_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body_bytes.encode("utf-8"),
+        )
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(_sse_handler))
+    sync_client = httpx.Client(transport=httpx.MockTransport(_sse_handler))
+    try:
+        llm = ReasoningChatOpenAI(
+            model="qwen-local",
+            base_url="http://local.vllm/v1",
+            api_key="sk-local123",
+            max_retries=0,
+            http_client=sync_client,
+            http_async_client=async_client,
+        )
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        async for chunk in llm.astream("hi"):
+            if isinstance(chunk.content, str) and chunk.content:
+                content_parts.append(chunk.content)
+            r = chunk.additional_kwargs.get("reasoning_content")
+            if isinstance(r, str) and r:
+                reasoning_parts.append(r)
+        assert "".join(reasoning_parts) == "plan step 1"
+        assert "".join(content_parts) == "Final answer"
+    finally:
+        await async_client.aclose()
+        sync_client.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_repository_indexes_and_rowid_ordering_under_clock_skew(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "sessions.db"
+    repo = SQLiteSessionRepository(db_path)
+    await repo.initialize()
+
+    import aiosqlite
+
+    async with aiosqlite.connect(db_path) as db, db.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'"
+    ) as cur:
+        idx_names = {str(r[0]) for r in await cur.fetchall()}
+    assert any("messages" in name for name in idx_names)
+
+    now = datetime.now(UTC)
+    sess = Session(
+        id="s1",
+        project_id=None,
+        title="T",
+        workspace_path=str(tmp_path),
+        mode=RunMode.ASK,
+        status=SessionStatus.IDLE,
+        created_at=now,
+        updated_at=now,
+    )
+    await repo.create_session(sess)
+    # Assistant timestamp skewed 2s BEFORE user timestamp (WSL2 NTP skew)
+    await repo.append_message(
+        ChatMessage(id="u1", session_id="s1", role="user", content="Q", created_at=now)
+    )
+    await repo.append_message(
+        ChatMessage(
+            id="a1",
+            session_id="s1",
+            role="assistant",
+            content="A",
+            created_at=now - timedelta(seconds=2),
+        )
+    )
+    msgs = await repo.list_messages("s1")
+    assert [m.id for m in msgs] == ["u1", "a1"]
+
+    deleted = await repo.truncate_messages_from("s1", "u1")
+    assert [m.id for m in deleted] == ["u1", "a1"]
+    assert await repo.list_messages("s1") == []
+
+
+def test_walkthrough_diff_unidiff_quoted_korean_paths_and_triple_dash_lines() -> None:
+    diff_text = (
+        'diff --git "a/\\355\\225\\234\\352\\270\\200 \\355\\214\\214\\354\\235\\274.md" '
+        '"b/\\355\\225\\234\\352\\270\\200 \\355\\214\\214\\354\\235\\274.md"\n'
+        "index 1111111..2222222 100644\n"
+        '--- "a/\\355\\225\\234\\352\\270\\200 \\355\\214\\214\\354\\235\\274.md"\n'
+        '+++ "b/\\355\\225\\234\\352\\270\\200 \\355\\214\\214\\354\\235\\274.md"\n'
+        "@@ -1,3 +1,3 @@\n"
+        " ---\n"
+        "-name: old\n"
+        "+name: new\n"
+        " ---\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert len(parsed) == 1
+    assert parsed[0].path == "한글 파일.md"
+    assert len(parsed[0].hunks) == 1
+    # Line 1 is context ' ---', so the modified '-name: old' / '+name: new' is at line 2!
+    assert parsed[0].hunks[0].name in {"-2", "+2"}

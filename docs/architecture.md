@@ -37,7 +37,7 @@ flowchart TD
 
 ### 아키텍처 경계 불변 규칙 (`tests/test_architecture_boundaries.py`)
 
-- **순수 표준 라이브러리 모듈**: `domains/agent/cjk_guard.py`, `domains/agent/shell_guard.py`, `domains/artifacts/walkthrough_diff.py`, `shared/logging.py`는 외부 패키지 없이 Python 표준 라이브러리만 사용합니다.
+- **최소 의존성 경계 모듈**: `domains/agent/cjk_guard.py`와 `shared/logging.py`는 Python 표준 라이브러리만 사용하며, `domains/agent/shell_guard.py`는 표준 라이브러리 + `tree-sitter-bash`, `domains/artifacts/walkthrough_diff.py`는 표준 라이브러리 + `unidiff`만 허용합니다.
 - **순수 엔티티**: 각 도메인의 `entities.py`는 표준 라이브러리와 `pydantic`만 허용합니다.
 - **도메인 간 격리**:
   - `agent` 도메인(`router.py` 제외)은 `sessions`나 `fastapi`/`starlette`를 참조하지 않습니다.
@@ -109,6 +109,6 @@ flowchart TD
 
 ## 5. 프론트엔드 연동 원칙 (`frontend/`)
 
-- **원본 보존 + 순수 파생 뷰**: 백엔드 SSE 스트림과 메시지 배열 원본은 변형 없이 유지하고, 렌더링 직전 순수 셀렉터 함수(`toolCallGroups.ts`, `sessionTrace.ts`)로만 연속 탐색 묶음(`ExplorationGroup`), 서브에이전트 실행 카드(`SubagentGroupView`), 실시간 모듈 활동 맵·스텝 워터폴·L&L 리포트(`TraceDrawer`), 되돌리기 영향 요약을 파생합니다.
-- **오프라인 관측성(`Trace` 드로어)**: 외부 수집 서버나 추가 패키지 없이 `ReasoningChatOpenAI`(`stream_usage=True` 및 미지원 서버 자동 폴백)와 `messages.metadata_json`을 활용해 턴·스텝별 지연시간, 입출력 토큰, 모듈별 Read/Edit/Block 히트맵, 오프라인 `pele` Mermaid 흐름도, 시크릿 마스킹된 L&L Markdown 내보내기를 단일 프로세스 내에서 제공합니다.
+- **원본 보존 + 순수 파생 뷰**: 백엔드 SSE 스트림과 메시지 배열 원본은 변형 없이 유지하고, 렌더링 직전 순수 셀렉터 함수(`toolCallGroups.ts`, `sessionTrace.ts`, `agenttrailGraph.ts`)로만 연속 탐색 묶음(`ExplorationGroup`), 서브에이전트 실행 카드(`SubagentGroupView`), 실시간 파이프라인 스테이지(`AgentTrailView`), 되돌리기 영향 요약을 파생합니다.
+- **실시간 파이프라인 관측성(`Trail` 뷰 & Inspector)**: 상단 `Chat | Trail` 전환을 통해 4단계 실행 파이프라인(`AgentTrail` 레이아웃 엔진 + `ReasoningChatOpenAI` 토큰·지연시간 텔레메트리)을 실시간 캔버스로 시각화하며, 노드·태스크 클릭 시 조립된 시스템 프롬프트(`GET /api/workspace/prompt-preview`), `<think>` 추론 전문, 가드레일 차단 및 스트림 오류 원인을 `TrailInspectorPanel`(시크릿 자동 마스킹 적용)에서 즉시 확인할 수 있습니다.
 - **Astryx 컴포넌트 기반 구성**: 커스텀 CSS 파일이나 인라인 스타일 없이 `@astryxdesign/core` 프리미티브와 워크벤치 테마(`frontend/themes/workbench`) 조합만으로 UI를 구성합니다.

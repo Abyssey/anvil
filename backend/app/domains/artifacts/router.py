@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from backend.app.domains.artifacts.entities import ArtifactDoc, ArtifactKind, WalkthroughPlan
-from backend.app.shared.dependencies import ArtifactStoreDep
+from backend.app.shared.dependencies import ArtifactStoreDep, SessionServiceDep
+from backend.app.shared.errors import PathEscapeError
 
 router = APIRouter(prefix="/api/sessions/{session_id}/artifacts", tags=["artifacts"])
 
@@ -30,10 +34,10 @@ async def list_session_artifacts(
     session_id: str,
     store: ArtifactStoreDep,
 ) -> ArtifactBundleResponse:
-    return ArtifactBundleResponse(
-        artifacts=store.list_artifacts(session_id),
-        walkthrough_plan=store.get_walkthrough_plan(session_id),
+    artifacts, plan = await asyncio.to_thread(
+        lambda: (store.list_artifacts(session_id), store.get_walkthrough_plan(session_id))
     )
+    return ArtifactBundleResponse(artifacts=artifacts, walkthrough_plan=plan)
 
 
 @router.get("/{kind}")
@@ -42,7 +46,7 @@ async def get_session_artifact(
     kind: ArtifactKind,
     store: ArtifactStoreDep,
 ) -> ArtifactDoc:
-    return store.get_artifact(session_id, kind)
+    return await asyncio.to_thread(store.get_artifact, session_id, kind)
 
 
 @router.post("/{kind}/save")
@@ -51,11 +55,18 @@ async def save_artifact_to_workspace(
     kind: ArtifactKind,
     body: SaveArtifactRequest,
     store: ArtifactStoreDep,
+    session_service: SessionServiceDep,
 ) -> SaveArtifactResponse:
-    saved = store.save_to_workspace(
+    session, _, _ = await session_service.get_session_detail_page(session_id, limit=1)
+    req_ws = Path(body.workspace_path).expanduser().resolve()
+    sess_ws = Path(session.workspace_path).expanduser().resolve()
+    if req_ws != sess_ws:
+        raise PathEscapeError(body.workspace_path)
+    saved = await asyncio.to_thread(
+        store.save_to_workspace,
         session_id,
         kind,
-        workspace_path=body.workspace_path,
+        workspace_path=str(sess_ws),
         relative_path=body.relative_path,
     )
     return SaveArtifactResponse(saved_path=str(saved))

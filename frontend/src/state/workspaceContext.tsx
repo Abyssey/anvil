@@ -35,7 +35,8 @@ import {
   type LLMSettings,
 } from "./settings";
 
-export type RightDrawerTab = "artifacts" | "files" | "diff" | "trace" | null;
+export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
+export type WorkspaceView = "chat" | "trail";
 
 export interface StreamingAssistantDraft {
   content: string;
@@ -72,6 +73,7 @@ export interface WorkspaceState {
   artifacts: ArtifactBundle;
   diff: WorkspaceDiff | null;
   diffFocus: { path: string; hunkName?: string } | null;
+  workspaceView?: WorkspaceView;
   rightDrawerTab: RightDrawerTab;
   activeArtifactTab: ArtifactKind;
   streamError: string | null;
@@ -121,6 +123,7 @@ export interface WorkspaceActions {
     answers?: QuestionAnswer[],
   ) => Promise<void>;
   openRightDrawer: (tab: RightDrawerTab) => void;
+  setWorkspaceView?: (view: WorkspaceView) => void;
   setActiveArtifactTab: (kind: ArtifactKind) => void;
   jumpToDiffHunk: (path: string, hunkName?: string) => Promise<void>;
   refreshDiff: () => Promise<void>;
@@ -268,6 +271,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   const [artifacts, setArtifacts] = useState<ArtifactBundle>(EMPTY_ARTIFACTS);
   const [diff, setDiff] = useState<WorkspaceDiff | null>(null);
   const [diffFocus, setDiffFocus] = useState<{ path: string; hunkName?: string } | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("chat");
   const [rightDrawerTab, setRightDrawerTab] = useState<RightDrawerTab>("files");
   const [activeArtifactTab, setActiveArtifactTab] =
     useState<ArtifactKind>("walkthrough");
@@ -323,6 +327,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   const resetActiveSessionView = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    isStreamingRef.current = false;
     loadSeqRef.current += 1;
     loadingOlderRef.current = false;
     activeSessionRef.current = null;
@@ -576,16 +581,22 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   const removeProject = useCallback(
     async (projectId: string) => {
       const targetProj = projects.find((p) => p.id === projectId);
+      const currentActive = activeSessionRef.current;
       const isRemovingActive =
         activeProjectId === projectId ||
-        activeSession?.project_id === projectId ||
+        currentActive?.project_id === projectId ||
         (Boolean(targetProj) &&
-          !activeSession?.project_id &&
-          activeSession?.workspace_path === targetProj?.path);
+          !currentActive?.project_id &&
+          currentActive?.workspace_path === targetProj?.path);
+      try {
+        await apiClient.deleteProject(projectId);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : "Failed to remove project");
+        throw err;
+      }
       if (isRemovingActive) {
         resetActiveSessionView();
       }
-      await apiClient.deleteProject(projectId);
       const remainingProjects = projects.filter((p) => p.id !== projectId);
       const remainingSessions = sessions.filter(
         (s) =>
@@ -651,11 +662,16 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
 
   const removeSession = useCallback(
     async (sessionId: string) => {
-      const isRemovingActive = activeSession?.id === sessionId;
+      const isRemovingActive = activeSessionRef.current?.id === sessionId;
+      try {
+        await apiClient.deleteSession(sessionId);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : "Failed to delete session");
+        throw err;
+      }
       if (isRemovingActive) {
         resetActiveSessionView();
       }
-      await apiClient.deleteSession(sessionId);
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setSessions(remaining);
       if (isRemovingActive) {
@@ -718,6 +734,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
 
   const runSSEStream = useCallback(
     async (url: string, body: Record<string, unknown>, targetSessionId: string, wsPath: string) => {
+      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       manualStopRef.current = false;
@@ -965,18 +982,17 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
               [persistedAssistant.id]: elapsedMs,
             }));
           }
-          let keptOlderPrefix = false;
-          setMessages((prev) => {
-            const detailIds = new Set(detail.messages.map((m) => m.id));
-            const olderPrefix = prev.filter(
-              (m) =>
-                m.session_id === targetSessionId &&
-                !m.id.startsWith("local-") &&
-                !detailIds.has(m.id),
-            );
-            keptOlderPrefix = olderPrefix.length > 0;
-            return [...olderPrefix, ...detail.messages];
-          });
+          const detailIds = new Set(detail.messages.map((m) => m.id));
+          const olderPrefix = messagesRef.current.filter(
+            (m) =>
+              m.session_id === targetSessionId &&
+              !m.id.startsWith("local-") &&
+              !detailIds.has(m.id),
+          );
+          const keptOlderPrefix = olderPrefix.length > 0;
+          const mergedMessages = [...olderPrefix, ...detail.messages];
+          messagesRef.current = mergedMessages;
+          setMessages(mergedMessages);
           setHasMoreMessages((prevHasMore) =>
             keptOlderPrefix ? prevHasMore : Boolean(detail.has_more_messages),
           );
@@ -1136,13 +1152,24 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         });
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
+          if (isStreamingRef.current && currentSession) {
+            const fallbackItem: QueuedPrompt = {
+              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              content: trimmed,
+              pinnedSkills: effectivePins,
+              createdAt: new Date().toISOString(),
+            };
+            setSessionQueuePaused(currentSession.id, false);
+            updateSessionQueue(currentSession.id, (prev) => [fallbackItem, ...prev]);
+            return;
+          }
           await sendMessage(trimmed, effectivePins);
           return;
         }
         setStreamError(err instanceof Error ? err.message : "Failed to steer active session");
       }
     },
-    [sendMessage],
+    [sendMessage, setSessionQueuePaused, updateSessionQueue],
   );
 
   const steerQueuedMessage = useCallback(
@@ -1250,12 +1277,13 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       feedback?: string,
       answers?: QuestionAnswer[],
     ) => {
-      if (!activeSession || isStreaming) return;
+      const currentSession = activeSessionRef.current;
+      if (!currentSession || isStreamingRef.current) return;
       if (!isLLMConfigured(settings)) {
         setSettingsOpen(true);
         return;
       }
-      const pending = activeSession.pending_interrupt;
+      const pending = currentSession.pending_interrupt;
       if (pending?.kind === "user_question" && (decision === "answer" || decision === "skip")) {
         const qaSummary = formatOptimisticQaSummary(
           pending.questions ?? [],
@@ -1264,7 +1292,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         );
         const optimisticUser: ChatMessage = {
           id: `local-${Date.now()}`,
-          session_id: activeSession.id,
+          session_id: currentSession.id,
           role: "user",
           content: qaSummary,
           thinking: "",
@@ -1274,29 +1302,41 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         setMessages((prev) => [...prev, optimisticUser]);
       }
       const clearedSession: Session = {
-        ...activeSession,
+        ...currentSession,
         status: "running",
         pending_interrupt: null,
       };
       activeSessionRef.current = clearedSession;
       setActiveSession((prev) =>
-        prev && prev.id === activeSession.id ? clearedSession : prev,
+        prev && prev.id === currentSession.id ? clearedSession : prev,
       );
       setSessions((prev) =>
-        prev.map((s) => (s.id === activeSession.id ? clearedSession : s)),
+        prev.map((s) => (s.id === currentSession.id ? clearedSession : s)),
       );
       await runSSEStream(
-        `/api/sessions/${encodeURIComponent(activeSession.id)}/resume`,
+        `/api/sessions/${encodeURIComponent(currentSession.id)}/resume`,
         {
           decision,
           feedback: feedback ?? null,
           ...(answers && answers.length > 0 ? { answers } : {}),
         },
-        activeSession.id,
-        activeSession.workspace_path,
+        currentSession.id,
+        currentSession.workspace_path,
       );
+      // If network failed before server state could be refreshed, restore pending_interrupt
+      if (
+        activeSessionRef.current?.id === currentSession.id &&
+        activeSessionRef.current.status === "running" &&
+        pending
+      ) {
+        activeSessionRef.current = currentSession;
+        setActiveSession(currentSession);
+        setSessions((prev) =>
+          prev.map((s) => (s.id === currentSession.id ? currentSession : s)),
+        );
+      }
     },
-    [activeSession, isStreaming, settings, runSSEStream],
+    [settings, runSSEStream],
   );
 
   const refreshDiff = useCallback(async () => {
@@ -1311,7 +1351,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   const revertFromMessage = useCallback(
     async (messageId: string) => {
       const session = activeSessionRef.current;
-      if (!session || isStreaming) return;
+      if (!session || isStreamingRef.current) return;
       setStreamError(null);
       try {
         const res = await apiClient.revertSessionTurn(session.id, messageId);
@@ -1321,6 +1361,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         activeSessionRef.current = res.session;
         setActiveSession(res.session);
         setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+        messagesRef.current = res.messages;
         setMessages(res.messages);
         setHasMoreMessages(res.has_more_messages);
         if (res.rewound_user_prompt) {
@@ -1347,13 +1388,13 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [isStreaming],
+    [],
   );
 
   const revertDiffFiles = useCallback(
     async (files?: string[]) => {
       const targetPath = workspacePathRef.current;
-      if (!targetPath || isStreaming) return;
+      if (!targetPath || isStreamingRef.current) return;
       setStreamError(null);
       try {
         const diffData = await apiClient.revertWorkspaceDiff(targetPath, files);
@@ -1445,6 +1486,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       artifacts,
       diff,
       diffFocus,
+      workspaceView,
       rightDrawerTab,
       activeArtifactTab,
       streamError,
@@ -1487,6 +1529,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       stopStream,
       resumeInterrupt,
       openRightDrawer: setRightDrawerTab,
+      setWorkspaceView,
       setActiveArtifactTab,
       jumpToDiffHunk,
       refreshDiff,
