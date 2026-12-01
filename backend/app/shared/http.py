@@ -1,5 +1,3 @@
-"""FastAPI HTTP adapters: header credential extraction, exception handlers, and request logging."""
-
 from __future__ import annotations
 
 import logging
@@ -7,6 +5,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -16,263 +15,151 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from backend.app.shared.errors import (
-    DomainError,
-    ErrorDetail,
-    ErrorResponse,
-    LLMSettingsRequiredError,
-)
+from backend.app.shared import errors as err
 from backend.app.shared.llm_credentials import LLMCredentials, parse_bool_flag
 from backend.app.shared.logging import bind_log_context, get_request_id
 
 logger = logging.getLogger(__name__)
+_SAFE_REQ_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SEC_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+)
+_MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-
-
+def _err_json(
+    status: int, code: str, msg: str,
+    details: dict[str, object] | None = None, headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    body = err.ErrorResponse(
+        error=err.ErrorDetail(code=code, message=msg, details=details)
+    ).model_dump()
+    return JSONResponse(status_code=status, content=body, headers=headers)
+def _log_http(fn: Callable[..., None], event: str, status: int, path: str, **kw: object) -> None:
+    fn(event, extra={"event": event, "status_code": status, "path": path, **kw})
+def _hdr_pairs(scope: Scope) -> list[tuple[str, str]]:
+    return [
+        (k.decode("latin-1").lower(), v.decode("latin-1").strip())
+        for k, v in (scope.get("headers") or ())
+    ]
 def extract_llm_credentials(
     x_llm_base_url: Annotated[str | None, Header(alias="X-LLM-Base-Url")] = None,
     x_llm_model: Annotated[str | None, Header(alias="X-LLM-Model")] = None,
     x_llm_api_key: Annotated[str | None, Header(alias="X-LLM-Api-Key")] = None,
     x_llm_enable_thinking: Annotated[str | None, Header(alias="X-LLM-Enable-Thinking")] = None,
 ) -> LLMCredentials:
-    """Parse and validate mandatory LLM settings from request headers."""
     if not x_llm_base_url or not x_llm_model or not x_llm_api_key:
-        raise LLMSettingsRequiredError()
+        raise err.LLMSettingsRequiredError()
     return LLMCredentials(
-        base_url=x_llm_base_url,
-        model=x_llm_model,
-        api_key=x_llm_api_key,
+        base_url=x_llm_base_url, model=x_llm_model, api_key=x_llm_api_key,
         enable_thinking=parse_bool_flag(x_llm_enable_thinking, default=True),
     )
-
-
 def register_exception_handlers(app: FastAPI) -> None:
-    """Register centralized HTTP exception handlers with secret-safe structured logging."""
-
-    @app.exception_handler(DomainError)
-    async def _handle_domain_error(request: Request, exc: DomainError) -> JSONResponse:
-        log_fn = logger.warning if exc.status_code >= 500 else logger.info
-        log_fn(
-            "http.domain_error",
-            extra={
-                "event": "http.domain_error",
-                "error_code": exc.code,
-                "status_code": exc.status_code,
-                "path": request.url.path,
-            },
-        )
+    @app.exception_handler(err.DomainError)
+    async def _domain(request: Request, exc: err.DomainError) -> JSONResponse:
+        fn = logger.warning if exc.status_code >= 500 else logger.info
+        _log_http(fn, "http.domain_error", exc.status_code, request.url.path, error_code=exc.code)
         return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
-
     @app.exception_handler(RequestValidationError)
-    async def _handle_validation_error(
-        request: Request,
-        exc: RequestValidationError,
-    ) -> JSONResponse:
-        # Log ONLY field loc and error type — never raw input values (could contain secrets).
-        safe_errors = [
+    async def _validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errs = [
             {
-                "loc": [str(part) for part in err.get("loc", ())],
-                "type": str(err.get("type") or "validation_error"),
+                "loc": [str(p) for p in e.get("loc", ())],
+                "type": str(e.get("type") or "validation_error"),
             }
-            for err in exc.errors()
+            for e in exc.errors()
         ]
-        logger.warning(
-            "http.validation_error",
-            extra={
-                "event": "http.validation_error",
-                "status_code": 422,
-                "path": request.url.path,
-                "errors": safe_errors,
-            },
-        )
-        payload = ErrorResponse(
-            error=ErrorDetail(
-                code="VALIDATION_ERROR",
-                message="Request validation failed.",
-                details={"errors": safe_errors},
-            )
-        ).model_dump()
-        return JSONResponse(status_code=422, content=payload)
-
+        _log_http(logger.warning, "http.validation_error", 422, request.url.path, errors=errs)
+        return _err_json(422, "VALIDATION_ERROR", "Request validation failed.", {"errors": errs})
     @app.exception_handler(Exception)
-    async def _handle_unhandled_error(request: Request, exc: Exception) -> JSONResponse:
-        state_req_id = getattr(request.state, "request_id", None)
-        state_secrets = getattr(request.state, "_active_secrets", ())
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        sr = getattr(request.state, "request_id", None)
+        ss = getattr(request.state, "_active_secrets", ())
         req_id = (
-            get_request_id()
-            or (state_req_id if isinstance(state_req_id, str) else None)
-            or _extract_request_headers(request.scope)[0]
+            get_request_id() or (sr if isinstance(sr, str) else None)
+            or _extract_headers(request.scope)[0]
         )
-        secrets = state_secrets if isinstance(state_secrets, tuple) else ()
-        with bind_log_context(request_id=req_id, secrets=secrets):
-            logger.exception(
-                "http.unhandled_error",
-                exc_info=(type(exc), exc, exc.__traceback__),
-                extra={
-                    "event": "http.unhandled_error",
-                    "status_code": 500,
-                    "path": request.url.path,
-                    "error_type": type(exc).__name__,
-                },
-            )
-        payload = ErrorResponse(
-            error=ErrorDetail(
-                code="INTERNAL_SERVER_ERROR",
-                message="An unexpected internal server error occurred.",
-                details={"request_id": req_id},
-            )
-        ).model_dump()
-        return JSONResponse(
-            status_code=500,
-            content=payload,
-            headers={"X-Request-ID": req_id},
+        with bind_log_context(request_id=req_id, secrets=ss if isinstance(ss, tuple) else ()):
+            extra = {
+                "event": "http.unhandled_error", "status_code": 500,
+                "path": request.url.path, "error_type": type(exc).__name__,
+            }
+            logger.exception("http.unhandled_error", exc_info=exc, extra=extra)
+        return _err_json(
+            500, "INTERNAL_SERVER_ERROR", "An unexpected internal server error occurred.",
+            {"request_id": req_id}, {"X-Request-ID": req_id},
         )
-
-
-def _extract_request_headers(scope: Scope) -> tuple[str, tuple[str, ...]]:
-    """Extract safe X-Request-ID and any active secret header values for redaction."""
-    request_id: str | None = None
+def _extract_headers(scope: Scope) -> tuple[str, tuple[str, ...]]:
+    req_id: str | None = None
     secrets: list[str] = []
-    for raw_name, raw_val in scope.get("headers") or ():
-        name = raw_name.decode("latin-1").lower()
-        if name == "x-request-id":
-            candidate = raw_val.decode("latin-1").strip()
-            if _SAFE_REQUEST_ID_RE.fullmatch(candidate):
-                request_id = candidate
-        elif name == "x-llm-api-key":
-            secret = raw_val.decode("latin-1").strip()
-            if secret:
-                secrets.append(secret)
-        elif name == "authorization":
-            auth_val = raw_val.decode("latin-1").strip()
-            if auth_val.lower().startswith("bearer "):
-                token = auth_val[7:].strip()
-                if token:
-                    secrets.append(token)
-    return request_id or uuid.uuid4().hex[:16], tuple(secrets)
-
-
-_SECURITY_RESPONSE_HEADERS: tuple[tuple[bytes, bytes], ...] = (
-    (b"x-content-type-options", b"nosniff"),
-    (b"x-frame-options", b"DENY"),
-    (b"content-security-policy", b"frame-ancestors 'none'"),
-)
-_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-
-
+    for k, v in _hdr_pairs(scope):
+        if k == "x-request-id" and _SAFE_REQ_ID.fullmatch(v):
+            req_id = v
+        elif k == "x-llm-api-key" and v:
+            secrets.append(v)
+        elif k == "authorization" and v.lower().startswith("bearer ") and v[7:].strip():
+            secrets.append(v[7:].strip())
+    return req_id or uuid.uuid4().hex[:16], tuple(secrets)
 def attach_security_middlewares(app: FastAPI) -> None:
-    """Attach Starlette TrustedHostMiddleware (if configured) and Origin/Header protection."""
-    raw_hosts = os.environ.get("ALLOWED_HOSTS", "").strip()
-    if raw_hosts:
-        allowed_hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
-        if allowed_hosts:
-            app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
-
-
-def _is_cross_origin_api_mutation(scope: Scope) -> bool:
+    if allowed := [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()]:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed)
+def _is_cross_origin(scope: Scope) -> bool:
     method = str(scope.get("method") or "GET").upper()
-    path = str(scope.get("path") or "/")
-    if method not in _MUTATING_METHODS or not path.startswith("/api/"):
+    if method not in _MUTATING or not str(scope.get("path") or "/").startswith("/api/"):
         return False
-
-    origin_val: str | None = None
-    host_val: str | None = None
-    for raw_name, raw_val in scope.get("headers") or ():
-        name = raw_name.decode("latin-1").lower()
-        if name == "origin":
-            origin_val = raw_val.decode("latin-1").strip()
-        elif name == "host":
-            host_val = raw_val.decode("latin-1").strip().lower()
-
-    if not origin_val:
+    hdrs = dict(_hdr_pairs(scope))
+    origin, host = hdrs.get("origin"), (hdrs.get("host") or "").lower()
+    if not origin:
         return False
-    if origin_val.lower() == "null":
+    if origin.lower() == "null":
         return True
-
-    raw_allowed = os.environ.get("ALLOWED_ORIGINS", "").strip()
-    if raw_allowed:
-        allowed_set = {o.strip().lower() for o in raw_allowed.split(",") if o.strip()}
-        if origin_val.lower() in allowed_set:
-            return False
-
-    parsed_origin = urlsplit(origin_val)
-    origin_netloc = parsed_origin.netloc.lower()
-    if not origin_netloc or not host_val:
-        return True
-    return origin_netloc != host_val
-
-
+    raw_allowed = os.environ.get("ALLOWED_ORIGINS", "")
+    if origin.lower() in {o.strip().lower() for o in raw_allowed.split(",") if o.strip()}:
+        return False
+    netloc = urlsplit(origin).netloc.lower()
+    return not netloc or not host or netloc != host
+async def _close_sse_gens(state: object) -> None:
+    sse = state.get("_sse_stream_generators") if isinstance(state, dict) else None
+    for gen in sse if isinstance(sse, list) else ():
+        aclose = getattr(gen, "aclose", None)
+        if not getattr(gen, "ag_running", False) and callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                logger.debug("http.sse_gen_cleanup_failed", exc_info=True)
 class RequestLoggingMiddleware:
-    """Streaming-safe ASGI middleware binding X-Request-ID, security headers, and Origin check."""
-
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
-        request_id, active_secrets = _extract_request_headers(scope)
+        req_id, secrets = _extract_headers(scope)
         state = scope.setdefault("state", {})
         if isinstance(state, dict):
-            state["request_id"] = request_id
-            state["_active_secrets"] = active_secrets
-        method = str(scope.get("method") or "GET")
-        path = str(scope.get("path") or "/")
-        status_code = 500
-        start = time.perf_counter()
-
-        async def _send_with_headers(message: Message) -> None:
+            state["request_id"], state["_active_secrets"] = req_id, secrets
+        method, path = str(scope.get("method") or "GET"), str(scope.get("path") or "/")
+        status_code, start = 500, time.perf_counter()
+        async def _send(message: Message) -> None:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = int(message.get("status", 500))
-                headers = list(message.get("headers") or [])
-                existing = {k.lower() for k, _ in headers}
-                if b"x-request-id" not in existing:
-                    headers.append((b"x-request-id", request_id.encode("latin-1")))
-                for hdr_k, hdr_v in _SECURITY_RESPONSE_HEADERS:
-                    if hdr_k not in existing:
-                        headers.append((hdr_k, hdr_v))
-                message = {**message, "headers": headers}
+                hdrs = list(message.get("headers") or [])
+                seen = {k.lower() for k, _ in hdrs}
+                req_hdr = (b"x-request-id", req_id.encode("latin-1"))
+                hdrs.extend((k, v) for k, v in (req_hdr, *_SEC_HEADERS) if k not in seen)
+                message = {**message, "headers": hdrs}
             await send(message)
-
-        with bind_log_context(request_id=request_id, secrets=active_secrets):
+        with bind_log_context(request_id=req_id, secrets=secrets):
             try:
-                if _is_cross_origin_api_mutation(scope):
-                    resp = JSONResponse(
-                        status_code=403,
-                        content=ErrorResponse(
-                            error=ErrorDetail(
-                                code="CROSS_ORIGIN_FORBIDDEN",
-                                message="Cross-origin state-changing API requests are forbidden.",
-                            )
-                        ).model_dump(),
-                    )
-                    await resp(scope, receive, _send_with_headers)
+                if _is_cross_origin(scope):
+                    msg = "Cross-origin state-changing API requests are forbidden."
+                    await _err_json(403, "CROSS_ORIGIN_FORBIDDEN", msg)(scope, receive, _send)
                     return
-                await self.app(scope, receive, _send_with_headers)
+                await self.app(scope, receive, _send)
             finally:
-                sse_gens = state.get("_sse_stream_generators") if isinstance(state, dict) else None
-                if isinstance(sse_gens, list):
-                    for gen in sse_gens:
-                        if not getattr(gen, "ag_running", False):
-                            aclose_fn = getattr(gen, "aclose", None)
-                            if callable(aclose_fn):
-                                try:
-                                    await aclose_fn()
-                                except Exception:
-                                    logger.debug("http.sse_gen_cleanup_failed", exc_info=True)
-                duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
-                log_fn = logger.debug if path.startswith("/assets/") else logger.info
-                log_fn(
-                    "http.request",
-                    extra={
-                        "event": "http.request",
-                        "method": method,
-                        "path": path,
-                        "status_code": status_code,
-                        "duration_ms": duration_ms,
-                    },
-                )
+                await _close_sse_gens(state)
+                fn = logger.debug if path.startswith("/assets/") else logger.info
+                ms = round((time.perf_counter() - start) * 1000.0, 2)
+                _log_http(fn, "http.request", status_code, path, method=method, duration_ms=ms)

@@ -1,292 +1,133 @@
-"""Isolated per-session ArtifactStore and safe workspace export."""
-
 from __future__ import annotations
 
-import os
+import contextlib
 import posixpath
 import shutil
-import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from backend.app.domains.artifacts.entities import (
-    ArtifactDoc,
-    ArtifactKind,
-    FileDiff,
-    FileHunks,
-    WalkthroughChunk,
-    WalkthroughPlan,
-)
-from backend.app.domains.artifacts.walkthrough_diff import (
-    ParsedFileDiff,
-    ParsedHunk,
-    build_default_walkthrough_plan,
-)
-from backend.app.shared.errors import (
-    ArtifactNotFoundError,
-    DomainError,
-    InvalidWorkspaceError,
-    PathEscapeError,
-)
+from backend.app.domains.artifacts import entities as e
+from backend.app.domains.artifacts.walkthrough_diff import build_default_walkthrough_plan
+from backend.app.shared import errors as err
 
-_KIND_TO_FILENAME: dict[ArtifactKind, tuple[str, str]] = {
-    ArtifactKind.IMPLEMENTATION_PLAN: ("implementation_plan.md", "Implementation Plan"),
-    ArtifactKind.TASK: ("task.md", "Task Checklist"),
-    ArtifactKind.WALKTHROUGH: ("walkthrough.md", "Walkthrough"),
+_KIND_META: dict[e.ArtifactKind, tuple[str, str]] = {
+    e.ArtifactKind.IMPLEMENTATION_PLAN: ("implementation_plan.md", "Implementation Plan"),
+    e.ArtifactKind.TASK: ("task.md", "Task Checklist"),
+    e.ArtifactKind.WALKTHROUGH: ("walkthrough.md", "Walkthrough"),
 }
+_PROT_NAMES = frozenset({"agents.md", "claude.md", "review.md", "test_architecture_boundaries.py"})
+_PROT_PFX = (".github/workflows/", ".claude/hooks/", ".git/")
 
-_PROTECTED_GOVERNANCE_NAMES: frozenset[str] = frozenset(
-    {"agents.md", "claude.md", "review.md", "test_architecture_boundaries.py"}
-)
-_PROTECTED_GOVERNANCE_PREFIXES: tuple[str, ...] = (
-    ".github/workflows/",
-    ".claude/hooks/",
-    ".git/",
-)
-
-
-def _is_protected_export_path(rel_posix: str) -> bool:
+def _is_protected(rel_posix: str) -> bool:
     norm = posixpath.normpath("/" + rel_posix.strip().replace("\\", "/")).lstrip("/").lower()
     if not norm or norm in {".", ".git", ".github", ".claude"}:
         return True
-    if any(norm.startswith(prefix) for prefix in _PROTECTED_GOVERNANCE_PREFIXES):
-        return True
-    basename = norm.rsplit("/", 1)[-1]
-    return basename in _PROTECTED_GOVERNANCE_NAMES
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-
+    return any(norm.startswith(p) for p in _PROT_PFX) or norm.rsplit("/", 1)[-1] in _PROT_NAMES
+def _read_doc(path: Path, kind: e.ArtifactKind) -> e.ArtifactDoc | None:
+    with contextlib.suppress(FileNotFoundError):
+        if path.is_file():
+            ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+            return e.ArtifactDoc(
+                kind=kind, title=_KIND_META[kind][1],
+                content=path.read_text("utf-8", errors="replace"), updated_at=ts,
+            )
+    return None
 
 class ArtifactStore:
-    """Manages isolated per-session artifacts outside the target repository."""
-
     def __init__(self, artifacts_root: Path) -> None:
         self._root = artifacts_root.resolve()
         self._root.mkdir(parents=True, exist_ok=True)
-
-    def _resolve_session_dir(self, session_id: str, *, create: bool) -> Path:
-        raw = session_id.strip()
-        if not raw or "/" in raw or "\\" in raw or "\x00" in raw or raw in {".", ".."}:
-            raise PathEscapeError(session_id)
-        target = (self._root / raw).resolve()
-        try:
-            target.relative_to(self._root)
-        except ValueError as exc:
-            raise PathEscapeError(session_id) from exc
-        if target == self._root:
-            raise PathEscapeError(session_id)
+    def _sdir(self, session_id: str, *, create: bool) -> Path:
+        target = err.safe_child_dir(self._root, session_id)
         if create:
             target.mkdir(parents=True, exist_ok=True)
         return target
-
     def session_dir(self, session_id: str) -> Path:
-        return self._resolve_session_dir(session_id, create=True)
-
-    def write_artifact(self, session_id: str, kind: ArtifactKind, content: str) -> ArtifactDoc:
-        filename, title = _KIND_TO_FILENAME[kind]
-        path = self._resolve_session_dir(session_id, create=True) / filename
-        _atomic_write_text(path, content)
-        stat = path.stat()
-        return ArtifactDoc(
-            kind=kind,
-            title=title,
-            content=content,
-            updated_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
-        )
-
-    def get_artifact(self, session_id: str, kind: ArtifactKind) -> ArtifactDoc:
-        filename, title = _KIND_TO_FILENAME[kind]
-        path = self._resolve_session_dir(session_id, create=False) / filename
-        try:
-            if not path.is_file():
-                raise ArtifactNotFoundError(kind.value)
-            stat = path.stat()
-            content = path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError as exc:
-            raise ArtifactNotFoundError(kind.value) from exc
-        return ArtifactDoc(
-            kind=kind,
-            title=title,
-            content=content,
-            updated_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
-        )
-
-    def list_artifacts(self, session_id: str) -> list[ArtifactDoc]:
-        sdir = self._resolve_session_dir(session_id, create=False)
-        if not sdir.is_dir():
+        return self._sdir(session_id, create=True)
+    def write_artifact(self, session_id: str, kind: e.ArtifactKind, content: str) -> e.ArtifactDoc:
+        fn, title = _KIND_META[kind]
+        path = self._sdir(session_id, create=True) / fn
+        err.atomic_write(path, content)
+        ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+        return e.ArtifactDoc(kind=kind, title=title, content=content, updated_at=ts)
+    def get_artifact(self, session_id: str, kind: e.ArtifactKind) -> e.ArtifactDoc:
+        path = self._sdir(session_id, create=False) / _KIND_META[kind][0]
+        if (doc := _read_doc(path, kind)) is None:
+            raise err.ArtifactNotFoundError(kind.value)
+        return doc
+    def list_artifacts(self, session_id: str) -> list[e.ArtifactDoc]:
+        if not (sdir := self._sdir(session_id, create=False)).is_dir():
             return []
-        docs: list[ArtifactDoc] = []
-        for kind, (filename, title) in _KIND_TO_FILENAME.items():
-            path = sdir / filename
-            try:
-                if path.is_file():
-                    stat = path.stat()
-                    docs.append(
-                        ArtifactDoc(
-                            kind=kind,
-                            title=title,
-                            content=path.read_text(encoding="utf-8", errors="replace"),
-                            updated_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
-                        )
-                    )
-            except FileNotFoundError:
-                continue
-        return docs
-
-    def snapshot_mtimes(self, session_id: str) -> dict[ArtifactKind, float]:
-        sdir = self._resolve_session_dir(session_id, create=False)
-        if not sdir.is_dir():
-            return {}
-        mtimes: dict[ArtifactKind, float] = {}
-        for kind, (filename, _) in _KIND_TO_FILENAME.items():
-            path = sdir / filename
-            try:
-                if path.is_file():
-                    mtimes[kind] = path.stat().st_mtime_ns
-            except FileNotFoundError:
-                continue
-        return mtimes
-
-    def save_walkthrough_plan(self, session_id: str, plan: WalkthroughPlan) -> None:
-        path = self._resolve_session_dir(session_id, create=True) / "walkthrough_plan.json"
-        _atomic_write_text(path, plan.model_dump_json(indent=2))
-
-    def get_walkthrough_plan(self, session_id: str) -> WalkthroughPlan | None:
-        path = self._resolve_session_dir(session_id, create=False) / "walkthrough_plan.json"
-        try:
-            if not path.is_file():
-                return None
-            return WalkthroughPlan.model_validate_json(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValidationError, ValueError):
-            return None
-
-    def build_and_save_walkthrough_plan(
-        self,
-        session_id: str,
-        file_diffs: Sequence[FileDiff],
-        *,
-        git_head: str = "",
-    ) -> WalkthroughPlan:
-        parsed_diffs = [
-            ParsedFileDiff(
-                path=f.path,
-                status=f.status,
-                hunks=[
-                    ParsedHunk(
-                        path=h.path,
-                        name=h.name,
-                        old_start=h.old_start,
-                        old_count=h.old_count,
-                        new_start=h.new_start,
-                        new_count=h.new_count,
-                        header=h.header,
-                        lines=tuple(h.lines),
-                    )
-                    for h in f.hunks
-                ],
+        return [d for k, (fn, _) in _KIND_META.items() if (d := _read_doc(sdir / fn, k))]
+    def snapshot_mtimes(self, session_id: str) -> dict[e.ArtifactKind, float]:
+        out: dict[e.ArtifactKind, float] = {}
+        if (sdir := self._sdir(session_id, create=False)).is_dir():
+            for k, (fn, _) in _KIND_META.items():
+                with contextlib.suppress(FileNotFoundError):
+                    if (p := sdir / fn).is_file():
+                        out[k] = p.stat().st_mtime_ns
+        return out
+    def save_walkthrough_plan(self, session_id: str, plan: e.WalkthroughPlan) -> None:
+        path = self._sdir(session_id, create=True) / "walkthrough_plan.json"
+        err.atomic_write(path, plan.model_dump_json(indent=2))
+    def get_walkthrough_plan(self, session_id: str) -> e.WalkthroughPlan | None:
+        path = self._sdir(session_id, create=False) / "walkthrough_plan.json"
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError, ValidationError, ValueError):
+            return e.WalkthroughPlan.model_validate_json(path.read_text("utf-8"))
+        return None
+    def sync_walkthrough(
+        self, session_id: str, file_diffs: Sequence[e.FileDiff], *, git_head: str = ""
+    ) -> None:
+        if not file_diffs:
+            (self._sdir(session_id, create=False) / "walkthrough_plan.json").unlink(missing_ok=True)
+            return
+        p = build_default_walkthrough_plan(file_diffs, git_head=git_head)
+        chunks = [
+            e.WalkthroughChunk(
+                id=c.id, title=c.title, explanation=c.explanation,
+                file_hunks=[e.FileHunks(path=fp, hunks=hs) for fp, hs in c.file_hunks.items()],
             )
-            for f in file_diffs
+            for c in p.chunks
         ]
-        parsed = build_default_walkthrough_plan(parsed_diffs, git_head=git_head)
-        plan = WalkthroughPlan(
-            git_head=parsed.git_head,
-            chunks=[
-                WalkthroughChunk(
-                    id=c.id,
-                    title=c.title,
-                    explanation=c.explanation,
-                    file_hunks=[
-                        FileHunks(path=path, hunks=hunks) for path, hunks in c.file_hunks.items()
-                    ],
-                )
-                for c in parsed.chunks
-            ],
-            other_files=parsed.other_files,
-        )
+        plan = e.WalkthroughPlan(git_head=p.git_head, chunks=chunks, other_files=p.other_files)
         self.save_walkthrough_plan(session_id, plan)
-        return plan
-
-    def clear_walkthrough_plan(self, session_id: str) -> None:
-        path = self._resolve_session_dir(session_id, create=False) / "walkthrough_plan.json"
-        path.unlink(missing_ok=True)
-
     def delete_session_artifacts(self, session_id: str) -> None:
-        target = self._resolve_session_dir(session_id, create=False)
-        if target.is_dir():
+        if (target := self._sdir(session_id, create=False)).is_dir():
             shutil.rmtree(target, ignore_errors=True)
-
     def save_to_workspace(
-        self,
-        session_id: str,
-        kind: ArtifactKind,
-        *,
-        workspace_path: str,
-        relative_path: str,
+        self, session_id: str, kind: e.ArtifactKind, *, workspace_path: str, relative_path: str
     ) -> Path:
         doc = self.get_artifact(session_id, kind)
-        root = Path(workspace_path).expanduser().resolve()
-        if not root.exists() or not root.is_dir():
-            raise InvalidWorkspaceError(workspace_path)
+        if not (root := Path(workspace_path).expanduser().resolve()).is_dir():
+            raise err.InvalidWorkspaceError(workspace_path)
         clean_rel = relative_path.strip().replace("\\", "/").lstrip("/")
         if not clean_rel or ".." in Path(clean_rel).parts:
-            raise PathEscapeError(relative_path)
+            raise err.PathEscapeError(relative_path)
         if not clean_rel.lower().endswith(".md"):
-            raise DomainError(
-                "Artifact export path must end with '.md'.",
-                status_code=400,
-                code="INVALID_ARTIFACT_PATH",
-            )
-        lexical_target = root / clean_rel
-        # Refuse symlink traversal at leaf or intermediate workspace directories
-        cur = lexical_target
+            raise err.DomainError("Export path must end with '.md'.", 400, "INVALID_ARTIFACT_PATH")
+        cur = lexical = root / clean_rel
         while cur != root and root in cur.parents:
             if cur.is_symlink():
-                raise PathEscapeError(relative_path)
+                raise err.PathEscapeError(relative_path)
             cur = cur.parent
-
-        target = lexical_target.resolve()
-        try:
-            rel_posix = target.relative_to(root).as_posix()
-        except ValueError as exc:
-            raise PathEscapeError(relative_path) from exc
-
+        if not (target := lexical.resolve()).is_relative_to(root):
+            raise err.PathEscapeError(relative_path)
+        rel_posix = target.relative_to(root).as_posix()
         if target == root or target.is_dir():
-            raise DomainError(
-                "Artifact export path must point to a Markdown file, not a directory.",
-                status_code=400,
-                code="INVALID_ARTIFACT_PATH",
-            )
-        if not rel_posix.lower().endswith(".md") or _is_protected_export_path(rel_posix):
-            raise DomainError(
-                f"Overwriting governance or protected path '{rel_posix}' is forbidden.",
-                status_code=403,
-                code="GOVERNANCE_PATH_PROTECTED",
-            )
-        _atomic_write_text(target, doc.content)
+            raise err.DomainError("Export path must be Markdown.", 400, "INVALID_ARTIFACT_PATH")
+        if not rel_posix.lower().endswith(".md") or _is_protected(rel_posix):
+            raise err.DomainError("Protected path.", 403, "GOVERNANCE_PATH_PROTECTED")
+        err.atomic_write(target, doc.content)
         return target
-
     @staticmethod
     def render_todos_markdown(todos: list[dict[str, object]]) -> str:
-        lines = ["# Tasks", ""]
-        for item in todos:
-            content = str(item.get("content") or "").strip()
-            status = str(item.get("status") or "pending").lower()
-            if status == "completed":
-                lines.append(f"- [x] {content}")
-            elif status == "in_progress":
-                lines.append(f"- [ ] **(In Progress)** {content}")
-            else:
-                lines.append(f"- [ ] {content}")
-        return "\n".join(lines).rstrip() + "\n"
+        pfx = {"completed": "- [x]", "in_progress": "- [ ] **(In Progress)**"}
+        items = [
+            f"{pfx.get(str(t.get('status') or 'pending').lower(), '- [ ]')} "
+            f"{str(t.get('content') or '').strip()}"
+            for t in todos
+        ]
+        return "\n".join(["# Tasks", "", *items]).rstrip() + "\n"

@@ -1,5 +1,3 @@
-"""SessionService coordinating session lifecycle, streaming runs, and HITL resume."""
-
 from __future__ import annotations
 
 import asyncio
@@ -9,1105 +7,418 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, cast
 
 from backend.app.domains.agent.harness import DeepAgentHarness, HarnessEvent
 from backend.app.domains.agent.workspace import WorkspaceInspector
 from backend.app.domains.artifacts.store import ArtifactStore
-from backend.app.domains.sessions.entities import (
-    ChatMessage,
-    ModelStepMetric,
-    PendingInterrupt,
-    Project,
-    ProjectMemory,
-    QuestionAnswer,
-    RevertSessionResult,
-    RunMode,
-    Session,
-    SessionStatus,
-    SteerSessionResult,
-    StreamEvent,
-    ToolCallRecord,
-    TurnTrace,
-    UserQuestionItem,
-)
-from backend.app.domains.sessions.memory_store import (
-    MAX_PROJECT_MEMORY_BYTES,
-    ProjectMemoryStore,
-)
+from backend.app.domains.sessions import entities as e
+from backend.app.domains.sessions.memory_store import ProjectMemoryStore
 from backend.app.domains.sessions.repository import SessionRepository
+from backend.app.shared import errors as err
 from backend.app.shared.config import AppConfig
-from backend.app.shared.errors import (
-    DomainError,
-    InvalidInterruptResumeError,
-    InvalidWorkspaceError,
-)
 from backend.app.shared.llm_credentials import LLMCredentials
 from backend.app.shared.logging import bind_log_context
 
 logger = logging.getLogger(__name__)
+_Q_DEC, _A_DEC = frozenset({"answer", "skip"}), frozenset({"approve", "revise", "deny"})
+_STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
+_SKIP_TXT, _QA_PFX = "(건너뜀 — 추천안으로 진행)", ("Q. ", "1. Q. ", "질문 건너뜀")
+_Stamp = Literal["passed", "failed", "none", "not_needed"]
 
-_QUESTION_DECISIONS = frozenset({"answer", "skip"})
-_APPROVAL_DECISIONS = frozenset({"approve", "revise", "deny"})
-
-
-def _format_qa_user_message(
-    questions: list[UserQuestionItem],
-    decision: str,
-    answers: list[QuestionAnswer],
-    feedback: str | None,
+def _uid() -> str:
+    return uuid.uuid4().hex[:12]
+def _log(event: str, *, warn: bool = False, **fields: object) -> None:
+    (logger.warning if warn else logger.info)(event, extra={"event": event, **fields})
+def _ans_text(ans: e.QuestionAnswer | None) -> str:
+    if ans is None or ans.skipped:
+        return _SKIP_TXT
+    return (ans.custom_text or "").strip() or (ans.selected_option or "").strip() or _SKIP_TXT
+def _format_qa(
+    qs: list[e.UserQuestionItem], dec: str, ans: list[e.QuestionAnswer], fb: str | None
 ) -> str:
-    """Format answered or skipped clarifying questions into a concise timeline user message."""
-    if decision == "skip" and not answers:
-        if len(questions) == 1:
-            return f"Q. {questions[0].question}\nA. (건너뜀 — 추천안으로 진행)"
-        lines = ["질문 건너뜀 (추천안으로 진행)"]
-        for idx, item in enumerate(questions, start=1):
-            lines.append(f"{idx}. {item.question}")
-        return "\n".join(lines)
-
-    entries: list[tuple[str, str]] = []
-    for idx, item in enumerate(questions):
-        ans: QuestionAnswer | None = answers[idx] if idx < len(answers) else None
-        if ans is None:
-            for candidate in answers:
-                if candidate.question.strip() == item.question.strip():
-                    ans = candidate
-                    break
-        if ans is None or ans.skipped:
-            ans_text = "(건너뜀 — 추천안으로 진행)"
-        else:
-            custom = (ans.custom_text or "").strip()
-            selected = (ans.selected_option or "").strip()
-            ans_text = custom or selected or "(건너뜀 — 추천안으로 진행)"
-        entries.append((item.question, ans_text))
-
-    if not entries and answers:
-        for ans in answers:
-            custom = (ans.custom_text or "").strip()
-            selected = (ans.selected_option or "").strip()
-            ans_text = (
-                "(건너뜀 — 추천안으로 진행)"
-                if ans.skipped
-                else (custom or selected or "(건너뜀 — 추천안으로 진행)")
-            )
-            entries.append((ans.question, ans_text))
-
-    if len(entries) == 1:
-        q_text, a_text = entries[0]
-        text = f"Q. {q_text}\nA. {a_text}"
-    else:
-        blocks = [
-            f"{idx}. Q. {q_text}\n   A. {a_text}"
-            for idx, (q_text, a_text) in enumerate(entries, start=1)
-        ]
-        text = "\n".join(blocks)
-
-    if feedback and feedback.strip():
-        text = f"{text}\n\n추가 메모: {feedback.strip()}"
-    return text
-
+    if dec == "skip" and not ans and len(qs) > 1:
+        lines = (f"{i}. {q.question}" for i, q in enumerate(qs, 1))
+        return "\n".join(["질문 건너뜀 (추천안으로 진행)", *lines])
+    by_q = {a.question.strip(): a for a in reversed(ans)}
+    pairs = [
+        (q.question, _ans_text(ans[i] if i < len(ans) else by_q.get(q.question.strip())))
+        for i, q in enumerate(qs)
+    ] or [(a.question, _ans_text(a)) for a in ans]
+    txt = (
+        f"Q. {pairs[0][0]}\nA. {pairs[0][1]}" if len(pairs) == 1
+        else "\n".join(f"{i}. Q. {q}\n   A. {a}" for i, (q, a) in enumerate(pairs, 1))
+    )
+    return f"{txt}\n\n추가 메모: {fb.strip()}" if fb and fb.strip() else txt
+def _stamp(raw: object) -> _Stamp | None:
+    return raw if isinstance(raw, str) and raw in _STAMPS else None  # type: ignore[return-value]
+def _slist(raw: object) -> list[str]:
+    return [str(p) for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+def _trace(raw: object, steps: list[e.ModelStepMetric], start: float) -> e.TurnTrace | None:
+    if isinstance(raw, dict):
+        with contextlib.suppress(ValueError):
+            return e.TurnTrace.model_validate(raw)
+        return None
+    if not steps:
+        return None
+    dur = max(0, round((time.perf_counter() - start) * 1000))
+    return e.TurnTrace(
+        duration_ms=dur, input_tokens=sum(s.input_tokens for s in steps),
+        output_tokens=sum(s.output_tokens for s in steps), steps=list(steps),
+    )
+def _apply_tool_ev(
+    ev: str, d: dict[str, object], t_map: dict[str, e.ToolCallRecord], t_start: dict[str, float]
+) -> None:
+    if ev == "tool_start":
+        tid, rp = str(d.get("id") or uuid.uuid4().hex[:8]), d.get("parent_id")
+        t_start[tid] = time.perf_counter()
+        t_map[tid] = e.ToolCallRecord(
+            id=tid, name=str(d.get("name") or ""),
+            args=dict(a) if isinstance(a := d.get("args"), dict) else {},
+            subagent=s if isinstance(s := d.get("subagent"), str) else None,
+            parent_id=rp if isinstance(rp, str) and rp else None,
+        )
+        return
+    tid = str(d.get("id") or "")
+    t0 = t_start.get(tid)
+    dur = max(0, round((time.perf_counter() - t0) * 1000)) if t0 is not None else None
+    if dur is not None:
+        d["duration_ms"] = dur
+    if tc := t_map.get(tid):
+        if tc.parent_id and "parent_id" not in d:
+            d["parent_id"] = tc.parent_id
+        upd = {
+            "output": str(d.get("output") or ""),
+            "status": str(d.get("status") or "success"), "duration_ms": dur,
+        }
+        t_map[tid] = tc.model_copy(update=upd)
+async def _close_raw(raw_stream: object) -> None:
+    if callable(aclose := getattr(raw_stream, "aclose", None)):
+        try:
+            await aclose()
+        except (Exception, asyncio.CancelledError, GeneratorExit):
+            logger.debug("sse.raw_stream_close_failed", exc_info=True)
 
 class SessionService:
-    """Orchestrates session persistence, workspace validation, and agent SSE streaming."""
-
     def __init__(
-        self,
-        *,
-        config: AppConfig,
-        repo: SessionRepository,
-        artifact_store: ArtifactStore,
-        workspace_inspector: WorkspaceInspector,
-        harness: DeepAgentHarness,
+        self, *, config: AppConfig, repo: SessionRepository, artifact_store: ArtifactStore,
+        workspace_inspector: WorkspaceInspector, harness: DeepAgentHarness,
         memories_root: Path | None = None,
         on_delete_session_thread: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
-        self._config = config
-        self._repo = repo
-        self._artifact_store = artifact_store
-        self._workspace_inspector = workspace_inspector
-        self._harness = harness
-        self._memory_store = ProjectMemoryStore(memories_root or config.memories_root)
-        self._on_delete_session_thread = on_delete_session_thread
-        self._active_stream_sessions: set[str] = set()
+        self._config, self.repo, self._harness = config, repo, harness
+        self._artifact_store, self._workspace_inspector = artifact_store, workspace_inspector
+        self.memory_store = ProjectMemoryStore(memories_root or config.memories_root)
+        self._delete_thread = on_delete_session_thread or harness.delete_thread
+        self._active_runs: set[str] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
-
-    def _lock_for(self, session_id: str) -> asyncio.Lock:
-        lock = self._session_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._session_locks[session_id] = lock
-        return lock
-
+    def _guard_idle(self, sid: str, msg: str = "Session is already actively streaming.") -> None:
+        if sid in self._active_runs:
+            raise err.DomainError(msg, 409, "SESSION_RUNNING")
+    async def _patch(self, s: e.Session, **changes: object) -> e.Session:
+        return cast(e.Session, await self.repo.patch_session(s, **changes))
+    async def _append_msg(
+        self, sid: str, role: Literal["user", "assistant"], txt: str, **kw: object
+    ) -> e.ChatMessage:
+        m = e.ChatMessage(id=_uid(), session_id=sid, role=role, content=txt, **kw)  # type: ignore[arg-type]
+        return await self.repo.append_message(m)
+    async def _purge_session(self, sid: str) -> None:
+        self._session_locks.pop(sid, None)
+        await asyncio.to_thread(self._artifact_store.delete_session_artifacts, sid)
+        await self._delete_thread(sid)
+    async def _sync_walkthrough(self, sid: str, ws_path: str) -> None:
+        diff = await self._workspace_inspector.get_diff(ws_path)
+        self._artifact_store.sync_walkthrough(sid, diff.files, git_head=diff.git_head)
     async def recover_interrupted_runs(self) -> int:
-        """Reset stale RUNNING sessions left over from a prior crashed/restarted process."""
-        sessions = await self._repo.list_sessions()
-        recovered = 0
-        for sess in sessions:
-            if sess.status == SessionStatus.RUNNING and sess.id not in self._active_stream_sessions:
-                await self._repo.update_session(
-                    sess.model_copy(
-                        update={
-                            "status": SessionStatus.IDLE,
-                            "pending_interrupt": None,
-                        }
-                    )
-                )
-                recovered += 1
-        if recovered > 0:
-            logger.info(
-                "session.recovered_stale_runs",
-                extra={"event": "session.recovered_stale_runs", "count": recovered},
-            )
-        return recovered
-
-    async def validate_stream_start(self, session_id: str) -> Session:
-        """Pre-flight check before opening the SSE stream so concurrent runs return HTTP 409."""
-        session = await self._repo.get_session(session_id)
-        if session.id in self._active_stream_sessions:
-            raise DomainError(
-                "Session is already actively streaming. Wait for completion or stop it first.",
-                status_code=409,
-                code="SESSION_RUNNING",
-            )
-        return session
-
-    async def list_projects(self) -> list[Project]:
-        projects = await self._repo.list_projects()
-        if not projects:
-            default_proj = await self.create_project(str(self._config.default_workspace_path))
-            return [default_proj]
-        enriched: list[Project] = []
-        for proj in projects:
-            enriched.append(await self._enrich_project(proj))
-        return enriched
-
-    async def create_project(self, workspace_path: str) -> Project:
-        info = await self._workspace_inspector.validate_workspace(workspace_path)
-        existing = await self._repo.get_project_by_path(info.path)
-        if existing is not None:
-            return existing.model_copy(
-                update={"is_git_repo": info.is_git_repo, "branch": info.branch}
-            )
-        now = datetime.now(UTC)
-        project = Project(
-            id=uuid.uuid4().hex[:12],
-            name=info.name,
-            path=info.path,
-            is_git_repo=info.is_git_repo,
-            branch=info.branch,
-            created_at=now,
-            updated_at=now,
+        cnt = 0
+        for s in await self.repo.list_sessions():
+            if s.status == e.SessionStatus.RUNNING and s.id not in self._active_runs:
+                await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
+                cnt += 1
+        if cnt:
+            _log("session.recovered_stale_runs", count=cnt)
+        return cnt
+    async def validate_stream_start(self, session_id: str) -> e.Session:
+        s = await self.repo.get_session(session_id)
+        self._guard_idle(s.id)
+        return s
+    async def list_projects(self) -> list[e.Project]:
+        if not (projects := await self.repo.list_projects()):
+            return [await self.create_project(str(self._config.default_workspace_path))]
+        out: list[e.Project] = []
+        for p in projects:
+            try:
+                i = await self._workspace_inspector.validate_workspace(p.path)
+                upd = {"name": i.name, "is_git_repo": i.is_git_repo, "branch": i.branch}
+                out.append(p.model_copy(update=upd))
+            except err.InvalidWorkspaceError as exc:
+                _log("project.workspace_invalid", warn=True, project_id=p.id, detail=exc.message)
+                out.append(p)
+        return out
+    async def create_project(self, workspace_path: str) -> e.Project:
+        i = await self._workspace_inspector.validate_workspace(workspace_path)
+        if ex := await self.repo.get_project_by_path(i.path):
+            return ex.model_copy(update={"is_git_repo": i.is_git_repo, "branch": i.branch})
+        p = e.Project(
+            id=_uid(), name=i.name, path=i.path, is_git_repo=i.is_git_repo, branch=i.branch
         )
-        await self._repo.create_project(project)
-        return project
-
-    async def _delete_session_thread(self, session_id: str) -> None:
-        if self._on_delete_session_thread is not None:
-            await self._on_delete_session_thread(session_id)
-        elif hasattr(self._harness, "delete_thread"):
-            await self._harness.delete_thread(session_id)
-
+        return await self.repo.create_project(p)
     async def delete_project(self, project_id: str) -> None:
-        all_sessions = await self._repo.list_sessions()
-        if any(
-            s.project_id == project_id and s.id in self._active_stream_sessions
-            for s in all_sessions
-        ):
-            raise DomainError(
-                "Cannot delete project while one of its sessions is actively streaming.",
-                status_code=409,
-                code="SESSION_RUNNING",
-            )
-        deleted_sessions = await self._repo.delete_project(project_id)
-        for sid in deleted_sessions:
-            self._session_locks.pop(sid, None)
-            await asyncio.to_thread(self._artifact_store.delete_session_artifacts, sid)
-            await self._delete_session_thread(sid)
-        await asyncio.to_thread(self._memory_store.delete_project_dir, project_id)
-
-    async def get_project_memory(self, project_id: str) -> ProjectMemory:
-        project = await self._repo.get_project(project_id)
-        content, updated_at, has_repo_agents_md = await asyncio.to_thread(
-            lambda: (
-                *self._memory_store.read(project.id),
-                (Path(project.path) / "AGENTS.md").is_file(),
-            )
-        )
-        return ProjectMemory(
-            project_id=project.id,
-            content=content,
-            updated_at=updated_at,
-            has_repo_agents_md=has_repo_agents_md,
-            max_bytes=MAX_PROJECT_MEMORY_BYTES,
-        )
-
-    async def update_project_memory(self, project_id: str, content: str) -> ProjectMemory:
-        project = await self._repo.get_project(project_id)
-        saved, updated_at, has_repo_agents_md = await asyncio.to_thread(
-            lambda: (
-                *self._memory_store.write(project.id, content),
-                (Path(project.path) / "AGENTS.md").is_file(),
-            )
-        )
-        return ProjectMemory(
-            project_id=project.id,
-            content=saved,
-            updated_at=updated_at,
-            has_repo_agents_md=has_repo_agents_md,
-            max_bytes=MAX_PROJECT_MEMORY_BYTES,
-        )
-
-    async def clear_project_memory(self, project_id: str) -> None:
-        project = await self._repo.get_project(project_id)
-        await asyncio.to_thread(self._memory_store.clear, project.id)
-
-    async def _enrich_project(self, proj: Project) -> Project:
-        try:
-            info = await self._workspace_inspector.validate_workspace(proj.path)
-            return proj.model_copy(
-                update={"name": info.name, "is_git_repo": info.is_git_repo, "branch": info.branch}
-            )
-        except InvalidWorkspaceError as exc:
-            logger.warning(
-                "project.workspace_invalid",
-                extra={
-                    "event": "project.workspace_invalid",
-                    "project_id": proj.id,
-                    "workspace_path": proj.path,
-                    "detail": exc.message,
-                },
-            )
-            return proj
-
-    async def list_sessions(self) -> list[Session]:
-        return await self._repo.list_sessions()
-
+        sessions = await self.repo.list_sessions()
+        if any(s.project_id == project_id and s.id in self._active_runs for s in sessions):
+            raise err.DomainError("Cannot delete project while streaming.", 409, "SESSION_RUNNING")
+        for sid in await self.repo.delete_project(project_id):
+            await self._purge_session(sid)
+        await asyncio.to_thread(self.memory_store.delete_project_dir, project_id)
     async def create_session(
-        self,
-        *,
-        project_id: str | None = None,
-        workspace_path: str | None = None,
-        mode: RunMode = RunMode.ASK,
-        title: str = "New Session",
-    ) -> Session:
-        if project_id is not None:
-            project = await self._repo.get_project(project_id)
-            resolved_path = project.path
-            resolved_project_id = project.id
-        else:
-            target = workspace_path or str(self._config.default_workspace_path)
-            project = await self.create_project(target)
-            resolved_path = project.path
-            resolved_project_id = project.id
-        now = datetime.now(UTC)
-        session = Session(
-            id=uuid.uuid4().hex[:12],
-            project_id=resolved_project_id,
-            title=title.strip() or "New Session",
-            workspace_path=resolved_path,
-            mode=mode,
-            status=SessionStatus.IDLE,
-            created_at=now,
-            updated_at=now,
-        )
-        return await self._repo.create_session(session)
-
-    async def get_session_detail(self, session_id: str) -> tuple[Session, list[ChatMessage]]:
-        session = await self._repo.get_session(session_id)
-        messages = await self._repo.list_messages(session_id)
-        return session, messages
-
-    async def get_session_detail_page(
-        self,
-        session_id: str,
-        *,
-        limit: int = 20,
-    ) -> tuple[Session, list[ChatMessage], bool]:
-        session = await self._repo.get_session(session_id)
-        messages, has_more = await self._repo.list_messages_page(session_id, limit=limit)
-        return session, messages, has_more
-
-    async def list_messages_page(
-        self,
-        session_id: str,
-        *,
-        before_id: str | None = None,
-        limit: int = 20,
-    ) -> tuple[list[ChatMessage], bool]:
-        return await self._repo.list_messages_page(
-            session_id,
-            before_id=before_id,
-            limit=limit,
-        )
-
+        self, *, project_id: str | None = None, workspace_path: str | None = None,
+        mode: e.RunMode = e.RunMode.ASK, title: str = "New Session",
+    ) -> e.Session:
+        ws = workspace_path or str(self._config.default_workspace_path)
+        p = await (self.repo.get_project(project_id) if project_id else self.create_project(ws))
+        t = title.strip() or "New Session"
+        s = e.Session(id=_uid(), project_id=p.id, title=t, workspace_path=p.path, mode=mode)
+        return await self.repo.create_session(s)
+    async def get_session_detail(self, session_id: str) -> tuple[e.Session, list[e.ChatMessage]]:
+        return await self.repo.get_session(session_id), await self.repo.list_messages(session_id)
     async def update_session(
-        self,
-        session_id: str,
-        *,
-        title: str | None = None,
-        workspace_path: str | None = None,
-        mode: RunMode | None = None,
-    ) -> Session:
-        session = await self._repo.get_session(session_id)
+        self, session_id: str, *, title: str | None = None,
+        workspace_path: str | None = None, mode: e.RunMode | None = None,
+    ) -> e.Session:
+        s = await self.repo.get_session(session_id)
         if workspace_path is not None:
-            current_resolved = str(Path(session.workspace_path).expanduser().resolve())
-            candidate_resolved = str(Path(workspace_path).expanduser().resolve())
-            if candidate_resolved != current_resolved:
-                raise DomainError(
-                    "Cannot move an existing session to a different project workspace.",
-                    status_code=400,
-                    code="SESSION_PROJECT_IMMUTABLE",
-                    details={
-                        "session_id": session_id,
-                        "current_workspace_path": current_resolved,
-                        "requested_workspace_path": candidate_resolved,
-                    },
-                )
-        if mode is not None and mode != session.mode:
-            if session.id in self._active_stream_sessions:
-                raise DomainError(
-                    "Cannot change session mode while actively streaming.",
-                    status_code=409,
-                    code="SESSION_RUNNING",
-                )
-            if session.pending_interrupt is not None:
-                raise DomainError(
-                    "Resolve or cancel the pending approval/question before changing mode.",
-                    status_code=409,
-                    code="INTERRUPT_PENDING",
-                )
-        updated = session.model_copy(
-            update={
-                "title": title.strip() if title and title.strip() else session.title,
-                "mode": mode or session.mode,
-            }
-        )
-        return await self._repo.update_session(updated)
-
-    async def delete_session(self, session_id: str) -> None:
-        if session_id in self._active_stream_sessions:
-            raise DomainError(
-                "Cannot delete session while it is actively streaming. Stop the run first.",
-                status_code=409,
-                code="SESSION_RUNNING",
-            )
-        async with self._lock_for(session_id):
-            await self._repo.delete_session(session_id)
-            await asyncio.to_thread(self._artifact_store.delete_session_artifacts, session_id)
-            await self._delete_session_thread(session_id)
-        self._session_locks.pop(session_id, None)
-
-    async def revert_from_message(
-        self,
-        session_id: str,
-        message_id: str,
-    ) -> RevertSessionResult:
-        """Revert workspace files, transcript, and LangGraph state to before the target turn."""
-        async with self._lock_for(session_id):
-            return await self._revert_from_message_locked(session_id, message_id)
-
-    async def _revert_from_message_locked(
-        self,
-        session_id: str,
-        message_id: str,
-    ) -> RevertSessionResult:
-        session = await self._repo.get_session(session_id)
-        if session.status == SessionStatus.RUNNING or session.id in self._active_stream_sessions:
-            raise DomainError(
-                "Cannot revert while the session is actively streaming. Stop the run first.",
-                status_code=409,
-                code="SESSION_RUNNING",
-            )
-
-        all_messages = await self._repo.list_messages(session_id)
-        target_idx = next(
-            (idx for idx, msg in enumerate(all_messages) if msg.id == message_id),
-            None,
-        )
-        if target_idx is None:
-            raise DomainError(
-                f"Message '{message_id}' not found in session '{session_id}'.",
-                status_code=404,
-                code="MESSAGE_NOT_FOUND",
-            )
-
-        turn_start_idx = target_idx
-        if all_messages[turn_start_idx].role == "assistant":
-            while turn_start_idx > 0:
-                prev_msg = all_messages[turn_start_idx - 1]
-                if prev_msg.role == "assistant":
-                    turn_start_idx -= 1
-                    continue
-                # Walk past synthesized Q&A resume messages back to the originating user prompt
-                is_qa_resume = prev_msg.content.startswith(("Q. ", "1. Q. ", "질문 건너뜀"))
-                if is_qa_resume and turn_start_idx >= 2:
-                    turn_start_idx -= 1
-                    continue
-                turn_start_idx -= 1
-                break
-
-        removed_slice = all_messages[turn_start_idx:]
-        rewound_user_prompt: str | None = None
-        for msg in removed_slice:
-            if msg.role == "user" and not msg.content.startswith(("Q. ", "1. Q. ", "질문 건너뜀")):
-                rewound_user_prompt = msg.content
-                break
-        if rewound_user_prompt is None and removed_slice and removed_slice[0].role == "user":
-            rewound_user_prompt = removed_slice[0].content
-
-        checkpoint_ids_newest_first = [
-            msg.checkpoint_id
-            for msg in reversed(removed_slice)
-            if msg.checkpoint_id is not None
-        ]
-
-        if hasattr(self._harness, "revert_checkpoints"):
-            reverted_files = await self._harness.revert_checkpoints(
-                session.id,
-                Path(session.workspace_path),
-                checkpoint_ids_newest_first,
-            )
-        else:
-            reverted_files = []
-            await self._delete_session_thread(session.id)
-
-        await self._repo.truncate_messages_from(session.id, all_messages[turn_start_idx].id)
-        updated_session = await self._repo.update_session(
-            session.model_copy(
-                update={
-                    "status": SessionStatus.IDLE,
-                    "pending_interrupt": None,
+            cur = str(Path(s.workspace_path).expanduser().resolve())
+            req = str(Path(workspace_path).expanduser().resolve())
+            if req != cur:
+                det: dict[str, object] = {
+                    "session_id": session_id,
+                    "current_workspace_path": cur, "requested_workspace_path": req,
                 }
+                raise err.DomainError("Workspace immutable.", 400, "SESSION_PROJECT_IMMUTABLE", det)
+        if mode is not None and mode != s.mode:
+            self._guard_idle(s.id, "Cannot change mode while streaming.")
+            if s.pending_interrupt is not None:
+                raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
+        nt = title.strip() if title and title.strip() else s.title
+        return await self._patch(s, title=nt, mode=mode or s.mode)
+    async def delete_session(self, session_id: str) -> None:
+        self._guard_idle(session_id, "Cannot delete session while streaming.")
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            await self.repo.delete_session(session_id)
+            await self._purge_session(session_id)
+    async def revert_from_message(self, session_id: str, message_id: str) -> e.RevertSessionResult:
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            s = await self.repo.get_session(session_id)
+            if s.status == e.SessionStatus.RUNNING or s.id in self._active_runs:
+                raise err.DomainError("Cannot revert while streaming.", 409, "SESSION_RUNNING")
+            msgs = await self.repo.list_messages(session_id)
+            if (s_idx := next((i for i, m in enumerate(msgs) if m.id == message_id), None)) is None:
+                raise err.DomainError(f"Message '{message_id}' missing.", 404, "MESSAGE_NOT_FOUND")
+            if msgs[s_idx].role == "assistant":
+                while s_idx > 0:
+                    s_idx -= 1
+                    m = msgs[s_idx]
+                    if m.role != "assistant" and not (m.content.startswith(_QA_PFX) and s_idx):
+                        break
+            rem = msgs[s_idx:]
+            rewound = next(
+                (m.content for m in rem if m.role == "user" and not m.content.startswith(_QA_PFX)),
+                rem[0].content if rem and rem[0].role == "user" else None,
             )
-        )
-        await self._refresh_walkthrough_plan(session.id, session.workspace_path)
-        _, page_messages, has_more = await self.get_session_detail_page(session.id, limit=20)
-        logger.info(
-            "session.reverted",
-            extra={
-                "event": "session.reverted",
-                "session_id": session.id,
-                "from_message_id": all_messages[turn_start_idx].id,
-                "reverted_file_count": len(reverted_files),
-            },
-        )
-        return RevertSessionResult(
-            session=updated_session,
-            messages=page_messages,
-            has_more_messages=has_more,
-            reverted_files=reverted_files,
-            rewound_user_prompt=rewound_user_prompt,
-        )
-
-    async def stream_message(
-        self,
-        *,
-        session_id: str,
-        content: str,
-        mode: RunMode | None,
-        creds: LLMCredentials,
-        pinned_skills: list[str] | None = None,
-    ) -> AsyncIterator[StreamEvent]:
-        session = await self.validate_stream_start(session_id)
-        self._active_stream_sessions.add(session.id)
+            cids = [m.checkpoint_id for m in reversed(rem) if m.checkpoint_id is not None]
+            rev = await self._harness.revert_checkpoints(s.id, Path(s.workspace_path), cids)
+            await self.repo.truncate_messages_from(s.id, msgs[s_idx].id)
+            upd = await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
+            await self._sync_walkthrough(s.id, s.workspace_path)
+            p_msgs, more = await self.repo.list_messages_page(s.id, limit=20)
+            _log(
+                "session.reverted", session_id=s.id,
+                from_message_id=msgs[s_idx].id, reverted_file_count=len(rev),
+            )
+            return e.RevertSessionResult(
+                session=upd, messages=p_msgs, has_more_messages=more,
+                reverted_files=rev, rewound_user_prompt=rewound,
+            )
+    async def _execute_sse(
+        self, validate: Callable[[], Awaitable[e.Session]], creds: LLMCredentials,
+        prepare: Callable[[e.Session], Awaitable[tuple[e.Session, AsyncIterator[HarnessEvent]]]],
+    ) -> AsyncIterator[e.StreamEvent]:
+        s = await validate()
+        self._active_runs.add(s.id)
         try:
-            has_ckpt_fn = getattr(self._harness, "has_thread_checkpoint", None)
-            already_seeded = (
-                bool(await has_ckpt_fn(session.id)) if callable(has_ckpt_fn) else False
-            )
-            prior_history = (
-                []
-                if already_seeded
-                else [(m.role, m.content) for m in await self._repo.list_messages(session.id)]
-            )
-            active_mode = mode or session.mode
-            next_title = (
-                content.strip().splitlines()[0][:60]
-                if session.title == "New Session" and content.strip()
-                else session.title
-            )
-            session = await self._repo.update_session(
-                session.model_copy(
-                    update={
-                        "title": next_title,
-                        "mode": active_mode,
-                        "status": SessionStatus.RUNNING,
-                        "pending_interrupt": None,
-                    }
-                )
-            )
-            await self._repo.append_message(
-                ChatMessage(
-                    id=uuid.uuid4().hex[:12],
-                    session_id=session.id,
-                    role="user",
-                    content=content,
-                    created_at=datetime.now(UTC),
-                )
-            )
-
-            with bind_log_context(
-                session_id=session.id,
-                mode=active_mode.value,
-                secrets=(creds.api_key,),
-            ):
-                extra_kwargs: dict[str, object] = {}
-                if prior_history and "prior_messages" in inspect.signature(
-                    self._harness.stream_run
-                ).parameters:
-                    extra_kwargs["prior_messages"] = prior_history
-                raw_stream = self._harness.stream_run(
-                    session_id=session.id,
-                    workspace_path=Path(session.workspace_path),
-                    mode=active_mode.value,
-                    user_message=content,
-                    creds=creds,
-                    project_id=session.project_id or session.id,
-                    pinned_skills=pinned_skills,
-                    **extra_kwargs,  # type: ignore[arg-type]
-                )
-                async with contextlib.aclosing(
-                    self._consume_and_persist_stream(
-                        session,
-                        raw_stream,
-                        model=creds.model,
-                    )
-                ) as persisted_stream:
-                    async for ev in persisted_stream:
+            upd, raw = await prepare(s)
+            with bind_log_context(session_id=upd.id, mode=upd.mode.value, secrets=(creds.api_key,)):
+                async with contextlib.aclosing(self._persist_stream(upd, raw, creds.model)) as gen:
+                    async for ev in gen:
                         yield ev
         finally:
-            self._active_stream_sessions.discard(session.id)
-
+            self._active_runs.discard(s.id)
+    def stream_message(
+        self, *, session_id: str, content: str, mode: e.RunMode | None,
+        creds: LLMCredentials, pinned_skills: list[str] | None = None,
+    ) -> AsyncIterator[e.StreamEvent]:
+        async def _prep(s: e.Session) -> tuple[e.Session, AsyncIterator[HarnessEvent]]:
+            seeded = await self._harness.has_thread_checkpoint(s.id)
+            msgs = [] if seeded else await self.repo.list_messages(s.id)
+            prior = [(m.role, m.content) for m in msgs]
+            act, txt = mode or s.mode, content.strip()
+            title = txt.splitlines()[0][:60] if s.title == "New Session" and txt else s.title
+            upd = await self._patch(
+                s, title=title, mode=act, status=e.SessionStatus.RUNNING, pending_interrupt=None
+            )
+            await self._append_msg(s.id, "user", content)
+            has_p = "prior_messages" in inspect.signature(self._harness.stream_run).parameters
+            kw = {"prior_messages": prior} if prior and has_p else {}
+            return upd, self._harness.stream_run(
+                session_id=s.id, workspace_path=Path(s.workspace_path), mode=act.value,
+                user_message=content, creds=creds, project_id=s.project_id or s.id,
+                pinned_skills=pinned_skills, **kw,  # type: ignore[arg-type]
+            )
+        return self._execute_sse(lambda: self.validate_stream_start(session_id), creds, _prep)
     async def steer_session(
-        self,
-        session_id: str,
-        content: str,
-        *,
-        pinned_skills: list[str] | None = None,
-    ) -> SteerSessionResult:
-        """Enqueue a steering instruction onto an actively streaming session."""
-        session = await self._repo.get_session(session_id)
-        cleaned = content.strip()
-        if not cleaned:
-            raise DomainError(
-                "Steering message content must not be empty.",
-                status_code=400,
-                code="EMPTY_MESSAGE",
-            )
-        if session.id not in self._active_stream_sessions:
-            raise DomainError(
-                "Session is not actively streaming.",
-                status_code=409,
-                code="SESSION_NOT_RUNNING",
-            )
-        enqueue_fn = getattr(self._harness, "enqueue_steer", None)
-        steered = (
-            enqueue_fn(session.id, cleaned, pinned_skills=pinned_skills)
-            if callable(enqueue_fn)
-            else None
-        )
-        if steered is None:
-            raise DomainError(
-                "Session is not actively streaming.",
-                status_code=409,
-                code="SESSION_NOT_RUNNING",
-            )
-        steer_id = str(getattr(steered, "id", "") or uuid.uuid4().hex[:12])
-        logger.info(
-            "session.steered",
-            extra={
-                "event": "session.steered",
-                "session_id": session.id,
-                "steer_id": steer_id,
-            },
-        )
-        return SteerSessionResult(
-            accepted=True,
-            steer_id=steer_id,
-            session_id=session.id,
-        )
-
-    async def validate_resume(self, session_id: str, decision: str) -> Session:
-        """Pre-flight check before opening the SSE stream so errors return HTTP 4xx."""
-        session = await self._repo.get_session(session_id)
-        if session.id in self._active_stream_sessions:
-            raise DomainError(
-                "Session is already actively streaming.",
-                status_code=409,
-                code="SESSION_RUNNING",
-            )
-        pending = session.pending_interrupt
-        if pending is None:
-            raise InvalidInterruptResumeError()
-        if pending.kind == "user_question" and decision not in _QUESTION_DECISIONS:
-            raise InvalidInterruptResumeError(
-                "Question interrupt requires decision 'answer' or 'skip'."
-            )
-        if pending.kind != "user_question" and decision not in _APPROVAL_DECISIONS:
-            raise InvalidInterruptResumeError(
-                f"Interrupt '{pending.kind}' requires decision 'approve', 'revise', or 'deny'."
-            )
-        return session
-
-    async def stream_resume(
-        self,
-        *,
-        session_id: str,
-        decision: str,
-        feedback: str | None,
-        creds: LLMCredentials,
-        answers: list[QuestionAnswer] | None = None,
-    ) -> AsyncIterator[StreamEvent]:
-        session = await self.validate_resume(session_id, decision)
-        self._active_stream_sessions.add(session.id)
-        try:
-            pending = session.pending_interrupt
-            assert pending is not None
-
-            answer_list = list(answers or [])
-            if pending.kind == "user_question":
-                qa_summary = _format_qa_user_message(
-                    pending.questions,
-                    decision,
-                    answer_list,
-                    feedback,
+        self, session_id: str, content: str, *, pinned_skills: list[str] | None = None
+    ) -> e.SteerSessionResult:
+        s = await self.repo.get_session(session_id)
+        if not (cleaned := content.strip()):
+            raise err.DomainError("Steering content must not be empty.", 400, "EMPTY_MESSAGE")
+        if s.id not in self._active_runs or (
+            st := self._harness.enqueue_steer(s.id, cleaned, pinned_skills=pinned_skills)
+        ) is None:
+            raise err.DomainError("Session is not actively streaming.", 409, "SESSION_NOT_RUNNING")
+        sid = str(getattr(st, "id", "") or _uid())
+        _log("session.steered", session_id=s.id, steer_id=sid)
+        return e.SteerSessionResult(accepted=True, steer_id=sid, session_id=s.id)
+    async def validate_resume(self, session_id: str, decision: str) -> e.Session:
+        s = await self.repo.get_session(session_id)
+        self._guard_idle(s.id)
+        if (p := s.pending_interrupt) is None:
+            raise err.InvalidInterruptResumeError()
+        if p.kind == "user_question" and decision not in _Q_DEC:
+            raise err.InvalidInterruptResumeError("Question requires 'answer' or 'skip'.")
+        if p.kind != "user_question" and decision not in _A_DEC:
+            raise err.InvalidInterruptResumeError("Requires 'approve', 'revise', or 'deny'.")
+        return s
+    def stream_resume(
+        self, *, session_id: str, decision: str, feedback: str | None,
+        creds: LLMCredentials, answers: list[e.QuestionAnswer] | None = None,
+    ) -> AsyncIterator[e.StreamEvent]:
+        async def _prep(s: e.Session) -> tuple[e.Session, AsyncIterator[HarnessEvent]]:
+            assert s.pending_interrupt is not None
+            ans = list(answers or [])
+            if s.pending_interrupt.kind == "user_question":
+                await self._append_msg(
+                    s.id, "user", _format_qa(s.pending_interrupt.questions, decision, ans, feedback)
                 )
-                await self._repo.append_message(
-                    ChatMessage(
-                        id=uuid.uuid4().hex[:12],
-                        session_id=session.id,
-                        role="user",
-                        content=qa_summary,
-                        created_at=datetime.now(UTC),
-                    )
-                )
-
-            session = await self._repo.update_session(
-                session.model_copy(
-                    update={
-                        "status": SessionStatus.RUNNING,
-                        "pending_interrupt": None,
-                    }
-                )
+            upd = await self._patch(s, status=e.SessionStatus.RUNNING, pending_interrupt=None)
+            return upd, self._harness.stream_resume(
+                session_id=s.id, workspace_path=Path(s.workspace_path), mode=s.mode.value,
+                decision=decision, feedback=feedback, creds=creds, project_id=s.project_id or s.id,
+                answers=[a.model_dump() for a in ans] if ans else None,
             )
-            with bind_log_context(
-                session_id=session.id,
-                mode=session.mode.value,
-                secrets=(creds.api_key,),
-            ):
-                raw_stream = self._harness.stream_resume(
-                    session_id=session.id,
-                    workspace_path=Path(session.workspace_path),
-                    mode=session.mode.value,
-                    decision=decision,
-                    feedback=feedback,
-                    creds=creds,
-                    project_id=session.project_id or session.id,
-                    answers=[a.model_dump() for a in answer_list] if answer_list else None,
-                )
-                async with contextlib.aclosing(
-                    self._consume_and_persist_stream(
-                        session,
-                        raw_stream,
-                        model=creds.model,
-                    )
-                ) as persisted_stream:
-                    async for ev in persisted_stream:
-                        yield ev
-        finally:
-            self._active_stream_sessions.discard(session.id)
-
-    async def _consume_and_persist_stream(
-        self,
-        session: Session,
-        raw_stream: AsyncIterator[HarnessEvent],
-        *,
-        model: str = "",
-    ) -> AsyncIterator[StreamEvent]:
-        thinking_parts: list[str] = []
-        token_parts: list[str] = []
-        tool_map: dict[str, ToolCallRecord] = {}
-        tool_order: list[str] = []
-        tool_started_at: dict[str, float] = {}
-        model_steps: list[ModelStepMetric] = []
-        pending_interrupt: PendingInterrupt | None = None
-        turn_checkpoint_id: str | None = None
-        turn_changed_files: list[str] = []
-        turn_verification_stamp: str | None = None
-        turn_trace: TurnTrace | None = None
-        had_error = False
-        was_cancelled = False
+        return self._execute_sse(lambda: self.validate_resume(session_id, decision), creds, _prep)
+    async def _persist_stream(
+        self, session: e.Session, raw_stream: AsyncIterator[HarnessEvent], model: str = ""
+    ) -> AsyncIterator[e.StreamEvent]:
+        thk_p, tok_p, steps = [], [], []
+        t_map: dict[str, e.ToolCallRecord] = {}
+        t_start: dict[str, float] = {}
+        p_int: e.PendingInterrupt | None = None
+        t_cid, t_stamp, t_trace = None, None, None
+        t_changed: list[str] = []
+        had_err = cancelled = False
         start = time.perf_counter()
-
-        logger.info(
-            "sse.start",
-            extra={"event": "sse.start", "model": model},
-        )
-
+        _log("sse.start", model=model)
+        def _ms() -> float:
+            return round((time.perf_counter() - start) * 1000, 2)
+        async def _flush(
+            term: str, cid: str | None, cf: list[str],
+            st: _Stamp | None, tr: e.TurnTrace | None, *, on_tr: bool = False,
+        ) -> e.ChatMessage | None:
+            txt, thk = "".join(tok_p).strip(), "".join(thk_p).strip()
+            tools = [
+                tc.model_copy(update={"status": term}) if tc.status == "running" else tc
+                for tc in t_map.values()
+            ]
+            if txt or thk or tools or cid is not None or (on_tr and tr is not None):
+                return await self._append_msg(
+                    session.id, "assistant", txt, thinking=thk, tool_calls=tools,
+                    checkpoint_id=cid, changed_files=list(cf), verification_stamp=st, trace=tr,
+                )
+            return None
         try:
-            async for h_event in raw_stream:
-                out_data = dict(h_event.data)
-                if h_event.event == "thinking":
-                    text = str(h_event.data.get("text") or "")
-                    thinking_parts.append(text)
-                elif h_event.event == "token":
-                    text = str(h_event.data.get("text") or "")
-                    token_parts.append(text)
-                elif h_event.event == "model_step":
+            async for h_ev in raw_stream:
+                d, ev = dict(h_ev.data), h_ev.event
+                if ev in ("thinking", "token"):
+                    (thk_p if ev == "thinking" else tok_p).append(str(d.get("text") or ""))
+                elif ev == "model_step":
                     with contextlib.suppress(ValueError):
-                        model_steps.append(ModelStepMetric.model_validate(h_event.data))
-                elif h_event.event == "tool_start":
-                    tc_id = str(h_event.data.get("id") or uuid.uuid4().hex[:8])
-                    tool_started_at[tc_id] = time.perf_counter()
-                    raw_parent = h_event.data.get("parent_id")
-                    record = ToolCallRecord(
-                        id=tc_id,
-                        name=str(h_event.data.get("name") or ""),
-                        args=dict(h_event.data.get("args") or {})
-                        if isinstance(h_event.data.get("args"), dict)
-                        else {},
-                        status="running",
-                        subagent=h_event.data.get("subagent")
-                        if isinstance(h_event.data.get("subagent"), str)
-                        else None,
-                        parent_id=(
-                            raw_parent
-                            if isinstance(raw_parent, str) and raw_parent
-                            else None
-                        ),
+                        steps.append(e.ModelStepMetric.model_validate(d))
+                elif ev in ("tool_start", "tool_end"):
+                    _apply_tool_ev(ev, d, t_map, t_start)
+                elif ev == "interrupt":
+                    p_int = e.PendingInterrupt.model_validate(d)
+                    _log("sse.interrupt", kind=p_int.kind)
+                elif ev == "steer_applied":
+                    scid = c if isinstance(c := d.get("segment_checkpoint_id"), str) and c else None
+                    pre = await _flush(
+                        "success", scid, _slist(d.get("segment_changed_files")),
+                        _stamp(d.get("segment_verification_stamp")),
+                        _trace(d.get("segment_trace"), steps, start), on_tr=True,
                     )
-                    tool_map[tc_id] = record
-                    tool_order.append(tc_id)
-                elif h_event.event == "tool_end":
-                    tc_id = str(h_event.data.get("id") or "")
-                    started_t = tool_started_at.get(tc_id)
-                    duration_ms = (
-                        max(0, round((time.perf_counter() - started_t) * 1000))
-                        if started_t is not None
-                        else None
-                    )
-                    if duration_ms is not None:
-                        out_data["duration_ms"] = duration_ms
-                    if tc_id in tool_map:
-                        if tool_map[tc_id].parent_id and "parent_id" not in out_data:
-                            out_data["parent_id"] = tool_map[tc_id].parent_id
-                        tool_map[tc_id] = tool_map[tc_id].model_copy(
-                            update={
-                                "output": str(h_event.data.get("output") or ""),
-                                "status": str(h_event.data.get("status") or "success"),
-                                "duration_ms": duration_ms,
-                            }
-                        )
-                elif h_event.event == "interrupt":
-                    pending_interrupt = PendingInterrupt.model_validate(h_event.data)
-                    logger.info(
-                        "sse.interrupt",
-                        extra={
-                            "event": "sse.interrupt",
-                            "kind": pending_interrupt.kind,
-                        },
-                    )
-                elif h_event.event == "steer_applied":
-                    seg_content = "".join(token_parts).strip()
-                    seg_thinking = "".join(thinking_parts).strip()
-                    seg_tools = [
-                        tool_map[tid].model_copy(update={"status": "success"})
-                        if tool_map[tid].status == "running"
-                        else tool_map[tid]
-                        for tid in tool_order
+                    for col in (thk_p, tok_p, t_map, t_start, steps):
+                        col.clear()
+                    rm = d.get("messages")
+                    um = [
+                        (await self._append_msg(session.id, "user", tv)).model_dump(mode="json")
+                        for it in (rm if isinstance(rm, list) else ())
+                        if isinstance(it, dict) and (tv := str(it.get("content") or "").strip())
                     ]
-                    raw_seg_cid = h_event.data.get("segment_checkpoint_id")
-                    seg_cid = (
-                        raw_seg_cid if isinstance(raw_seg_cid, str) and raw_seg_cid else None
-                    )
-                    raw_seg_changed = h_event.data.get("segment_changed_files")
-                    seg_changed = (
-                        [str(p) for p in raw_seg_changed if isinstance(p, str)]
-                        if isinstance(raw_seg_changed, list)
-                        else []
-                    )
-                    raw_seg_stamp = h_event.data.get("segment_verification_stamp")
-                    seg_stamp = (
-                        raw_seg_stamp
-                        if isinstance(raw_seg_stamp, str)
-                        and raw_seg_stamp in {"passed", "failed", "none", "not_needed"}
-                        else None
-                    )
-                    raw_seg_trace = h_event.data.get("segment_trace")
-                    seg_trace: TurnTrace | None = None
-                    if isinstance(raw_seg_trace, dict):
-                        try:
-                            seg_trace = TurnTrace.model_validate(raw_seg_trace)
-                        except ValueError:
-                            seg_trace = None
-                    elif model_steps:
-                        seg_trace = TurnTrace(
-                            duration_ms=max(0, round((time.perf_counter() - start) * 1000)),
-                            input_tokens=sum(s.input_tokens for s in model_steps),
-                            output_tokens=sum(s.output_tokens for s in model_steps),
-                            steps=list(model_steps),
-                        )
-                    flushed_assistant: dict[str, object] | None = None
-                    if (
-                        seg_content
-                        or seg_thinking
-                        or seg_tools
-                        or seg_cid is not None
-                        or seg_trace is not None
-                    ):
-                        pre_msg = ChatMessage(
-                            id=uuid.uuid4().hex[:12],
-                            session_id=session.id,
-                            role="assistant",
-                            content=seg_content,
-                            thinking=seg_thinking,
-                            tool_calls=seg_tools,
-                            checkpoint_id=seg_cid,
-                            changed_files=seg_changed,
-                            verification_stamp=seg_stamp,  # type: ignore[arg-type]
-                            trace=seg_trace,
-                            created_at=datetime.now(UTC),
-                        )
-                        await self._repo.append_message(pre_msg)
-                        flushed_assistant = pre_msg.model_dump(mode="json")
-
-                    thinking_parts.clear()
-                    token_parts.clear()
-                    tool_map.clear()
-                    tool_order.clear()
-                    tool_started_at.clear()
-                    model_steps.clear()
-
-                    persisted_user_msgs: list[dict[str, object]] = []
-                    raw_steered = h_event.data.get("messages")
-                    if isinstance(raw_steered, list):
-                        for entry in raw_steered:
-                            if not isinstance(entry, dict):
-                                continue
-                            text_val = str(entry.get("content") or "").strip()
-                            if not text_val:
-                                continue
-                            u_msg = ChatMessage(
-                                id=uuid.uuid4().hex[:12],
-                                session_id=session.id,
-                                role="user",
-                                content=text_val,
-                                created_at=datetime.now(UTC),
-                            )
-                            await self._repo.append_message(u_msg)
-                            persisted_user_msgs.append(u_msg.model_dump(mode="json"))
-
-                    out_data = {
-                        "flushed_assistant": flushed_assistant,
-                        "user_messages": persisted_user_msgs,
-                    }
-                elif h_event.event == "turn_meta":
-                    raw_cid = h_event.data.get("checkpoint_id")
-                    if isinstance(raw_cid, str) and raw_cid:
-                        turn_checkpoint_id = raw_cid
-                    raw_changed = h_event.data.get("changed_files")
-                    if isinstance(raw_changed, list):
-                        turn_changed_files = [str(p) for p in raw_changed if isinstance(p, str)]
-                    raw_stamp = h_event.data.get("verification_stamp")
-                    if isinstance(raw_stamp, str) and raw_stamp in {
-                        "passed",
-                        "failed",
-                        "none",
-                        "not_needed",
-                    }:
-                        turn_verification_stamp = raw_stamp
-                    raw_trace_obj = h_event.data.get("trace")
-                    if isinstance(raw_trace_obj, dict):
-                        try:
-                            turn_trace = TurnTrace.model_validate(raw_trace_obj)
-                        except ValueError:
-                            turn_trace = None
-                elif h_event.event == "diff_changed":
-                    await self._refresh_walkthrough_plan(session.id, session.workspace_path)
-                elif h_event.event == "error":
-                    had_error = True
-                    logger.warning(
-                        "sse.error",
-                        extra={
-                            "event": "sse.error",
-                            "error_code": str(h_event.data.get("code") or "AGENT_ERROR"),
-                        },
-                    )
-
-                yield StreamEvent(event=h_event.event, data=out_data)
+                    flushed = pre.model_dump(mode="json") if pre else None
+                    d = {"flushed_assistant": flushed, "user_messages": um}
+                elif ev == "turn_meta":
+                    t_cid = c if isinstance(c := d.get("checkpoint_id"), str) and c else t_cid
+                    if isinstance(cf := d.get("changed_files"), list):
+                        t_changed = _slist(cf)
+                    t_stamp = _stamp(d.get("verification_stamp")) or t_stamp
+                    if isinstance(tr := d.get("trace"), dict):
+                        t_trace = _trace(tr, [], start)
+                elif ev == "diff_changed":
+                    await self._sync_walkthrough(session.id, session.workspace_path)
+                elif ev == "error":
+                    had_err = True
+                    _log("sse.error", warn=True, error_code=str(d.get("code") or "AGENT_ERROR"))
+                yield e.StreamEvent(event=ev, data=d)
         except (asyncio.CancelledError, GeneratorExit):
-            was_cancelled = True
-            logger.info(
-                "sse.cancelled",
-                extra={
-                    "event": "sse.cancelled",
-                    "duration_ms": round((time.perf_counter() - start) * 1000.0, 2),
-                    "tool_count": len(tool_order),
-                },
-            )
+            cancelled = True
+            _log("sse.cancelled", tool_count=len(t_map), duration_ms=_ms())
             raise
         except Exception:
-            had_error = True
-            logger.error(
-                "sse.error",
-                exc_info=True,
-                extra={
-                    "event": "sse.error",
-                    "duration_ms": round((time.perf_counter() - start) * 1000.0, 2),
-                    "tool_count": len(tool_order),
-                },
-            )
+            had_err = True
+            extra = {"event": "sse.error", "tool_count": len(t_map), "duration_ms": _ms()}
+            logger.error("sse.error", exc_info=True, extra=extra)
             raise
         finally:
-            async def _cleanup_and_persist() -> SessionStatus:
-                aclose_fn = getattr(raw_stream, "aclose", None)
-                if callable(aclose_fn):
-                    try:
-                        await aclose_fn()
-                    except (Exception, asyncio.CancelledError, GeneratorExit):
-                        logger.debug("sse.raw_stream_close_failed", exc_info=True)
-
-                resolved_cid = turn_checkpoint_id
-                resolved_changed = turn_changed_files
-                finalize_capture_fn = getattr(self._harness, "finalize_pending_capture", None)
-                if resolved_cid is None and callable(finalize_capture_fn):
-                    rec_cid, rec_changed = await finalize_capture_fn(session.id)
+            async def _cleanup() -> e.SessionStatus:
+                await _close_raw(raw_stream)
+                cid, changed = t_cid, t_changed
+                if cid is None:
+                    rec_cid, rec_cf = await self._harness.finalize_pending_capture(session.id)
                     if rec_cid is not None:
-                        resolved_cid = rec_cid
-                        resolved_changed = rec_changed
-
-                effective_trace = turn_trace
-                if effective_trace is None and model_steps:
-                    effective_trace = TurnTrace(
-                        duration_ms=max(0, round((time.perf_counter() - start) * 1000)),
-                        input_tokens=sum(s.input_tokens for s in model_steps),
-                        output_tokens=sum(s.output_tokens for s in model_steps),
-                        steps=list(model_steps),
-                    )
-
-                return await self._finalize_stream(
-                    session=session,
-                    thinking_parts=thinking_parts,
-                    token_parts=token_parts,
-                    tool_map=tool_map,
-                    tool_order=tool_order,
-                    pending_interrupt=pending_interrupt,
-                    checkpoint_id=resolved_cid,
-                    changed_files=resolved_changed,
-                    verification_stamp=turn_verification_stamp,
-                    trace=effective_trace,
-                    had_error=had_error,
-                    was_cancelled=was_cancelled,
+                        cid, changed = rec_cid, rec_cf
+                term = "cancelled" if cancelled else ("error" if had_err else "success")
+                await _flush(term, cid, changed, t_stamp, t_trace or _trace(None, steps, start))
+                for u in self._harness.pop_unconsumed_steers(session.id) or ():
+                    if txt := str(getattr(u, "raw_content", "") or "").strip():
+                        await self._append_msg(session.id, "user", txt)
+                nst = (
+                    e.SessionStatus.IDLE if cancelled
+                    else e.SessionStatus.AWAITING_APPROVAL if p_int
+                    else e.SessionStatus.ERROR if had_err else e.SessionStatus.IDLE
                 )
-
-            next_status = await asyncio.shield(_cleanup_and_persist())
-            logger.info(
-                "sse.complete",
-                extra={
-                    "event": "sse.complete",
-                    "duration_ms": round((time.perf_counter() - start) * 1000.0, 2),
-                    "status": next_status.value,
-                    "tool_count": len(tool_order),
-                },
-            )
-
-    async def _finalize_stream(
-        self,
-        *,
-        session: Session,
-        thinking_parts: list[str],
-        token_parts: list[str],
-        tool_map: dict[str, ToolCallRecord],
-        tool_order: list[str],
-        pending_interrupt: PendingInterrupt | None,
-        checkpoint_id: str | None = None,
-        changed_files: list[str] | None = None,
-        verification_stamp: str | None = None,
-        trace: TurnTrace | None = None,
-        had_error: bool,
-        was_cancelled: bool,
-    ) -> SessionStatus:
-        content_text = "".join(token_parts).strip()
-        thinking_text = "".join(thinking_parts).strip()
-        terminal_tool_status = (
-            "cancelled" if was_cancelled else ("error" if had_error else "success")
-        )
-        tools = [
-            tool_map[tid].model_copy(update={"status": terminal_tool_status})
-            if tool_map[tid].status == "running"
-            else tool_map[tid]
-            for tid in tool_order
-        ]
-        valid_stamp = (
-            verification_stamp
-            if verification_stamp in {"passed", "failed", "none", "not_needed"}
-            else None
-        )
-        if content_text or thinking_text or tools or checkpoint_id is not None:
-            await self._repo.append_message(
-                ChatMessage(
-                    id=uuid.uuid4().hex[:12],
-                    session_id=session.id,
-                    role="assistant",
-                    content=content_text,
-                    thinking=thinking_text,
-                    tool_calls=tools,
-                    checkpoint_id=checkpoint_id,
-                    changed_files=list(changed_files or []),
-                    verification_stamp=valid_stamp,  # type: ignore[arg-type]
-                    trace=trace,
-                    created_at=datetime.now(UTC),
+                await self.repo.patch_session(
+                    session.id, status=nst, pending_interrupt=None if cancelled else p_int
                 )
-            )
-
-        pop_unconsumed_fn = getattr(self._harness, "pop_unconsumed_steers", None)
-        if callable(pop_unconsumed_fn):
-            for unconsumed in pop_unconsumed_fn(session.id) or []:
-                raw_txt = str(getattr(unconsumed, "raw_content", "") or "").strip()
-                if raw_txt:
-                    await self._repo.append_message(
-                        ChatMessage(
-                            id=uuid.uuid4().hex[:12],
-                            session_id=session.id,
-                            role="user",
-                            content=raw_txt,
-                            created_at=datetime.now(UTC),
-                        )
-                    )
-
-        next_status = (
-            SessionStatus.AWAITING_APPROVAL
-            if pending_interrupt is not None and not was_cancelled
-            else (SessionStatus.ERROR if had_error and not was_cancelled else SessionStatus.IDLE)
-        )
-        effective_interrupt = pending_interrupt if not was_cancelled else None
-        update_status_fn = getattr(self._repo, "update_session_status", None)
-        if callable(update_status_fn):
-            await update_status_fn(
-                session.id,
-                status=next_status,
-                pending_interrupt=effective_interrupt,
-            )
-        else:
-            await self._repo.update_session(
-                session.model_copy(
-                    update={
-                        "status": next_status,
-                        "pending_interrupt": effective_interrupt,
-                    }
-                )
-            )
-        return next_status
-
-    async def _refresh_walkthrough_plan(self, session_id: str, workspace_path: str) -> None:
-        diff_resp = await self._workspace_inspector.get_diff(workspace_path)
-        if diff_resp.files:
-            self._artifact_store.build_and_save_walkthrough_plan(
-                session_id,
-                diff_resp.files,
-                git_head=diff_resp.git_head,
-            )
-        else:
-            self._artifact_store.clear_walkthrough_plan(session_id)
+                return nst
+            st = await asyncio.shield(_cleanup())
+            _log("sse.complete", status=st.value, tool_count=len(t_map), duration_ms=_ms())

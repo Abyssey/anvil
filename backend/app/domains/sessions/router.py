@@ -1,287 +1,132 @@
-"""Thin FastAPI router for session CRUD and native EventSourceResponse SSE streaming."""
-
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from backend.app.domains.sessions.entities import (
-    ChatMessage,
-    Project,
-    ProjectMemory,
-    QuestionAnswer,
-    RevertSessionResult,
-    RunMode,
-    Session,
-    SteerSessionResult,
-)
+from backend.app.domains.sessions import entities as e
 from backend.app.shared.dependencies import LLMCredentialsDep, SessionServiceDep
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 projects_router = APIRouter(prefix="/api/projects", tags=["projects"])
 
-
-class CreateProjectRequest(BaseModel):
-    path: str = Field(min_length=1)
-
-
-class UpdateProjectMemoryRequest(BaseModel):
-    content: str
-
-
-class CreateSessionRequest(BaseModel):
+class _CreateReq(BaseModel):
     project_id: str | None = None
     workspace_path: str | None = None
-    mode: RunMode = RunMode.ASK
+    mode: e.RunMode = e.RunMode.ASK
     title: str = "New Session"
-
-
-class UpdateSessionRequest(BaseModel):
+class _UpdateReq(BaseModel):
     title: str | None = None
     workspace_path: str | None = None
-    mode: RunMode | None = None
-
-
-class SessionDetailResponse(BaseModel):
-    session: Session
-    messages: list[ChatMessage]
-    has_more_messages: bool = False
-
-
-class MessagePageResponse(BaseModel):
-    messages: list[ChatMessage]
-    has_more: bool = False
-
-
-class StreamMessageRequest(BaseModel):
-    content: str = Field(min_length=1)
-    mode: RunMode | None = None
-    pinned_skills: list[str] = Field(default_factory=list)
-
-
-class ResumeInterruptRequest(BaseModel):
-    decision: Literal["approve", "revise", "deny", "answer", "skip"]
-    feedback: str | None = None
-    answers: list[QuestionAnswer] = Field(default_factory=list)
-
-
-class RevertSessionTurnRequest(BaseModel):
-    message_id: str = Field(min_length=1)
-
-
-class SteerSessionRequest(BaseModel):
-    content: str = Field(min_length=1)
-    pinned_skills: list[str] = Field(default_factory=list)
-
+    mode: e.RunMode | None = None
 
 @projects_router.get("")
-async def list_projects(service: SessionServiceDep) -> list[Project]:
-    return await service.list_projects()
-
-
+async def list_projects(svc: SessionServiceDep) -> list[e.Project]:
+    return await svc.list_projects()
 @projects_router.post("", status_code=status.HTTP_201_CREATED)
 async def create_project(
-    body: CreateProjectRequest,
-    service: SessionServiceDep,
-) -> Project:
-    return await service.create_project(body.path)
-
-
+    path: Annotated[str, Body(embed=True, min_length=1)], svc: SessionServiceDep
+) -> e.Project:
+    return await svc.create_project(path)
 @projects_router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_project(
-    project_id: str,
-    service: SessionServiceDep,
-) -> None:
-    await service.delete_project(project_id)
-
-
+async def delete_project(project_id: str, svc: SessionServiceDep) -> None:
+    await svc.delete_project(project_id)
 @projects_router.get("/{project_id}/memory")
-async def get_project_memory(
-    project_id: str,
-    service: SessionServiceDep,
-) -> ProjectMemory:
-    return await service.get_project_memory(project_id)
-
-
+async def get_project_memory(project_id: str, svc: SessionServiceDep) -> e.ProjectMemory:
+    proj = await svc.repo.get_project(project_id)
+    return await asyncio.to_thread(svc.memory_store.to_entity, proj)
 @projects_router.put("/{project_id}/memory")
 async def update_project_memory(
-    project_id: str,
-    body: UpdateProjectMemoryRequest,
-    service: SessionServiceDep,
-) -> ProjectMemory:
-    return await service.update_project_memory(project_id, body.content)
-
-
+    project_id: str, content: Annotated[str, Body(embed=True)], svc: SessionServiceDep
+) -> e.ProjectMemory:
+    proj = await svc.repo.get_project(project_id)
+    return await asyncio.to_thread(svc.memory_store.to_entity, proj, content)
 @projects_router.delete("/{project_id}/memory", status_code=status.HTTP_204_NO_CONTENT)
-async def clear_project_memory(
-    project_id: str,
-    service: SessionServiceDep,
-) -> None:
-    await service.clear_project_memory(project_id)
-
+async def clear_project_memory(project_id: str, svc: SessionServiceDep) -> None:
+    proj = await svc.repo.get_project(project_id)
+    await asyncio.to_thread(svc.memory_store.clear, proj.id)
 
 @router.get("")
-async def list_sessions(service: SessionServiceDep) -> list[Session]:
-    return await service.list_sessions()
-
-
+async def list_sessions(svc: SessionServiceDep) -> list[e.Session]:
+    return await svc.repo.list_sessions()
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_session(
-    body: CreateSessionRequest,
-    service: SessionServiceDep,
-) -> Session:
-    return await service.create_session(
-        project_id=body.project_id,
-        workspace_path=body.workspace_path,
-        mode=body.mode,
-        title=body.title,
-    )
-
-
+async def create_session(body: _CreateReq, svc: SessionServiceDep) -> e.Session:
+    return await svc.create_session(**body.model_dump())
 @router.get("/{session_id}")
 async def get_session(
-    session_id: str,
-    service: SessionServiceDep,
-    limit: Annotated[int, Query(ge=1, le=200)] = 20,
-) -> SessionDetailResponse:
-    session, messages, has_more = await service.get_session_detail_page(session_id, limit=limit)
-    return SessionDetailResponse(
-        session=session,
-        messages=messages,
-        has_more_messages=has_more,
-    )
-
-
+    session_id: str, svc: SessionServiceDep, limit: Annotated[int, Query(ge=1, le=200)] = 20
+) -> dict[str, object]:
+    s = await svc.repo.get_session(session_id)
+    msgs, more = await svc.repo.list_messages_page(session_id, limit=limit)
+    return {"session": s, "messages": msgs, "has_more_messages": more}
 @router.get("/{session_id}/messages")
 async def list_session_messages(
-    session_id: str,
-    service: SessionServiceDep,
+    session_id: str, svc: SessionServiceDep,
     before_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
-) -> MessagePageResponse:
-    messages, has_more = await service.list_messages_page(
-        session_id,
-        before_id=before_id,
-        limit=limit,
-    )
-    return MessagePageResponse(messages=messages, has_more=has_more)
-
-
+) -> dict[str, object]:
+    msgs, more = await svc.repo.list_messages_page(session_id, before_id=before_id, limit=limit)
+    return {"messages": msgs, "has_more": more}
 @router.patch("/{session_id}")
-async def update_session(
-    session_id: str,
-    body: UpdateSessionRequest,
-    service: SessionServiceDep,
-) -> Session:
-    return await service.update_session(
-        session_id,
-        title=body.title,
-        workspace_path=body.workspace_path,
-        mode=body.mode,
-    )
-
-
+async def update_session(session_id: str, body: _UpdateReq, svc: SessionServiceDep) -> e.Session:
+    return await svc.update_session(session_id, **body.model_dump())
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_session(
-    session_id: str,
-    service: SessionServiceDep,
-) -> None:
-    await service.delete_session(session_id)
-
-
+async def delete_session(session_id: str, svc: SessionServiceDep) -> None:
+    await svc.delete_session(session_id)
 @router.post("/{session_id}/revert")
 async def revert_session_turn(
-    session_id: str,
-    body: RevertSessionTurnRequest,
-    service: SessionServiceDep,
-) -> RevertSessionResult:
-    return await service.revert_from_message(session_id, body.message_id)
-
-
+    session_id: str, message_id: Annotated[str, Body(embed=True, min_length=1)],
+    svc: SessionServiceDep,
+) -> e.RevertSessionResult:
+    return await svc.revert_from_message(session_id, message_id)
 @router.post("/{session_id}/steer", status_code=status.HTTP_202_ACCEPTED)
 async def steer_session_run(
-    session_id: str,
-    body: SteerSessionRequest,
-    service: SessionServiceDep,
-) -> SteerSessionResult:
-    return await service.steer_session(
-        session_id,
-        body.content,
-        pinned_skills=body.pinned_skills,
-    )
+    session_id: str, content: Annotated[str, Body(min_length=1)],
+    svc: SessionServiceDep, pinned_skills: Annotated[list[str] | None, Body()] = None,
+) -> e.SteerSessionResult:
+    return await svc.steer_session(session_id, content, pinned_skills=pinned_skills)
 
-
-async def _validate_stream_dep(
-    session_id: str,
-    _creds: LLMCredentialsDep,
-    service: SessionServiceDep,
-) -> Session:
-    return await service.validate_stream_start(session_id)
-
-
-def _register_request_cleanup(request: Request, stream_gen: object) -> None:
-    aclose_cb = getattr(stream_gen, "aclose", None)
-    if not callable(aclose_cb):
-        return
-    callbacks = getattr(request.state, "_sse_stream_generators", None)
-    if isinstance(callbacks, list):
-        callbacks.append(stream_gen)
-    else:
-        request.state._sse_stream_generators = [stream_gen]
-
-
+_Decision = Annotated[Literal["approve", "revise", "deny", "answer", "skip"], Body(embed=True)]
+async def _val_start(session_id: str, _c: LLMCredentialsDep, svc: SessionServiceDep) -> None:
+    await svc.validate_stream_start(session_id)
+async def _val_resume(session_id: str, decision: _Decision, svc: SessionServiceDep) -> None:
+    await svc.validate_resume(session_id, decision)
+async def _sse_events(
+    request: Request, stream_gen: AsyncIterator[e.StreamEvent]
+) -> AsyncIterable[ServerSentEvent]:
+    if callable(getattr(stream_gen, "aclose", None)):
+        cbs = getattr(request.state, "_sse_stream_generators", None)
+        request.state._sse_stream_generators = [*(cbs if isinstance(cbs, list) else ()), stream_gen]
+    async with contextlib.aclosing(stream_gen):
+        async for ev in stream_gen:
+            yield ServerSentEvent(event=ev.event, data=ev.data)
 @router.post("/{session_id}/messages/stream", response_class=EventSourceResponse)
 async def stream_session_message(
-    request: Request,
-    session_id: str,
-    body: StreamMessageRequest,
-    creds: LLMCredentialsDep,
-    service: SessionServiceDep,
-    _validated: Annotated[Session, Depends(_validate_stream_dep)],
+    request: Request, session_id: str, content: Annotated[str, Body(embed=True, min_length=1)],
+    creds: LLMCredentialsDep, svc: SessionServiceDep, _v: Annotated[None, Depends(_val_start)],
+    mode: Annotated[e.RunMode | None, Body(embed=True)] = None,
+    pinned_skills: Annotated[list[str] | None, Body(embed=True)] = None,
 ) -> AsyncIterable[ServerSentEvent]:
-    stream_gen = service.stream_message(
-        session_id=session_id,
-        content=body.content,
-        mode=body.mode,
-        creds=creds,
-        pinned_skills=body.pinned_skills,
+    gen = svc.stream_message(
+        session_id=session_id, content=content, mode=mode,
+        creds=creds, pinned_skills=pinned_skills,
     )
-    _register_request_cleanup(request, stream_gen)
-    async with contextlib.aclosing(stream_gen):
-        async for ev in stream_gen:
-            yield ServerSentEvent(event=ev.event, data=ev.data)
-
-
-async def _validate_resume_dep(
-    session_id: str,
-    body: ResumeInterruptRequest,
-    service: SessionServiceDep,
-) -> Session:
-    return await service.validate_resume(session_id, body.decision)
-
-
+    async for ev in _sse_events(request, gen):
+        yield ev
 @router.post("/{session_id}/resume", response_class=EventSourceResponse)
 async def resume_session_interrupt(
-    request: Request,
-    session_id: str,
-    body: ResumeInterruptRequest,
-    creds: LLMCredentialsDep,
-    service: SessionServiceDep,
-    _validated: Annotated[Session, Depends(_validate_resume_dep)],
+    request: Request, session_id: str, decision: _Decision,
+    creds: LLMCredentialsDep, svc: SessionServiceDep, _v: Annotated[None, Depends(_val_resume)],
+    feedback: Annotated[str | None, Body(embed=True)] = None,
+    answers: Annotated[list[e.QuestionAnswer] | None, Body(embed=True)] = None,
 ) -> AsyncIterable[ServerSentEvent]:
-    stream_gen = service.stream_resume(
-        session_id=session_id,
-        decision=body.decision,
-        feedback=body.feedback,
-        creds=creds,
-        answers=body.answers,
+    gen = svc.stream_resume(
+        session_id=session_id, decision=decision, feedback=feedback, creds=creds, answers=answers
     )
-    _register_request_cleanup(request, stream_gen)
-    async with contextlib.aclosing(stream_gen):
-        async for ev in stream_gen:
-            yield ServerSentEvent(event=ev.event, data=ev.data)
+    async for ev in _sse_events(request, gen):
+        yield ev
