@@ -1,477 +1,164 @@
-"""Mode-scoped DynamicRunBackend and DynamicGuardedShellBackend for DeepAgents."""
-
 from __future__ import annotations
 
+import asyncio
 import os
-import posixpath
-from pathlib import Path, PurePosixPath
+import tempfile
+from pathlib import Path
 
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
-from deepagents.backends.protocol import (
-    BackendProtocol,
-    DeleteResult,
-    EditResult,
-    ExecuteResponse,
-    FileDownloadResponse,
-    FileUploadResponse,
-    GlobResult,
-    GrepResult,
-    LsResult,
-    ReadResult,
-    SandboxBackendProtocol,
-    WriteResult,
-)
+from deepagents.backends import protocol as bp
 
-from backend.app.domains.agent.run_context import RunCatalog, RunContext
+from backend.app.domains.agent import run_context as rc
 from backend.app.domains.agent.shell_guard import ShellAction
 from backend.app.domains.agent.skill_backend import SkillFiles
 
-
-def _safe_shell_env() -> dict[str, str]:
-    path_val = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-    local_bin = str(Path.home() / ".local" / "bin")
-    if local_bin not in path_val.split(":"):
-        path_val = f"{local_bin}:{path_val}"
-    return {
-        "PATH": path_val,
-        "HOME": os.environ.get("HOME", ""),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-    }
+_MAX_MEM_BYTES = 32 * 1024
+_EMPTY_MEM_DIR = Path(tempfile.gettempdir()) / "anvil-empty-memory"
 
 
-_MAX_PROJECT_MEMORY_BYTES = 32 * 1024
+def _shell_id(_self: object) -> str:
+    cat = rc.RunContext.current_or_none()
+    return f"local-shell:{cat.session_id if cat else 'unbound'}"
 
-
-def _has_dotdot_segment(path: str) -> bool:
-    raw = path.strip().replace("\\", "/")
-    return ".." in PurePosixPath(raw).parts
-
-
-def _normalize_virtual_path(path: str) -> str:
-    raw = path.strip().replace("\\", "/")
-    if _has_dotdot_segment(raw):
-        return raw
-    norm = posixpath.normpath("/" + raw.lstrip("/"))
-    if norm in {"", ".", "//"}:
-        return "/"
-    return "/" + norm.lstrip("/")
-
-
-def _is_artifacts_path(path: str) -> bool:
-    clean = _normalize_virtual_path(path)
-    return clean == "/artifacts" or clean.startswith("/artifacts/")
-
-
-def _is_project_memory_path(path: str) -> bool:
-    clean = _normalize_virtual_path(path)
-    return clean == "/memories/project" or clean.startswith("/memories/project/")
-
-
-class _UnavailableMemoryBackend(BackendProtocol):
-    """Fallback route when no project memory directory is bound in RunContext."""
-
-    _ERR = "Project memory is not configured for this run."
-
-    def ls(self, path: str) -> LsResult:
-        del path
-        return LsResult(entries=[])
-
-    async def als(self, path: str) -> LsResult:
-        return self.ls(path)
-
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        del offset, limit
-        return ReadResult(error=f"File '{file_path}' not found")
-
-    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        return self.read(file_path, offset=offset, limit=limit)
-
-    def write(self, file_path: str, content: str) -> WriteResult:
-        del file_path, content
-        return WriteResult(error=self._ERR)
-
-    async def awrite(self, file_path: str, content: str) -> WriteResult:
-        return self.write(file_path, content)
-
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        del file_path, old_string, new_string, replace_all
-        return EditResult(error=self._ERR)
-
-    async def aedit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        return self.edit(file_path, old_string, new_string, replace_all=replace_all)
-
-    def delete(self, file_path: str) -> DeleteResult:
-        del file_path
-        return DeleteResult(error=self._ERR)
-
-    async def adelete(self, file_path: str) -> DeleteResult:
-        return self.delete(file_path)
-
-    def glob(self, pattern: str, path: str = "/") -> GlobResult:
-        del pattern, path
-        return GlobResult(matches=[])
-
-    async def aglob(self, pattern: str, path: str = "/") -> GlobResult:
-        return self.glob(pattern, path=path)
-
-    def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-    ) -> GrepResult:
-        del pattern, path, glob
-        return GrepResult(matches=[])
-
-    async def agrep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-    ) -> GrepResult:
-        return self.grep(pattern, path=path, glob=glob)
-
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return [FileUploadResponse(path=p, error="permission_denied") for p, _ in files]
-
-    async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return self.upload_files(files)
-
-    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return [FileDownloadResponse(path=p, error="file_not_found") for p in paths]
-
-    async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return self.download_files(paths)
-
-
-class _DynamicRoutePlaceholder(BackendProtocol):
-    """Lightweight placeholder registered on CompositeBackend.routes for capability inspection."""
-
-
-class _DynamicSandboxPlaceholder(SandboxBackendProtocol):
-    """Sandbox placeholder registered as CompositeBackend.default in coding modes."""
-
-    @property
-    def id(self) -> str:
-        catalog = RunContext.current_or_none()
-        return f"local-shell:{catalog.session_id if catalog else 'unbound'}"
-
-    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        raise NotImplementedError("Execute via DynamicGuardedShellBackend")
-
-    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+class _SandboxPlaceholder(bp.SandboxBackendProtocol):
+    id = property(_shell_id)
+    def execute(self, command: str, *, timeout: int | None = None) -> bp.ExecuteResponse:
         raise NotImplementedError("Execute via DynamicGuardedShellBackend")
 
 
 class DynamicRunBackend(CompositeBackend):
-    """Routes file calls to the RunContext-bound CompositeBackend for the active session."""
-
     def __init__(
-        self,
-        bundled_skills_dir: Path,
-        *,
-        global_skills_dir: Path | None = None,
-        read_only_workspace: bool = False,
-        default_placeholder: BackendProtocol | None = None,
+        self, bundled_skills_dir: Path, *, global_skills_dir: Path | None = None,
+        read_only_workspace: bool = False, default_placeholder: bp.BackendProtocol | None = None,
     ) -> None:
-        self._bundled_skills_dir = bundled_skills_dir
-        self._global_skills_dir = global_skills_dir
         self._read_only_workspace = read_only_workspace
         self._skill_files = SkillFiles(bundled_skills_dir, global_skills_dir=global_skills_dir)
+        ph = bp.BackendProtocol()
+        routes = {"/artifacts/": ph, "/memories/project/": ph, "/skills/": self._skill_files}
         super().__init__(
-            default=default_placeholder or _DynamicRoutePlaceholder(),
-            routes={
-                "/artifacts/": _DynamicRoutePlaceholder(),
-                "/memories/project/": _DynamicRoutePlaceholder(),
-                "/skills/": self._skill_files,
-            },
-            artifacts_root="/artifacts/",
+            default=default_placeholder or ph, routes=routes, artifacts_root="/artifacts/"
         )
 
-    def _catalog(self) -> RunCatalog:
-        return RunContext.current()
-
-    def _default_backend(self, catalog: RunCatalog) -> BackendProtocol:
+    def _default_backend(self, catalog: rc.RunCatalog) -> bp.BackendProtocol:
         return FilesystemBackend(root_dir=catalog.workspace_path, virtual_mode=True)
 
-    def _composite(self, *, ensure_memory_dir: bool = False) -> tuple[RunCatalog, CompositeBackend]:
-        catalog = self._catalog()
-        catalog.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        memory_backend: BackendProtocol
-        if catalog.project_memory_dir is not None:
-            if ensure_memory_dir:
-                catalog.project_memory_dir.mkdir(parents=True, exist_ok=True)
-            memory_backend = FilesystemBackend(
-                root_dir=catalog.project_memory_dir,
-                virtual_mode=True,
-            )
-        else:
-            memory_backend = _UnavailableMemoryBackend()
-
-        composite = CompositeBackend(
-            default=self._default_backend(catalog),
-            routes={
-                "/artifacts/": FilesystemBackend(root_dir=catalog.artifacts_dir, virtual_mode=True),
-                "/memories/project/": memory_backend,
-                "/skills/": self._skill_files,
-            },
-            artifacts_root="/artifacts/",
+    def _comp(self, *, ensure_mem: bool = False) -> CompositeBackend:
+        cat = rc.RunContext.current()
+        cat.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        mem = cat.project_memory_dir or _EMPTY_MEM_DIR
+        if ensure_mem or cat.project_memory_dir is None:
+            mem.mkdir(parents=True, exist_ok=True)
+        routes = {
+            "/artifacts/": FilesystemBackend(root_dir=cat.artifacts_dir, virtual_mode=True),
+            "/memories/project/": FilesystemBackend(root_dir=mem, virtual_mode=True),
+            "/skills/": self._skill_files,
+        }
+        return CompositeBackend(
+            default=self._default_backend(cat), routes=routes, artifacts_root="/artifacts/"
         )
-        return catalog, composite
 
-    def _read_only_write_error(self, file_path: str) -> str | None:
-        if _has_dotdot_segment(file_path):
-            return "Path traversal '..' is not allowed."
-        if not self._read_only_workspace or _is_artifacts_path(file_path):
-            return None
-        if _is_project_memory_path(file_path):
-            return "Project memory is read-only in Ask mode."
-        return "Workspace is read-only in Ask mode."
+    def _prep_write(self, file_path: str, payload: str = "") -> tuple[str, str | None, bool]:
+        norm = rc.normalize_virtual_path(file_path)
+        is_mem = rc.has_virtual_prefix(norm, "memories/project")
+        if rc.has_dotdot(norm):
+            return norm, "Path traversal '..' is not allowed.", is_mem
+        if self._read_only_workspace and not rc.has_virtual_prefix(norm, "artifacts"):
+            lbl = "Project memory" if is_mem else "Workspace"
+            return norm, f"{lbl} is read-only in Ask mode.", is_mem
+        if is_mem:
+            if rc.RunContext.current().project_memory_dir is None:
+                return norm, "Project memory is not configured for this run.", is_mem
+            if len(payload.encode("utf-8")) > _MAX_MEM_BYTES:
+                return norm, f"Project memory exceeds maximum size of {_MAX_MEM_BYTES} bytes.", True
+        return norm, None, is_mem
 
-    def ls(self, path: str) -> LsResult:
-        norm = _normalize_virtual_path(path)
-        _, comp = self._composite()
-        return comp.ls(norm)
-
-    async def als(self, path: str) -> LsResult:
-        norm = _normalize_virtual_path(path)
-        _, comp = self._composite()
-        return await comp.als(norm)
-
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        norm = _normalize_virtual_path(file_path)
-        _, comp = self._composite()
-        return comp.read(norm, offset=offset, limit=limit)
-
-    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        norm = _normalize_virtual_path(file_path)
-        _, comp = self._composite()
-        return await comp.aread(norm, offset=offset, limit=limit)
-
-    def write(self, file_path: str, content: str) -> WriteResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return WriteResult(error=err)
-        if (
-            _is_project_memory_path(norm)
-            and len(content.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
-        ):
-            return WriteResult(
-                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
-            )
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
-        return comp.write(norm, content)
-
-    async def awrite(self, file_path: str, content: str) -> WriteResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return WriteResult(error=err)
-        if (
-            _is_project_memory_path(norm)
-            and len(content.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
-        ):
-            return WriteResult(
-                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
-            )
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
-        return await comp.awrite(norm, content)
-
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return EditResult(error=err)
-        if (
-            _is_project_memory_path(norm)
-            and len(new_string.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
-        ):
-            return EditResult(
-                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
-            )
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
-        return comp.edit(norm, old_string, new_string, replace_all=replace_all)
-
-    async def aedit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return EditResult(error=err)
-        if (
-            _is_project_memory_path(norm)
-            and len(new_string.encode("utf-8")) > _MAX_PROJECT_MEMORY_BYTES
-        ):
-            return EditResult(
-                error=f"Project memory exceeds maximum size of {_MAX_PROJECT_MEMORY_BYTES} bytes."
-            )
-        _, comp = self._composite(ensure_memory_dir=_is_project_memory_path(norm))
-        return await comp.aedit(norm, old_string, new_string, replace_all=replace_all)
-
-    def delete(self, file_path: str) -> DeleteResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return DeleteResult(error=err)
-        _, comp = self._composite()
-        return comp.delete(norm)
-
-    async def adelete(self, file_path: str) -> DeleteResult:
-        norm = _normalize_virtual_path(file_path)
-        if err := self._read_only_write_error(norm):
-            return DeleteResult(error=err)
-        _, comp = self._composite()
-        return await comp.adelete(norm)
-
-    def glob(self, pattern: str, path: str = "/") -> GlobResult:
-        norm = _normalize_virtual_path(path)
-        _, comp = self._composite()
-        return comp.glob(pattern, path=norm)
-
-    async def aglob(self, pattern: str, path: str = "/") -> GlobResult:
-        norm = _normalize_virtual_path(path)
-        _, comp = self._composite()
-        return await comp.aglob(pattern, path=norm)
+    def ls(self, path: str) -> bp.LsResult:
+        return self._comp().ls(rc.normalize_virtual_path(path))
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> bp.ReadResult:
+        return self._comp().read(rc.normalize_virtual_path(file_path), offset=offset, limit=limit)
+    def glob(self, pattern: str, path: str = "/") -> bp.GlobResult:
+        return self._comp().glob(pattern, path=rc.normalize_virtual_path(path))
+    def download_files(self, paths: list[str]) -> list[bp.FileDownloadResponse]:
+        return self._comp().download_files([rc.normalize_virtual_path(p) for p in paths])
 
     def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-    ) -> GrepResult:
-        norm = _normalize_virtual_path(path) if path is not None else None
-        _, comp = self._composite()
-        return comp.grep(pattern, path=norm, glob=glob)
+        self, pattern: str, path: str | None = None, glob: str | None = None,
+        *, max_count: int | None = None,
+    ) -> bp.GrepResult:
+        norm = rc.normalize_virtual_path(path) if path is not None else None
+        kw = {"max_count": max_count} if max_count is not None else {}
+        return self._comp().grep(pattern, path=norm, glob=glob, **kw)
 
-    async def agrep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-    ) -> GrepResult:
-        norm = _normalize_virtual_path(path) if path is not None else None
-        _, comp = self._composite()
-        return await comp.agrep(pattern, path=norm, glob=glob)
+    def write(self, file_path: str, content: str) -> bp.WriteResult:
+        norm, err, is_mem = self._prep_write(file_path, content)
+        return (
+            bp.WriteResult(error=err) if err else self._comp(ensure_mem=is_mem).write(norm, content)
+        )
 
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        normalized_files = [(_normalize_virtual_path(p), content) for p, content in files]
-        if self._read_only_workspace:
-            blocked: list[FileUploadResponse] = []
-            allowed: list[tuple[str, bytes]] = []
-            for p, content in normalized_files:
-                if not _has_dotdot_segment(p) and _is_artifacts_path(p):
-                    allowed.append((p, content))
-                else:
-                    blocked.append(FileUploadResponse(path=p, error="permission_denied"))
-            if not allowed:
-                return blocked
-            _, comp = self._composite()
-            return blocked + comp.upload_files(allowed)
-        needs_mem = any(_is_project_memory_path(p) for p, _ in normalized_files)
-        _, comp = self._composite(ensure_memory_dir=needs_mem)
-        return comp.upload_files(normalized_files)
+    def edit(
+        self, file_path: str, old_string: str, new_string: str, replace_all: bool = False
+    ) -> bp.EditResult:
+        norm, err, is_mem = self._prep_write(file_path, new_string)
+        return (
+            bp.EditResult(error=err) if err
+            else self._comp(ensure_mem=is_mem).edit(norm, old_string, new_string, replace_all)
+        )
 
-    async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        normalized_files = [(_normalize_virtual_path(p), content) for p, content in files]
-        if self._read_only_workspace:
-            blocked: list[FileUploadResponse] = []
-            allowed: list[tuple[str, bytes]] = []
-            for p, content in normalized_files:
-                if not _has_dotdot_segment(p) and _is_artifacts_path(p):
-                    allowed.append((p, content))
-                else:
-                    blocked.append(FileUploadResponse(path=p, error="permission_denied"))
-            if not allowed:
-                return blocked
-            _, comp = self._composite()
-            return blocked + await comp.aupload_files(allowed)
-        needs_mem = any(_is_project_memory_path(p) for p, _ in normalized_files)
-        _, comp = self._composite(ensure_memory_dir=needs_mem)
-        return await comp.aupload_files(normalized_files)
+    def delete(self, file_path: str) -> bp.DeleteResult:
+        norm, err, _ = self._prep_write(file_path)
+        return bp.DeleteResult(error=err) if err else self._comp().delete(norm)
 
-    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        norm_paths = [_normalize_virtual_path(p) for p in paths]
-        _, comp = self._composite()
-        return comp.download_files(norm_paths)
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[bp.FileUploadResponse]:
+        blocked, allowed = [], []
+        for p, c in files:
+            norm, err, _ = self._prep_write(p)
+            if err:
+                blocked.append(bp.FileUploadResponse(path=norm, error="permission_denied"))
+            else:
+                allowed.append((norm, c))
+        if not allowed:
+            return blocked
+        needs_mem = any(rc.has_virtual_prefix(p, "memories/project") for p, _ in allowed)
+        return blocked + self._comp(ensure_mem=needs_mem).upload_files(allowed)
 
-    async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        norm_paths = [_normalize_virtual_path(p) for p in paths]
-        _, comp = self._composite()
-        return await comp.adownload_files(norm_paths)
+    als, aread, awrite = bp.BackendProtocol.als, bp.BackendProtocol.aread, bp.BackendProtocol.awrite
+    aedit, adelete = bp.BackendProtocol.aedit, bp.BackendProtocol.adelete
+    aglob, agrep = bp.BackendProtocol.aglob, bp.BackendProtocol.agrep
+    aupload_files = bp.BackendProtocol.aupload_files
+    adownload_files = bp.BackendProtocol.adownload_files
 
 
-class DynamicGuardedShellBackend(DynamicRunBackend, SandboxBackendProtocol):
-    """Coding-mode backend adding ShellGuard-enforced LocalShellBackend execution."""
+class DynamicGuardedShellBackend(DynamicRunBackend, bp.SandboxBackendProtocol):
+    id = property(_shell_id)
 
-    def __init__(
-        self,
-        bundled_skills_dir: Path,
-        *,
-        global_skills_dir: Path | None = None,
-    ) -> None:
+    def __init__(self, bundled_skills_dir: Path, *, global_skills_dir: Path | None = None) -> None:
         super().__init__(
-            bundled_skills_dir,
-            global_skills_dir=global_skills_dir,
-            read_only_workspace=False,
-            default_placeholder=_DynamicSandboxPlaceholder(),
+            bundled_skills_dir, global_skills_dir=global_skills_dir,
+            default_placeholder=_SandboxPlaceholder(),
         )
 
-    @property
-    def id(self) -> str:
-        catalog = RunContext.current_or_none()
-        return f"local-shell:{catalog.session_id if catalog else 'unbound'}"
-
-    def _default_backend(self, catalog: RunCatalog) -> BackendProtocol:
+    def _default_backend(self, catalog: rc.RunCatalog) -> bp.BackendProtocol:
+        path_val = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        local_bin = str(Path.home() / ".local" / "bin")
+        if local_bin not in path_val.split(":"):
+            path_val = f"{local_bin}:{path_val}"
+        env = {
+            "PATH": path_val, "HOME": os.environ.get("HOME", ""),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+        }
         return LocalShellBackend(
-            root_dir=catalog.workspace_path,
-            virtual_mode=True,
-            timeout=120,
-            max_output_bytes=100_000,
-            env=_safe_shell_env(),
-            inherit_env=False,
+            root_dir=catalog.workspace_path, virtual_mode=True, timeout=120,
+            max_output_bytes=100_000, env=env, inherit_env=False,
         )
 
-    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        catalog, comp = self._composite()
-        verdict = catalog.shell_guard.evaluate(command, catalog.mode)
+    def execute(self, command: str, *, timeout: int | None = None) -> bp.ExecuteResponse:
+        cat = rc.RunContext.current()
+        verdict = cat.shell_guard.evaluate(command, cat.mode)
         if verdict.action == ShellAction.BLOCK:
-            return ExecuteResponse(output=f"Command blocked: {verdict.reason}", exit_code=126)
-        res = comp.execute(command, timeout=timeout)
-        cleaned = catalog.shell_guard.scrub_output(res.output, extra_secrets=catalog.secret_values)
-        return ExecuteResponse(
-            output=cleaned,
-            exit_code=res.exit_code,
-            truncated=res.truncated,
-        )
+            return bp.ExecuteResponse(output=f"Command blocked: {verdict.reason}", exit_code=126)
+        res = self._comp().execute(command, timeout=timeout)
+        out = cat.shell_guard.scrub_output(res.output, extra_secrets=cat.secret_values)
+        return bp.ExecuteResponse(output=out, exit_code=res.exit_code, truncated=res.truncated)
 
-    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        catalog, comp = self._composite()
-        verdict = catalog.shell_guard.evaluate(command, catalog.mode)
-        if verdict.action == ShellAction.BLOCK:
-            return ExecuteResponse(output=f"Command blocked: {verdict.reason}", exit_code=126)
-        res = await comp.aexecute(command, timeout=timeout)
-        cleaned = catalog.shell_guard.scrub_output(res.output, extra_secrets=catalog.secret_values)
-        return ExecuteResponse(
-            output=cleaned,
-            exit_code=res.exit_code,
-            truncated=res.truncated,
-        )
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> bp.ExecuteResponse:
+        return await asyncio.to_thread(self.execute, command, timeout=timeout)

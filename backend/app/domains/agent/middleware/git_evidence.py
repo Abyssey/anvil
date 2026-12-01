@@ -1,23 +1,26 @@
-"""Pre-turn and post-mutation Git snapshot tracker."""
-
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
-from langchain.agents.middleware import AgentMiddleware
-from langchain.agents.middleware.types import AgentState
-from langchain_core.messages import ToolMessage
-from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.runtime import Runtime
-from langgraph.types import Command
+logger = logging.getLogger(__name__)
+_SPECS = (("1 ", 8), ("2 ", 9), ("u ", 10))
 
-from backend.app.domains.agent.git_utils import run_git
-from backend.app.domains.agent.run_context import RunContext
 
-_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete", "execute"})
+async def run_git(cwd: Path, *args: str, strip_output: bool = True) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "git", *args, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        if err := stderr.decode("utf-8", errors="replace").strip():
+            info = {"event": "git.command_failed", "git_args": list(args), "stderr": err[:300]}
+            logger.debug("git.command_failed", extra={**info, "returncode": proc.returncode})
+        return ""
+    decoded = stdout.decode("utf-8", errors="replace")
+    return decoded.strip() if strip_output else decoded
 
 
 @dataclass(frozen=True)
@@ -27,11 +30,8 @@ class GitSnapshot:
     head: str = ""
     dirty_entries: tuple[str, ...] = ()
 
-
 @dataclass
 class GitEvidenceTracker:
-    """Captures baseline and latest git snapshots for one agent run."""
-
     workspace_path: Path
     baseline: GitSnapshot | None = None
     latest: GitSnapshot | None = None
@@ -43,9 +43,8 @@ class GitEvidenceTracker:
             return False
         if self.baseline is None:
             return bool(self.latest.dirty_entries)
-        return (
-            self.latest.head != self.baseline.head
-            or self.latest.dirty_entries != self.baseline.dirty_entries
+        return (self.latest.head, self.latest.dirty_entries) != (
+            self.baseline.head, self.baseline.dirty_entries
         )
 
     @property
@@ -53,122 +52,34 @@ class GitEvidenceTracker:
         return list(self._changed_files)
 
     async def capture_baseline(self) -> GitSnapshot:
-        snap = await self._probe_git()
-        self.baseline = snap
-        self.latest = snap
-        self._changed_files = self._extract_paths(snap)
+        self.baseline = snap = await self.refresh()
         return snap
 
     async def refresh(self) -> GitSnapshot:
-        snap = await self._probe_git()
-        self.latest = snap
-        self._changed_files = self._extract_paths(snap)
+        self.latest = snap = await self._probe()
+        self._changed_files = [e[3:].strip() for e in snap.dirty_entries if len(e) >= 4]
         return snap
 
-    @staticmethod
-    def _extract_paths(snap: GitSnapshot) -> list[str]:
-        paths: list[str] = []
-        for entry in snap.dirty_entries:
-            if len(entry) >= 4:
-                paths.append(entry[3:].strip())
-        return paths
-
-    async def _probe_git(self) -> GitSnapshot:
+    async def _probe(self) -> GitSnapshot:
         raw = await run_git(
-            self.workspace_path,
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            strip_output=False,
+            self.workspace_path, "status", "--porcelain=v2", "--branch", "-z", strip_output=False
         )
         if not raw:
             return GitSnapshot(is_git_repo=False)
-
-        branch = ""
-        head = ""
-        entries: list[str] = []
-        tokens = raw.split("\0")
-        idx = 0
-        total = len(tokens)
-        while idx < total:
-            token = tokens[idx]
-            idx += 1
-            if not token:
-                continue
-            if token.startswith("# "):
-                if token.startswith("# branch.oid "):
-                    oid = token.removeprefix("# branch.oid ").strip()
-                    head = "" if oid == "(initial)" else oid
-                elif token.startswith("# branch.head "):
-                    bname = token.removeprefix("# branch.head ").strip()
-                    branch = "HEAD" if bname == "(detached)" else bname
-                continue
-            if token.startswith("1 "):
-                parts = token.split(" ", 8)
-                if len(parts) == 9:
-                    xy = parts[1][:2].ljust(2)
-                    entries.append(f"{xy} {parts[8]}")
-            elif token.startswith("2 "):
-                parts = token.split(" ", 9)
-                if len(parts) == 10:
-                    xy = parts[1][:2].ljust(2)
-                    entries.append(f"{xy} {parts[9]}")
-                # Consume the trailing NUL-delimited <origPath> record
-                if idx < total:
-                    idx += 1
-            elif token.startswith("u "):
-                parts = token.split(" ", 10)
-                if len(parts) == 11:
-                    xy = parts[1][:2].ljust(2)
-                    entries.append(f"{xy} {parts[10]}")
-            elif token.startswith("? "):
-                entries.append(f"?? {token[2:]}")
-
-        return GitSnapshot(
-            is_git_repo=True,
-            branch=branch,
-            head=head,
-            dirty_entries=tuple(entries),
-        )
-
-
-class GitEvidenceMiddleware(AgentMiddleware):
-    """Records baseline git/checkpoint snapshots on run start and refreshes after mutations."""
-
-    async def abefore_agent(
-        self,
-        state: AgentState[Any],
-        runtime: Runtime[Any],
-    ) -> dict[str, Any] | None:
-        del state, runtime
-        catalog = RunContext.current_or_none()
-        if catalog is not None:
-            if catalog.git_tracker is not None:
-                await catalog.git_tracker.capture_baseline()
-            if catalog.checkpoint_capture is not None and catalog.mode in {"plan", "auto"}:
-                await catalog.checkpoint_capture.capture_baseline()
-        return None
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-    ) -> ToolMessage | Command:
-        tool_name = str(request.tool_call.get("name") or "")
-        catalog = RunContext.current_or_none()
-        if (
-            catalog is not None
-            and catalog.checkpoint_capture is not None
-            and catalog.mode in {"plan", "auto"}
-            and tool_name in {"write_file", "edit_file", "delete"}
-        ):
-            args = request.tool_call.get("args") or {}
-            file_path = str(args.get("file_path") or "")
-            if file_path:
-                await catalog.checkpoint_capture.snapshot_before_write(file_path)
-
-        result = await handler(request)
-        if tool_name in _MUTATING_TOOLS and catalog is not None and catalog.git_tracker is not None:
-            await catalog.git_tracker.refresh()
-        return result
+        branch, head, entries, tokens, idx = "", "", [], raw.split("\0"), 0
+        while idx < len(tokens):
+            tok, idx = tokens[idx], idx + 1
+            if tok.startswith("# branch.oid "):
+                head = "" if (oid := tok[13:].strip()) == "(initial)" else oid
+            elif tok.startswith("# branch.head "):
+                branch = "HEAD" if (bn := tok[14:].strip()) == "(detached)" else bn
+            elif tok.startswith("? "):
+                entries.append(f"?? {tok[2:]}")
+            else:
+                for pfx, n in _SPECS:
+                    if tok.startswith(pfx):
+                        if len(parts := tok.split(" ", n)) == n + 1:
+                            entries.append(f"{parts[1][:2].ljust(2)} {parts[n]}")
+                        idx += int(pfx == "2 " and idx < len(tokens))
+                        break
+        return GitSnapshot(True, branch=branch, head=head, dirty_entries=tuple(entries))

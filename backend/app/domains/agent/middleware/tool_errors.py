@@ -1,5 +1,3 @@
-"""Recoverable tool error wrapper that preserves LangGraph interrupts."""
-
 from __future__ import annotations
 
 import asyncio
@@ -13,12 +11,13 @@ from langgraph.errors import GraphBubbleUp, NodeCancelledError
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from backend.app.domains.agent import run_context as rc
+
 logger = logging.getLogger(__name__)
+_HINT = "Inspect the error message and adjust arguments or try another tool."
 
 
 class ToolErrorMiddleware(AgentMiddleware):
-    """Converts recoverable tool failures into structured ToolMessages without hiding interrupts."""
-
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
@@ -29,28 +28,8 @@ class ToolErrorMiddleware(AgentMiddleware):
         except (GraphBubbleUp, NodeCancelledError, asyncio.CancelledError):
             raise
         except Exception as exc:
-            tool_name = str(request.tool_call.get("name") or "unknown")
-            tool_call_id = str(request.tool_call.get("id") or "")
-            logger.warning(
-                "agent.tool_error",
-                extra={
-                    "event": "agent.tool_error",
-                    "tool": tool_name,
-                    "error_type": type(exc).__name__,
-                    "detail": str(exc)[:300],
-                },
-            )
-            payload = json.dumps(
-                {
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
-                    "tool": tool_name,
-                    "hint": "Inspect the error message and adjust arguments or try another tool.",
-                }
-            )
-            return ToolMessage(
-                content=payload,
-                name=tool_name,
-                tool_call_id=tool_call_id,
-                status="error",
-            )
+            tool, etype = str(request.tool_call.get("name") or "unknown"), type(exc).__name__
+            extra = {"event": "agent.tool_error", "tool": tool, "error_type": etype}
+            logger.warning("agent.tool_error", extra={**extra, "detail": str(exc)[:300]})
+            body = json.dumps({"error_type": etype, "error": str(exc), "tool": tool, "hint": _HINT})
+            return rc.tool_err(request, body)
