@@ -1,742 +1,363 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { AlertDialog } from "@astryxdesign/core/AlertDialog";
-import { Badge, type BadgeVariant } from "@astryxdesign/core/Badge";
-import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
-import { CodeBlock } from "@astryxdesign/core/CodeBlock";
-import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
-import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Heading } from "@astryxdesign/core/Heading";
-import { Icon } from "@astryxdesign/core/Icon";
-import { IconButton } from "@astryxdesign/core/IconButton";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
-import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
-import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
-import { Tab, TabList } from "@astryxdesign/core/TabList";
-import { Text } from "@astryxdesign/core/Text";
-import { TextInput } from "@astryxdesign/core/TextInput";
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import {
-  ArrowDownTrayIcon,
-  ArrowLeftIcon,
-  BookmarkIcon,
-  EyeIcon,
-  MagnifyingGlassIcon,
-  SparklesIcon,
-  TrashIcon,
+  Badge, Banner, Button, Card, CodeBlock, EmptyState, HStack, Icon, IconButton,
+  SegmentedControl, SegmentedControlItem, StackItem, Tab, TabList, Text, TextInput, VStack,
+  type BadgeVariant,
+} from "@astryxdesign/core";
+import { Heading } from "@astryxdesign/core/Heading";
+import {
+  ArrowDownTrayIcon, ArrowLeftIcon, BookmarkIcon, EyeIcon,
+  MagnifyingGlassIcon, SparklesIcon, TrashIcon,
 } from "@heroicons/react/24/outline";
 import { apiClient } from "../../api/client";
 import type {
-  CatalogTab,
-  InstalledSkill,
-  RemoteSkillSummary,
-  SkillCatalogPage,
-  SkillScope,
+  CatalogTab, InstalledSkill, RemoteSkillSummary, SkillCatalogPage, SkillScope,
 } from "../../api/types";
 import { useWorkspace } from "../../state/workspaceContext";
+import { ConfirmAlert, errMsg, ModalFrame, smIcon } from "../workspace/AppErrorBoundary";
 
 type MainSkillsTab = "installed" | "discover";
-type InstallTargetScope = "global" | "workspace";
-
+type InstallScope = "global" | "workspace";
 type PreviewTarget =
   | { kind: "installed"; skill: InstalledSkill }
   | { kind: "remote"; skill: RemoteSkillSummary };
 
 interface PreviewState {
-  title: string;
-  subtitle: string;
-  content: string;
-  files: string[];
-  target: PreviewTarget;
+  title: string; subtitle: string; content: string; files: string[]; target: PreviewTarget;
 }
-
-function scopeBadgeVariant(scope: SkillScope): BadgeVariant {
-  if (scope === "workspace") return "success";
-  if (scope === "global") return "info";
-  return "neutral";
-}
-
-function formatInstalls(count: number): string {
-  if (count >= 1000) {
-    return `${(count / 1000).toFixed(1)}k`;
-  }
-  return String(count);
-}
+const SCOPE_VARIANTS: Record<SkillScope, BadgeVariant> = {
+  workspace: "success", global: "info", bundled: "neutral",
+};
+const fmtInstalls = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 function parseDirectSource(raw: string): { source: string; skillId?: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { source: "" };
-  }
-  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+  const t = raw.trim();
+  if (!t) return { source: "" };
+  if (/^https?:\/\//.test(t)) {
     try {
-      const parsed = new URL(trimmed);
-      const host = parsed.hostname.toLowerCase();
-      const parts = parsed.pathname.split("/").filter(Boolean);
-      if (
-        (host === "github.com" || host === "www.github.com") &&
-        parts.length >= 2
-      ) {
-        const ownerRepo = `${parts[0]}/${parts[1].replace(/\.git$/, "")}`;
-        if (parts.length >= 5 && (parts[2] === "tree" || parts[2] === "blob")) {
-          const leaf = parts[parts.length - 1];
-          const skillId =
-            leaf.toLowerCase() === "skill.md" && parts.length >= 6
-              ? parts[parts.length - 2]
-              : leaf.toLowerCase() !== "skill.md"
-                ? leaf
-                : undefined;
-          return { source: ownerRepo, skillId };
+      const u = new URL(t);
+      const host = u.hostname.toLowerCase().replace(/^www\./, "");
+      const p = u.pathname.split("/").filter(Boolean);
+      if (p.length >= 2) {
+        const source = `${p[0]}/${p[1].replace(/\.git$/, "")}`;
+        if (host === "github.com") {
+          if (p.length >= 5 && (p[2] === "tree" || p[2] === "blob")) {
+            const leaf = p[p.length - 1];
+            const isMd = leaf.toLowerCase() === "skill.md";
+            return { source, skillId: isMd ? (p.length >= 6 ? p[p.length - 2] : undefined) : leaf };
+          }
+          return { source };
         }
-        return { source: ownerRepo };
+        if (host === "skills.sh" && p.length >= 3) return { source, skillId: p[p.length - 1] };
       }
-      if (
-        (host === "skills.sh" || host === "www.skills.sh") &&
-        parts.length >= 3
-      ) {
-        return {
-          source: `${parts[0]}/${parts[1]}`,
-          skillId: parts[parts.length - 1],
-        };
-      }
-    } catch {
-      return { source: trimmed };
-    }
+    } catch { return { source: t }; }
   }
-  const atIdx = trimmed.indexOf("@");
-  if (atIdx > 0) {
-    return {
-      source: trimmed.slice(0, atIdx).trim(),
-      skillId: trimmed.slice(atIdx + 1).trim() || undefined,
-    };
-  }
-  const slashParts = trimmed.split("/").filter(Boolean);
-  if (slashParts.length === 3 && !trimmed.startsWith(".") && !trimmed.startsWith("/")) {
-    return {
-      source: `${slashParts[0]}/${slashParts[1]}`,
-      skillId: slashParts[2],
-    };
-  }
-  return { source: trimmed };
+  const at = t.indexOf("@");
+  if (at > 0) return { source: t.slice(0, at).trim(), skillId: t.slice(at + 1).trim() || undefined };
+  const s = t.split("/").filter(Boolean);
+  return s.length === 3 && !t.startsWith(".") && !t.startsWith("/")
+    ? { source: `${s[0]}/${s[1]}`, skillId: s[2] }
+    : { source: t };
 }
 
 export function SkillsDialog() {
   const { state, actions } = useWorkspace();
-  const installedPanelId = useId();
-  const discoverPanelId = useId();
+  const baseId = useId();
   const [mainTab, setMainTab] = useState<MainSkillsTab>("installed");
   const [catalogTab, setCatalogTab] = useState<CatalogTab>("all-time");
-  const [targetScope, setTargetScope] = useState<InstallTargetScope>("global");
+  const [targetScope, setTargetScope] = useState<InstallScope>("global");
   const [searchQuery, setSearchQuery] = useState("");
   const [directSource, setDirectSource] = useState("");
-
   const [catalogPage, setCatalogPage] = useState<SkillCatalogPage | null>(null);
   const [searchResults, setSearchResults] = useState<RemoteSkillSummary[] | null>(null);
   const [isLoadingDiscover, setIsLoadingDiscover] = useState(false);
-
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
-
-  const [pendingDeleteSkill, setPendingDeleteSkill] = useState<InstalledSkill | null>(null);
-  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<InstalledSkill | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
-
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
   const { refreshInstalledSkills } = actions;
-
+  const wsPath = state.workspacePath || undefined;
   useEffect(() => {
-    if (state.skillsOpen) {
-      setError(null);
-      setNotice(null);
-      setPendingDeleteSkill(null);
-      void refreshInstalledSkills();
-    } else {
-      setPreview(null);
-      setPendingDeleteSkill(null);
-    }
+    setPendingDelete(null);
+    if (state.skillsOpen) { setError(null); setNotice(null); void refreshInstalledSkills(); }
+    else setPreview(null);
   }, [state.skillsOpen, refreshInstalledSkills]);
-
-  const loadCatalog = useCallback(
-    async (tab: CatalogTab, page = 0, append = false) => {
-      setIsLoadingDiscover(true);
-      setError(null);
-      try {
-        const res = await apiClient.browseSkillsCatalog(
-          tab,
-          page,
-          state.workspacePath || undefined,
-        );
-        setCatalogPage((prev) =>
-          append && prev && prev.tab === tab
-            ? { ...res, skills: [...prev.skills, ...res.skills] }
-            : res,
-        );
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load skills.sh catalog");
-      } finally {
-        setIsLoadingDiscover(false);
-      }
-    },
-    [state.workspacePath],
-  );
-
-  const runSearch = useCallback(
-    async (query: string) => {
-      const trimmed = query.trim();
-      if (trimmed.length < 2) {
-        setSearchResults(null);
-        return;
-      }
-      setIsLoadingDiscover(true);
-      setError(null);
-      try {
-        const res = await apiClient.searchSkillsCatalog(
-          trimmed,
-          20,
-          state.workspacePath || undefined,
-        );
-        setSearchResults(res);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to search skills.sh");
-      } finally {
-        setIsLoadingDiscover(false);
-      }
-    },
-    [state.workspacePath],
-  );
-
+  const runDiscover = useCallback(async (fallback: string, fn: () => Promise<void>) => {
+    setIsLoadingDiscover(true);
+    setError(null);
+    try { await fn(); }
+    catch (err) { setError(errMsg(err, fallback)); }
+    finally { setIsLoadingDiscover(false); }
+  }, []);
+  const loadCatalog = useCallback((tab: CatalogTab, page = 0, append = false) =>
+    runDiscover("Failed to load skills.sh catalog", async () => {
+      const res = await apiClient.browseSkillsCatalog(tab, page, wsPath);
+      setCatalogPage((prev) =>
+        append && prev?.tab === tab ? { ...res, skills: [...prev.skills, ...res.skills] } : res,
+      );
+    }), [runDiscover, wsPath]);
+  const runSearch = useCallback(async (query: string) => {
+    const q = query.trim();
+    if (q.length < 2) return setSearchResults(null);
+    await runDiscover("Failed to search skills.sh", async () => {
+      setSearchResults(await apiClient.searchSkillsCatalog(q, 20, wsPath));
+    });
+  }, [runDiscover, wsPath]);
   useEffect(() => {
     if (!state.skillsOpen || mainTab !== "discover") return;
-    const trimmed = searchQuery.trim();
-    if (trimmed.length >= 2) {
-      const timer = window.setTimeout(() => {
-        void runSearch(trimmed);
-      }, 150);
+    const q = searchQuery.trim();
+    if (q.length >= 2) {
+      const timer = window.setTimeout(() => void runSearch(q), 150);
       return () => window.clearTimeout(timer);
     }
     setSearchResults(null);
     void loadCatalog(catalogTab, 0, false);
     return undefined;
   }, [state.skillsOpen, mainTab, catalogTab, searchQuery, loadCatalog, runSearch]);
-
-  const installedKeysByScope = useMemo(() => {
-    const map = new Map<InstallTargetScope, Set<string>>();
-    map.set("global", new Set());
-    map.set("workspace", new Set());
-    for (const skill of state.installedSkills) {
-      if (skill.scope === "global" || skill.scope === "workspace") {
-        const bucket = map.get(skill.scope);
-        if (bucket) {
-          bucket.add(skill.name);
-          if (skill.origin_skill_id) {
-            bucket.add(skill.origin_skill_id);
-          }
-        }
+  const installedKeys = useMemo(() => {
+    const map: Record<InstallScope, Set<string>> = { global: new Set(), workspace: new Set() };
+    for (const s of state.installedSkills) {
+      if (s.scope === "global" || s.scope === "workspace") {
+        map[s.scope].add(s.name);
+        if (s.origin_skill_id) map[s.scope].add(s.origin_skill_id);
       }
     }
     return map;
   }, [state.installedSkills]);
-
-  const isRemoteInstalledInTarget = useCallback(
-    (skill: RemoteSkillSummary): boolean => {
-      const bucket = installedKeysByScope.get(targetScope);
-      if (!bucket) return false;
-      return bucket.has(skill.name) || bucket.has(skill.skill_id);
-    },
-    [installedKeysByScope, targetScope],
-  );
-
-  const handlePreviewInstalled = async (skill: InstalledSkill) => {
+  const isInstalledInScope = (s: RemoteSkillSummary) =>
+    installedKeys[targetScope].has(s.name) || installedKeys[targetScope].has(s.skill_id);
+  const openPreview = async (target: PreviewTarget) => {
     setIsLoadingPreview(true);
     setError(null);
     try {
-      const detail = await apiClient.getInstalledSkillDetail(
-        skill.scope,
-        skill.name,
-        state.workspacePath || undefined,
-      );
-      setPreview({
-        title: detail.name,
-        subtitle: `${detail.scope} · ${detail.source_label}`,
-        content: detail.content,
-        files: detail.files,
-        target: { kind: "installed", skill },
-      });
+      const d = target.kind === "installed"
+        ? await apiClient.getInstalledSkillDetail(target.skill.scope, target.skill.name, wsPath)
+        : await apiClient.previewRemoteSkill(target.skill.source, target.skill.skill_id);
+      const subtitle = "scope" in d ? `${d.scope} · ${d.source_label}` : `${d.source} (${d.skill_id})`;
+      setPreview({ title: d.name, subtitle, content: d.content, files: d.files, target });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load skill preview");
+      const msg = target.kind === "installed" ? "Failed to load skill preview" : "Failed to preview remote skill";
+      setError(errMsg(err, msg));
     } finally {
       setIsLoadingPreview(false);
     }
   };
-
-  const handlePreviewRemote = async (skill: RemoteSkillSummary) => {
-    setIsLoadingPreview(true);
-    setError(null);
-    try {
-      const detail = await apiClient.previewRemoteSkill(skill.source, skill.skill_id);
-      setPreview({
-        title: detail.name,
-        subtitle: `${detail.source} (${detail.skill_id})`,
-        content: detail.content,
-        files: detail.files,
-        target: { kind: "remote", skill },
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to preview remote skill");
-    } finally {
-      setIsLoadingPreview(false);
-    }
-  };
-
-  const handleInstallRemote = async (source: string, skillId?: string, key?: string) => {
-    const installKey = key ?? `${source}:${skillId ?? ""}`;
-    setInstallingKey(installKey);
+  const runMutation = async (fallback: string, fn: () => Promise<string>) => {
     setError(null);
     setNotice(null);
     try {
-      const installed = await apiClient.installSkill({
-        source,
-        skill_id: skillId ?? null,
-        scope: targetScope,
-        workspace_path: targetScope === "workspace" ? state.workspacePath : null,
-      });
+      const msg = await fn();
       await actions.refreshInstalledSkills();
-      setNotice(`Installed "${installed.name}" into ${installed.scope} scope.`);
+      setNotice(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to install skill");
-    } finally {
-      setInstallingKey(null);
+      setError(errMsg(err, fallback));
     }
   };
-
+  const handleInstallRemote = async (source: string, skillId?: string, key?: string) => {
+    setInstallingKey(key ?? `${source}:${skillId ?? ""}`);
+    await runMutation("Failed to install skill", async () => {
+      const res = await apiClient.installSkill({
+        source, skill_id: skillId ?? null, scope: targetScope,
+        workspace_path: targetScope === "workspace" ? state.workspacePath : null,
+      });
+      return `Installed "${res.name}" into ${res.scope} scope.`;
+    });
+    setInstallingKey(null);
+  };
   const handleDirectInstall = async () => {
     const parsed = parseDirectSource(directSource);
     if (!parsed.source) return;
     await handleInstallRemote(parsed.source, parsed.skillId, "direct-install");
     setDirectSource("");
   };
-
   const handleConfirmDelete = async () => {
-    if (!pendingDeleteSkill || deletingKey !== null) return;
-    const skill = pendingDeleteSkill;
-    const key = `${skill.scope}:${skill.name}`;
-    setDeletingKey(key);
-    setError(null);
-    setNotice(null);
-    try {
-      await apiClient.deleteSkill(skill.scope, skill.name, state.workspacePath || undefined);
-      setPendingDeleteSkill(null);
-      if (state.pinnedSkills.includes(skill.name)) {
-        actions.unpinSkill(skill.name);
-      }
-      if (preview?.title === skill.name) {
-        setPreview(null);
-      }
-      await actions.refreshInstalledSkills();
-      setNotice(`Removed "${skill.name}" from ${skill.scope} scope.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete skill");
-      setPendingDeleteSkill(null);
-    } finally {
-      setDeletingKey(null);
-    }
+    if (!pendingDelete || isDeleting) return;
+    const s = pendingDelete;
+    setIsDeleting(true);
+    await runMutation("Failed to delete skill", async () => {
+      await apiClient.deleteSkill(s.scope, s.name, wsPath);
+      if (state.pinnedSkills.includes(s.name)) actions.unpinSkill(s.name);
+      if (preview?.title === s.name) setPreview(null);
+      return `Removed "${s.name}" from ${s.scope} scope.`;
+    });
+    setPendingDelete(null);
+    setIsDeleting(false);
   };
-
-  const handlePinSkill = (name: string) => {
-    actions.pinSkill(name);
-    actions.closeSkills();
-  };
-
-  const discoverSkills = searchQuery.trim().length >= 2
-    ? (searchResults ?? [])
-    : (catalogPage?.skills ?? []);
-
-  const renderPreviewAction = (target: PreviewTarget) => {
-    if (target.kind === "installed") {
-      const skillName = target.skill.name;
-      const isPinned = state.pinnedSkills.includes(skillName);
-      return (
-        <Button
-          label={isPinned ? "Pinned" : "Pin"}
-          variant={isPinned ? "secondary" : "primary"}
-          size="sm"
-          icon={<Icon icon={BookmarkIcon} size="sm" />}
-          onClick={() => handlePinSkill(skillName)}
-        />
-      );
-    }
-    const remoteSkill = target.skill;
-    if (isRemoteInstalledInTarget(remoteSkill)) {
-      return <Badge label="Installed" variant="success" />;
-    }
-    const remoteKey = `${remoteSkill.source}:${remoteSkill.skill_id}`;
+  const pinButton = (name: string) => {
+    const pinned = state.pinnedSkills.includes(name);
     return (
-      <IconButton
-        label="Install"
-        tooltip={`Install ${remoteSkill.name}`}
-        variant="primary"
-        size="sm"
-        icon={<Icon icon={ArrowDownTrayIcon} size="sm" />}
-        isLoading={installingKey === remoteKey}
-        onClick={() => void handleInstallRemote(remoteSkill.source, remoteSkill.skill_id, remoteKey)}
-      />
+      <Button label={pinned ? "Pinned" : "Pin"} variant={pinned ? "secondary" : "primary"} size="sm"
+        icon={smIcon(BookmarkIcon)} onClick={() => { actions.pinSkill(name); actions.closeSkills(); }} />
     );
   };
-
+  const installControl = (s: RemoteSkillSummary) => {
+    if (isInstalledInScope(s)) return <Badge label="Installed" variant="success" />;
+    const key = `${s.source}:${s.skill_id}`;
+    return (
+      <IconButton label="Install" tooltip={`Install ${s.name}`} variant="primary" size="sm"
+        icon={smIcon(ArrowDownTrayIcon)} isLoading={installingKey === key}
+        onClick={() => void handleInstallRemote(s.source, s.skill_id, key)} />
+    );
+  };
+  const renderSkillCard = (
+    cardKey: string, name: string, badges: ReadonlyArray<readonly [string, BadgeVariant] | false>,
+    subtext: string | undefined, target: PreviewTarget, extraActions: ReactNode,
+  ) => (
+    <Card key={cardKey} padding={3}>
+      <VStack gap={1.5}>
+        <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
+          <HStack gap={1.5} vAlign="center" wrap="wrap">
+            <Text type="label" weight="semibold">{name}</Text>
+            {badges.map((b) => b && <Badge key={b[0]} label={b[0]} variant={b[1]} />)}
+          </HStack>
+          <HStack gap={1} vAlign="center">
+            <Button label="Preview" variant="ghost" size="sm" icon={smIcon(EyeIcon)} isLoading={isLoadingPreview}
+              onClick={() => void openPreview(target)} />
+            {extraActions}
+          </HStack>
+        </HStack>
+        {subtext && <Text type="supporting" color="secondary">{subtext}</Text>}
+      </VStack>
+    </Card>
+  );
+  const banners = (
+    <>
+      {error && <Banner status="error" title={error} />}
+      {notice && <Banner status="success" title={notice} />}
+    </>
+  );
+  const discoverSkills = searchQuery.trim().length >= 2 ? (searchResults ?? []) : (catalogPage?.skills ?? []);
   return (
     <>
-      <Dialog
-        isOpen={state.skillsOpen}
-      onOpenChange={(open) => {
-        if (!open) actions.closeSkills();
-      }}
-      purpose="form"
-      width={720}
-      maxHeight="88dvh"
-    >
-      <Layout
-        height="auto"
-        header={
-          <DialogHeader
-            title="Skills"
-            onOpenChange={(open) => {
-              if (!open) actions.closeSkills();
-            }}
-          />
+      <ModalFrame
+        isOpen={state.skillsOpen} onClose={actions.closeSkills}
+        width={720} maxHeight="88dvh" title="Skills" isScrollable
+        footer={
+          <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+            <StackItem size="fill">
+              <Text type="supporting" color="secondary">
+                Tip: Pin a skill or type /skill-name at the start of a message.
+              </Text>
+            </StackItem>
+            <StackItem size="static"><Button label="Done" variant="secondary" onClick={actions.closeSkills} /></StackItem>
+          </HStack>
         }
-        content={
-          <LayoutContent padding={4} isScrollable>
-            {preview ? (
-              <VStack gap={3}>
-                <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-                  <Button
-                    label="Back to list"
-                    variant="ghost"
-                    size="sm"
-                    icon={<Icon icon={ArrowLeftIcon} size="sm" />}
-                    onClick={() => setPreview(null)}
-                  />
-                  {renderPreviewAction(preview.target)}
-                </HStack>
-
-                {error && <Banner status="error" title={error} />}
-                {notice && <Banner status="success" title={notice} />}
-
-                <VStack gap={0.5}>
-                  <HStack gap={1.5} vAlign="center" wrap="wrap">
-                    <Heading level={4}>{preview.title}</Heading>
-                    <Badge
-                      label={`${preview.files.length} ${preview.files.length === 1 ? "file" : "files"}`}
-                      variant="neutral"
-                    />
-                  </HStack>
-                  <Text type="supporting" color="secondary">
-                    {preview.subtitle}
-                  </Text>
-                </VStack>
-
-                <CodeBlock
-                  code={preview.content}
-                  language="markdown"
-                  title="SKILL.md"
-                  width="100%"
-                  maxHeight="42dvh"
-                  isWrapped
-                  hasCopyButton
-                />
-              </VStack>
-            ) : (
-              <VStack gap={3}>
-                <TabList
-                  role="tablist"
-                  value={mainTab}
-                  onChange={(val) => {
-                    setMainTab(val as MainSkillsTab);
-                    setError(null);
-                    setNotice(null);
-                  }}
-                  size="sm"
-                  hasDivider
-                >
-                  <Tab
-                    value="installed"
-                    panelId={installedPanelId}
-                    label={`Installed (${state.installedSkills.length})`}
-                  />
-                  <Tab
-                    value="discover"
-                    panelId={discoverPanelId}
-                    label="Discover (skills.sh)"
-                  />
-                </TabList>
-
-                {error && <Banner status="error" title={error} />}
-                {notice && <Banner status="success" title={notice} />}
-
-                {mainTab === "installed" ? (
-                  <VStack id={installedPanelId} role="tabpanel" gap={2} height={320} isScrollable>
-                    {state.installedSkills.length === 0 ? (
-                      <EmptyState
-                        isCompact
-                        icon={<Icon icon={SparklesIcon} size="md" color="secondary" />}
-                        title="No skills installed"
-                        description="Switch to Discover to browse or install skills from skills.sh."
-                      />
-                    ) : (
-                      state.installedSkills.map((skill) => {
-                        const key = `${skill.scope}:${skill.name}`;
-                        const isPinned = state.pinnedSkills.includes(skill.name);
-
-                        return (
-                          <Card key={key} padding={3}>
-                            <VStack gap={2}>
-                              <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-                                <HStack gap={1.5} vAlign="center" wrap="wrap">
-                                  <Text type="label" weight="semibold">
-                                    {skill.name}
-                                  </Text>
-                                  <Badge
-                                    label={skill.scope}
-                                    variant={scopeBadgeVariant(skill.scope)}
-                                  />
-                                  {!skill.deletable && (
-                                    <Badge label="Protected" variant="neutral" />
-                                  )}
-                                  {isPinned && <Badge label="Pinned" variant="purple" />}
-                                </HStack>
-
-                                <HStack gap={1} vAlign="center">
-                                  <Button
-                                    label="Preview"
-                                    variant="ghost"
-                                    size="sm"
-                                    icon={<Icon icon={EyeIcon} size="sm" />}
-                                    isLoading={isLoadingPreview}
-                                    onClick={() => void handlePreviewInstalled(skill)}
-                                  />
-                                  <Button
-                                    label={isPinned ? "Pinned" : "Pin"}
-                                    variant={isPinned ? "secondary" : "primary"}
-                                    size="sm"
-                                    icon={<Icon icon={BookmarkIcon} size="sm" />}
-                                    onClick={() => handlePinSkill(skill.name)}
-                                  />
-                                  {skill.deletable && (
-                                    <Button
-                                      label="Delete"
-                                      variant="ghost"
-                                      size="sm"
-                                      icon={<Icon icon={TrashIcon} size="sm" />}
-                                      onClick={() => setPendingDeleteSkill(skill)}
-                                    />
-                                  )}
-                                </HStack>
-                              </HStack>
-
-                              {skill.description && (
-                                <Text type="supporting" color="secondary">
-                                  {skill.description}
-                                </Text>
-                              )}
-                            </VStack>
-                          </Card>
-                        );
-                      })
-                    )}
-                  </VStack>
+      >
+        {preview ? (
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
+              <Button label="Back to list" variant="ghost" size="sm" icon={smIcon(ArrowLeftIcon)} onClick={() => setPreview(null)} />
+              {preview.target.kind === "installed" ? pinButton(preview.target.skill.name) : installControl(preview.target.skill)}
+            </HStack>
+            {banners}
+            <VStack gap={0.5}>
+              <HStack gap={1.5} vAlign="center" wrap="wrap">
+                <Heading level={4}>{preview.title}</Heading>
+                <Badge label={`${preview.files.length} ${preview.files.length === 1 ? "file" : "files"}`} variant="neutral" />
+              </HStack>
+              <Text type="supporting" color="secondary">{preview.subtitle}</Text>
+            </VStack>
+            <CodeBlock code={preview.content} language="markdown" title="SKILL.md" width="100%" maxHeight="42dvh" isWrapped hasCopyButton />
+          </VStack>
+        ) : (
+          <VStack gap={3}>
+            <TabList role="tablist" value={mainTab} size="sm" hasDivider
+              onChange={(val) => { setMainTab(val as MainSkillsTab); setError(null); setNotice(null); }}>
+              <Tab value="installed" panelId={`${baseId}-installed`} label={`Installed (${state.installedSkills.length})`} />
+              <Tab value="discover" panelId={`${baseId}-discover`} label="Discover (skills.sh)" />
+            </TabList>
+            {banners}
+            {mainTab === "installed" ? (
+              <VStack id={`${baseId}-installed`} role="tabpanel" gap={2} height={320} isScrollable>
+                {state.installedSkills.length === 0 ? (
+                  <EmptyState
+                    isCompact icon={<Icon icon={SparklesIcon} size="md" color="secondary" />}
+                    title="No skills installed"
+                    description="Switch to Discover to browse or install skills from skills.sh." />
                 ) : (
-                  <VStack id={discoverPanelId} role="tabpanel" gap={3}>
-                    <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-                      <SegmentedControl
-                        label="Catalog leaderboard"
-                        size="sm"
-                        value={catalogTab}
-                        onChange={(val) => setCatalogTab(val as CatalogTab)}
-                      >
-                        <SegmentedControlItem value="all-time" label="All-Time" />
-                        <SegmentedControlItem value="trending" label="Trending" />
-                        <SegmentedControlItem value="hot" label="Hot" />
-                      </SegmentedControl>
-
-                      <SegmentedControl
-                        label="Install scope"
-                        size="sm"
-                        value={targetScope}
-                        onChange={(val) => setTargetScope(val as InstallTargetScope)}
-                      >
-                        <SegmentedControlItem value="global" label="Global" />
-                        <SegmentedControlItem
-                          value="workspace"
-                          label="This Project"
-                          isDisabled={!state.workspacePath}
-                        />
-                      </SegmentedControl>
-                    </HStack>
-
-                    <VStack width="100%">
-                      <TextInput
-                        type="search"
-                        label="Search skills.sh"
-                        isLabelHidden
-                        width="100%"
-                        value={searchQuery}
-                        onChange={setSearchQuery}
-                        onEnter={() => void runSearch(searchQuery)}
-                        placeholder="Search skills.sh (min 2 characters)..."
-                        startIcon={<Icon icon={MagnifyingGlassIcon} size="sm" />}
-                        hasClear
-                      />
-                    </VStack>
-
-                    <HStack gap={2} vAlign="end" width="100%">
-                      <StackItem size="fill">
-                        <TextInput
-                          label="Direct GitHub install"
-                          width="100%"
-                          value={directSource}
-                          onChange={setDirectSource}
-                          onEnter={() => void handleDirectInstall()}
-                          placeholder="owner/repo or owner/repo@skill-id"
-                        />
-                      </StackItem>
-                      <StackItem size="static">
-                        <IconButton
-                          label="Install"
-                          tooltip="Install from GitHub"
-                          variant="secondary"
-                          size="md"
-                          icon={<Icon icon={ArrowDownTrayIcon} size="sm" />}
-                          isLoading={installingKey === "direct-install"}
-                          isDisabled={!directSource.trim()}
-                          onClick={() => void handleDirectInstall()}
-                        />
-                      </StackItem>
-                    </HStack>
-
-                    <VStack gap={2} height={240} isScrollable>
-                      {isLoadingDiscover && discoverSkills.length === 0 ? (
-                        <Text type="supporting" color="secondary">
-                          Loading skills from skills.sh...
-                                                </Text>
-                      ) : discoverSkills.length === 0 ? (
-                        <EmptyState
-                          isCompact
-                          title="No matching skills"
-                          description="Try another query or install directly via owner/repo above."
-                        />
-                      ) : (
-                        discoverSkills.map((skill) => {
-                          const key = `${skill.source}:${skill.skill_id}`;
-                          const installedInScope = isRemoteInstalledInTarget(skill);
-                          const isInstalling = installingKey === key;
-
-                          return (
-                            <Card key={skill.id || key} padding={3}>
-                              <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-                                <VStack gap={0.5}>
-                                  <HStack gap={1.5} vAlign="center" wrap="wrap">
-                                    <Text type="label" weight="semibold">
-                                      {skill.name}
-                                    </Text>
-                                    {skill.is_official && (
-                                      <Badge label="Official" variant="info" />
-                                    )}
-                                    <Badge
-                                      label={`${formatInstalls(skill.installs)} installs`}
-                                      variant="neutral"
-                                    />
-                                  </HStack>
-                                  <Text type="supporting" color="secondary">
-                                    {skill.source}
-                                  </Text>
-                                </VStack>
-
-                                <HStack gap={1} vAlign="center">
-                                  <Button
-                                    label="Preview"
-                                    variant="ghost"
-                                    size="sm"
-                                    icon={<Icon icon={EyeIcon} size="sm" />}
-                                    isLoading={isLoadingPreview}
-                                    onClick={() => void handlePreviewRemote(skill)}
-                                  />
-                                  {installedInScope ? (
-                                    <Badge label="Installed" variant="success" />
-                                  ) : (
-                                    <IconButton
-                                      label="Install"
-                                      tooltip={`Install ${skill.name}`}
-                                      variant="primary"
-                                      size="sm"
-                                      icon={<Icon icon={ArrowDownTrayIcon} size="sm" />}
-                                      isLoading={isInstalling}
-                                      onClick={() =>
-                                        void handleInstallRemote(skill.source, skill.skill_id, key)
-                                      }
-                                    />
-                                  )}
-                                </HStack>
-                              </HStack>
-                            </Card>
-                          );
-                        })
-                      )}
-
-                      {searchQuery.trim().length < 2 && catalogPage?.has_more && (
-                        <HStack hAlign="center" paddingBlock={1}>
-                          <Button
-                            label="Load More"
-                            variant="ghost"
-                            size="sm"
-                            isLoading={isLoadingDiscover}
-                            onClick={() => void loadCatalog(catalogTab, catalogPage.page + 1, true)}
-                          />
-                        </HStack>
-                      )}
-                    </VStack>
-                  </VStack>
+                  state.installedSkills.map((s) =>
+                    renderSkillCard(
+                      `${s.scope}:${s.name}`, s.name,
+                      [
+                        [s.scope, SCOPE_VARIANTS[s.scope]],
+                        !s.deletable && ["Protected", "neutral"],
+                        state.pinnedSkills.includes(s.name) && ["Pinned", "purple"],
+                      ],
+                      s.description, { kind: "installed", skill: s },
+                      <>{pinButton(s.name)}{s.deletable && <Button label="Delete" variant="ghost" size="sm" icon={smIcon(TrashIcon)} onClick={() => setPendingDelete(s)} />}</>,
+                    ),
+                  )
                 )}
               </VStack>
+            ) : (
+              <VStack id={`${baseId}-discover`} role="tabpanel" gap={3}>
+                <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
+                  <SegmentedControl label="Catalog leaderboard" size="sm" value={catalogTab} onChange={(v) => setCatalogTab(v as CatalogTab)}>
+                    <SegmentedControlItem value="all-time" label="All-Time" />
+                    <SegmentedControlItem value="trending" label="Trending" />
+                    <SegmentedControlItem value="hot" label="Hot" />
+                  </SegmentedControl>
+                  <SegmentedControl label="Install scope" size="sm" value={targetScope} onChange={(v) => setTargetScope(v as InstallScope)}>
+                    <SegmentedControlItem value="global" label="Global" />
+                    <SegmentedControlItem value="workspace" label="This Project" isDisabled={!state.workspacePath} />
+                  </SegmentedControl>
+                </HStack>
+                <TextInput type="search" label="Search skills.sh" isLabelHidden width="100%" hasClear
+                  value={searchQuery} onChange={setSearchQuery} onEnter={() => void runSearch(searchQuery)}
+                  placeholder="Search skills.sh (min 2 characters)..." startIcon={smIcon(MagnifyingGlassIcon)} />
+                <HStack gap={2} vAlign="end" width="100%">
+                  <StackItem size="fill">
+                    <TextInput label="Direct GitHub install" width="100%" value={directSource}
+                      onChange={setDirectSource} onEnter={() => void handleDirectInstall()}
+                      placeholder="owner/repo or owner/repo@skill-id" />
+                  </StackItem>
+                  <StackItem size="static">
+                    <IconButton label="Install" tooltip="Install from GitHub" variant="secondary" size="md"
+                      icon={smIcon(ArrowDownTrayIcon)} isLoading={installingKey === "direct-install"}
+                      isDisabled={!directSource.trim()} onClick={() => void handleDirectInstall()} />
+                  </StackItem>
+                </HStack>
+                <VStack gap={2} height={240} isScrollable>
+                  {isLoadingDiscover && discoverSkills.length === 0 ? (
+                    <Text type="supporting" color="secondary">Loading skills from skills.sh...</Text>
+                  ) : discoverSkills.length === 0 ? (
+                    <EmptyState isCompact title="No matching skills"
+                      description="Try another query or install directly via owner/repo above." />
+                  ) : (
+                    discoverSkills.map((s) =>
+                      renderSkillCard(
+                        s.id || `${s.source}:${s.skill_id}`, s.name,
+                        [s.is_official && ["Official", "info"], [`${fmtInstalls(s.installs)} installs`, "neutral"]],
+                        s.source, { kind: "remote", skill: s }, installControl(s),
+                      ),
+                    )
+                  )}
+                  {searchQuery.trim().length < 2 && catalogPage?.has_more && (
+                    <HStack hAlign="center" paddingBlock={1}>
+                      <Button label="Load More" variant="ghost" size="sm" isLoading={isLoadingDiscover}
+                        onClick={() => void loadCatalog(catalogTab, catalogPage.page + 1, true)} />
+                    </HStack>
+                  )}
+                </VStack>
+              </VStack>
             )}
-          </LayoutContent>
-        }
-        footer={
-          <LayoutFooter hasDivider>
-            <HStack hAlign="between" vAlign="center" gap={2} width="100%">
-              <StackItem size="fill">
-                <Text type="supporting" color="secondary">
-                  Tip: Pin a skill or type /skill-name at the start of a message.
-                </Text>
-              </StackItem>
-              <StackItem size="static">
-                <Button label="Done" variant="secondary" onClick={actions.closeSkills} />
-              </StackItem>
-            </HStack>
-          </LayoutFooter>
-        }
-      />
-      </Dialog>
-
-      <AlertDialog
-        isOpen={pendingDeleteSkill !== null}
-        onOpenChange={(open) => {
-          if (!open && deletingKey === null) {
-            setPendingDeleteSkill(null);
-          }
-        }}
-        title={`Delete skill "${pendingDeleteSkill?.name ?? ""}"?`}
+          </VStack>
+        )}
+      </ModalFrame>
+      <ConfirmAlert
+        isOpen={pendingDelete !== null} isBusy={isDeleting}
+        title={`Delete skill "${pendingDelete?.name ?? ""}"?`}
         description={
-          pendingDeleteSkill
-            ? `This removes "${pendingDeleteSkill.name}" from ${pendingDeleteSkill.scope} scope. You can reinstall it later from skills.sh.`
+          pendingDelete
+            ? `This removes "${pendingDelete.name}" from ${pendingDelete.scope} scope. You can reinstall it later from skills.sh.`
             : ""
         }
-        cancelLabel="Cancel"
         actionLabel="Delete Skill"
-        actionVariant="destructive"
-        isActionLoading={deletingKey !== null}
-        onAction={() => void handleConfirmDelete()}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => void handleConfirmDelete()}
       />
     </>
   );

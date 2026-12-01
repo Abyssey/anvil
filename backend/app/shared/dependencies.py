@@ -1,7 +1,6 @@
-"""FastAPI Annotated dependency injection container and aliases."""
-
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
@@ -20,11 +19,8 @@ if TYPE_CHECKING:
     from backend.app.domains.sessions.service import SessionService
     from backend.app.domains.skills.store import SkillStore
 
-
 @dataclass
 class AppContainer:
-    """Application-scoped dependency container stored on app.state.container."""
-
     config: AppConfig
     session_repo: SessionRepository
     artifact_store: ArtifactStore
@@ -34,45 +30,17 @@ class AppContainer:
     session_service: SessionService
     skill_store: SkillStore
 
+def _attr(name: str) -> Callable[[Request], object]:
+    def _dep(request: Request) -> object:
+        return getattr(request.app.state.container, name)
+    return _dep
+def get_skill_store(request: Request) -> SkillStore:
+    return request.app.state.container.skill_store
 
-def get_container(request: Request) -> AppContainer:
-    return request.app.state.container
-
-
-def get_config(container: Annotated[AppContainer, Depends(get_container)]) -> AppConfig:
-    return container.config
-
-
-def get_session_service(
-    container: Annotated[AppContainer, Depends(get_container)],
-) -> SessionService:
-    return container.session_service
-
-
-def get_artifact_store(container: Annotated[AppContainer, Depends(get_container)]) -> ArtifactStore:
-    return container.artifact_store
-
-
-def get_workspace_inspector(
-    container: Annotated[AppContainer, Depends(get_container)],
-) -> WorkspaceInspector:
-    return container.workspace_inspector
-
-
-def get_model_factory(
-    container: Annotated[AppContainer, Depends(get_container)],
-) -> ModelFactory:
-    return container.model_factory
-
-
-def get_skill_store(container: Annotated[AppContainer, Depends(get_container)]) -> SkillStore:
-    return container.skill_store
-
-
-AppConfigDep = Annotated[AppConfig, Depends(get_config)]
-SessionServiceDep = Annotated["SessionService", Depends(get_session_service)]
-ArtifactStoreDep = Annotated["ArtifactStore", Depends(get_artifact_store)]
-WorkspaceInspectorDep = Annotated["WorkspaceInspector", Depends(get_workspace_inspector)]
-ModelFactoryDep = Annotated["ModelFactory", Depends(get_model_factory)]
+AppConfigDep = Annotated[AppConfig, Depends(_attr("config"))]
+SessionServiceDep = Annotated["SessionService", Depends(_attr("session_service"))]
+ArtifactStoreDep = Annotated["ArtifactStore", Depends(_attr("artifact_store"))]
+WorkspaceInspectorDep = Annotated["WorkspaceInspector", Depends(_attr("workspace_inspector"))]
+ModelFactoryDep = Annotated["ModelFactory", Depends(_attr("model_factory"))]
 SkillStoreDep = Annotated["SkillStore", Depends(get_skill_store)]
 LLMCredentialsDep = Annotated[LLMCredentials, Depends(extract_llm_credentials)]

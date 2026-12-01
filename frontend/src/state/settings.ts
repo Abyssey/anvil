@@ -17,21 +17,13 @@ export const DEFAULT_LLM_SETTINGS: LLMSettings = {
 export function loadLLMSettings(): LLMSettings {
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) {
-      return { ...DEFAULT_LLM_SETTINGS };
-    }
-    const parsed = JSON.parse(raw) as Partial<LLMSettings>;
+    if (!raw) return { ...DEFAULT_LLM_SETTINGS };
+    const p = JSON.parse(raw) as Partial<LLMSettings>;
     return {
-      baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : DEFAULT_LLM_SETTINGS.baseUrl,
-      model:
-        typeof parsed.model === "string" && parsed.model.trim()
-          ? parsed.model
-          : DEFAULT_LLM_SETTINGS.model,
-      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
-      enableThinking:
-        typeof parsed.enableThinking === "boolean"
-          ? parsed.enableThinking
-          : DEFAULT_LLM_SETTINGS.enableThinking,
+      baseUrl: typeof p.baseUrl === "string" ? p.baseUrl : DEFAULT_LLM_SETTINGS.baseUrl,
+      model: typeof p.model === "string" && p.model.trim() ? p.model : DEFAULT_LLM_SETTINGS.model,
+      apiKey: typeof p.apiKey === "string" ? p.apiKey : "",
+      enableThinking: typeof p.enableThinking === "boolean" ? p.enableThinking : DEFAULT_LLM_SETTINGS.enableThinking,
     };
   } catch {
     return { ...DEFAULT_LLM_SETTINGS };
@@ -39,15 +31,9 @@ export function loadLLMSettings(): LLMSettings {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  let url = raw.trim().replace(/\/+$/, "");
-  const lowered = url.toLowerCase();
-  for (const suffix of ["/chat/completions", "/models"]) {
-    if (lowered.endsWith(suffix)) {
-      url = url.slice(0, -suffix.length).replace(/\/+$/, "");
-      break;
-    }
-  }
-  return url;
+  const url = raw.trim().replace(/\/+$/, "");
+  const match = /\/(chat\/completions|models)$/i.exec(url);
+  return match ? url.slice(0, -match[0].length).replace(/\/+$/, "") : url;
 }
 
 export function saveLLMSettings(settings: LLMSettings): LLMSettings {
@@ -67,7 +53,5 @@ export function clearLLMSettings(): LLMSettings {
 }
 
 export function isLLMConfigured(settings: LLMSettings): boolean {
-  const url = settings.baseUrl.trim();
-  const hasProtocol = url.startsWith("http://") || url.startsWith("https://");
-  return hasProtocol && settings.model.trim().length > 0 && settings.apiKey.trim().length > 0;
+  return /^https?:\/\//.test(settings.baseUrl.trim()) && Boolean(settings.model.trim() && settings.apiKey.trim());
 }

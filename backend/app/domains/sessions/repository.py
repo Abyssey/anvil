@@ -1,587 +1,263 @@
-"""SessionRepository Protocol and async SQLite implementation."""
-
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
 
 import aiosqlite
 
-from backend.app.domains.sessions.entities import (
-    ChatMessage,
-    PendingInterrupt,
-    Project,
-    RunMode,
-    Session,
-    SessionStatus,
-    ToolCallRecord,
-    TurnTrace,
-)
+from backend.app.domains.sessions import entities as e
 from backend.app.shared.config import normalize_sqlite_journal_mode
 from backend.app.shared.errors import DomainError, ProjectNotFoundError, SessionNotFoundError
 
-
-class SessionRepository(Protocol):
-    async def initialize(self) -> None: ...
-    async def list_projects(self) -> list[Project]: ...
-    async def get_project(self, project_id: str) -> Project: ...
-    async def get_project_by_path(self, path: str) -> Project | None: ...
-    async def create_project(self, project: Project) -> Project: ...
-    async def delete_project(self, project_id: str) -> list[str]: ...
-    async def list_sessions(self) -> list[Session]: ...
-    async def create_session(self, session: Session) -> Session: ...
-    async def get_session(self, session_id: str) -> Session: ...
-    async def update_session(self, session: Session) -> Session: ...
-    async def update_session_status(
-        self,
-        session_id: str,
-        *,
-        status: SessionStatus,
-        pending_interrupt: PendingInterrupt | None,
-    ) -> None: ...
-
-    async def delete_session(self, session_id: str) -> None: ...
-    async def append_message(self, message: ChatMessage) -> ChatMessage: ...
-    async def list_messages(self, session_id: str) -> list[ChatMessage]: ...
-    async def list_messages_page(
-        self,
-        session_id: str,
-        *,
-        before_id: str | None = None,
-        limit: int = 20,
-    ) -> tuple[list[ChatMessage], bool]: ...
-    async def truncate_messages_from(
-        self,
-        session_id: str,
-        from_message_id: str,
-    ) -> list[ChatMessage]: ...
-
+_STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
+_PROJ_COLS = "(id,name,path,created_at,updated_at)"
+_SESS_COLS = (
+    "(id,project_id,title,workspace_path,mode,status,pending_interrupt_json,created_at,updated_at)"
+)
+_MSG_COLS = "(id,session_id,role,content,thinking,tool_calls_json,metadata_json,created_at)"
+_DDL = (
+    "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+    "path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, "
+    "project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, "
+    "workspace_path TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, "
+    "pending_interrupt_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, "
+    "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, "
+    "content TEXT NOT NULL, thinking TEXT NOT NULL DEFAULT '', "
+    "tool_calls_json TEXT NOT NULL DEFAULT '[]', "
+    "metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)",
+)
+_Proj = e.Project.model_validate
 
 class SQLiteSessionRepository:
-    """Async SQLite repository persisting sessions, transcripts, and pending interrupts."""
-
     def __init__(
-        self,
-        db_path: Path,
-        *,
-        journal_mode: str = "WAL",
-        busy_timeout_ms: int = 15_000,
+        self, db_path: Path, *, journal_mode: str = "WAL", busy_timeout_ms: int = 15_000
     ) -> None:
         self._db_path = db_path
         self._journal_mode = normalize_sqlite_journal_mode(journal_mode)
-        self._busy_timeout_ms = max(1_000, busy_timeout_ms)
-        self._synchronous = "FULL" if self._journal_mode == "DELETE" else "NORMAL"
+        self._busy_ms = max(1_000, busy_timeout_ms)
+        self._sync = "FULL" if self._journal_mode == "DELETE" else "NORMAL"
         self._conn: aiosqlite.Connection | None = None
         self._lock: asyncio.Lock | None = None
-
-    async def open(self) -> None:
-        """Open a persistent SQLite connection for the application lifespan."""
-        if self._conn is not None:
-            return
-        timeout_sec = max(5.0, self._busy_timeout_ms / 1000.0)
+    async def _raw_open(self) -> aiosqlite.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(self._db_path, timeout=timeout_sec)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
-        await conn.execute(f"PRAGMA synchronous={self._synchronous};")
-        self._conn = conn
-        self._lock = asyncio.Lock()
-
+        db = await aiosqlite.connect(self._db_path, timeout=max(5.0, self._busy_ms / 1000))
+        db.row_factory = aiosqlite.Row
+        for p in ("foreign_keys=ON", f"busy_timeout={self._busy_ms}", f"synchronous={self._sync}"):
+            await db.execute(f"PRAGMA {p};")
+        return db
+    async def open(self) -> None:
+        if self._conn is None:
+            self._conn, self._lock = await self._raw_open(), asyncio.Lock()
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
         if self._conn is not None and self._lock is not None:
             async with self._lock:
                 yield self._conn
             return
-        timeout_sec = max(5.0, self._busy_timeout_ms / 1000.0)
-        async with aiosqlite.connect(self._db_path, timeout=timeout_sec) as db:
-            db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA foreign_keys=ON;")
-            await db.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
-            await db.execute(f"PRAGMA synchronous={self._synchronous};")
+        db = await self._raw_open()
+        try:
             yield db
-
+        finally:
+            await db.close()
     async def close(self) -> None:
         if self._conn is not None:
-            conn = self._conn
-            self._conn = None
-            self._lock = None
+            conn, self._conn, self._lock = self._conn, None, None
             await conn.close()
-
+    async def _one(self, sql: str, params: tuple[object, ...] = ()) -> aiosqlite.Row | None:
+        async with self._connect() as db, db.execute(sql, params) as cur:
+            return await cur.fetchone()
+    async def _all(self, sql: str, params: tuple[object, ...] = ()) -> list[aiosqlite.Row]:
+        async with self._connect() as db, db.execute(sql, params) as cur:
+            return list(await cur.fetchall())
+    async def _exec(self, sql: str, params: tuple[object, ...] = ()) -> int:
+        async with self._connect() as db:
+            cur = await db.execute(sql, params)
+            await db.commit()
+            return cur.rowcount
+    @staticmethod
+    async def _ensure_session(db: aiosqlite.Connection, sid: str) -> None:
+        async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)) as cur:
+            if await cur.fetchone() is None:
+                raise SessionNotFoundError(sid)
+    async def _anchor_rowid(self, db: aiosqlite.Connection, sid: str, mid: str) -> int | None:
+        await self._ensure_session(db, sid)
+        q = "SELECT rowid FROM messages WHERE session_id=? AND id=?"
+        async with db.execute(q, (sid, mid)) as c:
+            return int(r["rowid"]) if (r := await c.fetchone()) else None
     async def initialize(self) -> None:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         async with self._connect() as db:
-            async with db.execute("PRAGMA journal_mode;") as cur:
-                cur_row = await cur.fetchone()
-                current_mode = str(cur_row[0]).upper() if cur_row and cur_row[0] else ""
-            if current_mode != self._journal_mode:
-                async with db.execute(f"PRAGMA journal_mode={self._journal_mode};") as mcur:
-                    set_row = await mcur.fetchone()
-                    current_mode = str(set_row[0]).upper() if set_row and set_row[0] else ""
-            if current_mode != self._journal_mode:
-                raise RuntimeError(
-                    f"Failed to configure SQLite journal_mode='{self._journal_mode}' "
-                    f"(effective='{current_mode}') for '{self._db_path}'."
-                )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS projects (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    path TEXT NOT NULL UNIQUE,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-                    title TEXT NOT NULL,
-                    workspace_path TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    pending_interrupt_json TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            async with db.execute("PRAGMA table_info(sessions)") as cursor:
-                columns = {row["name"] for row in await cursor.fetchall()}
-            if "project_id" not in columns:
-                await db.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT")
-
-            # Backfill projects for any legacy sessions without a project_id
-            async with db.execute(
-                "SELECT DISTINCT workspace_path FROM sessions WHERE project_id IS NULL"
-            ) as cursor:
-                orphan_paths = [str(row["workspace_path"]) for row in await cursor.fetchall()]
-
+            for sql in ("PRAGMA journal_mode;", f"PRAGMA journal_mode={self._journal_mode};"):
+                async with db.execute(sql) as cur:
+                    mode = str(r[0]).upper() if (r := await cur.fetchone()) and r[0] else ""
+                if mode == self._journal_mode:
+                    break
+            else:
+                raise RuntimeError(f"Failed journal_mode='{self._journal_mode}' (got '{mode}').")
+            for ddl in _DDL:
+                await db.execute(ddl)
+            for tbl, col, col_def in (
+                ("sessions", "project_id", "project_id TEXT"),
+                ("messages", "metadata_json", "metadata_json TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                async with db.execute(f"PRAGMA table_info({tbl})") as cur:
+                    if col not in {r["name"] for r in await cur.fetchall()}:
+                        await db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_def}")
+            orphan_q = "SELECT DISTINCT workspace_path FROM sessions WHERE project_id IS NULL"
+            async with db.execute(orphan_q) as c:
+                orphans = [str(r["workspace_path"]) for r in await c.fetchall()]
             now_iso = datetime.now(UTC).isoformat()
-            for raw_path in orphan_paths:
-                async with db.execute(
-                    "SELECT id FROM projects WHERE path = ?",
-                    (raw_path,),
-                ) as pcur:
-                    existing = await pcur.fetchone()
-                if existing is not None:
-                    proj_id = str(existing["id"])
-                else:
-                    proj_id = uuid.uuid4().hex[:12]
-                    proj_name = Path(raw_path).name or raw_path
-                    await db.execute(
-                        """
-                        INSERT INTO projects (id, name, path, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (proj_id, proj_name, raw_path, now_iso, now_iso),
-                    )
-                await db.execute(
-                    """
-                    UPDATE sessions SET project_id = ?
-                    WHERE workspace_path = ? AND project_id IS NULL
-                    """,
-                    (proj_id, raw_path),
-                )
-
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    thinking TEXT NOT NULL DEFAULT '',
-                    tool_calls_json TEXT NOT NULL DEFAULT '[]',
-                    metadata_json TEXT NOT NULL DEFAULT '{}',
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            async with db.execute("PRAGMA table_info(messages)") as mcur:
-                msg_columns = {row["name"] for row in await mcur.fetchall()}
-            if "metadata_json" not in msg_columns:
-                await db.execute(
-                    "ALTER TABLE messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
-                )
-            await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);"
-            )
-            await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_sessions_project_updated "
-                "ON sessions(project_id, updated_at DESC);"
-            )
+            for rp in orphans:
+                async with db.execute("SELECT id FROM projects WHERE path = ?", (rp,)) as pc:
+                    ex = await pc.fetchone()
+                pid = str(ex["id"]) if ex else uuid.uuid4().hex[:12]
+                if not ex:
+                    vals = (pid, Path(rp).name or rp, rp, now_iso, now_iso)
+                    await db.execute(f"INSERT INTO projects {_PROJ_COLS} VALUES (?,?,?,?,?)", vals)
+                q = "UPDATE sessions SET project_id=? WHERE project_id IS NULL AND workspace_path=?"
+                await db.execute(q, (pid, rp))
+            for idx in (
+                "idx_messages_session_id ON messages(session_id)",
+                "idx_sessions_project_updated ON sessions(project_id, updated_at DESC)",
+            ):
+                await db.execute(f"CREATE INDEX IF NOT EXISTS {idx};")
             await db.commit()
-
-    async def list_projects(self) -> list[Project]:
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM projects ORDER BY updated_at DESC"
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [self._row_to_project(row) for row in rows]
-
-    async def get_project(self, project_id: str) -> Project:
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM projects WHERE id = ?",
-            (project_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
+    async def list_projects(self) -> list[e.Project]:
+        rows = await self._all("SELECT * FROM projects ORDER BY updated_at DESC")
+        return [_Proj(dict(r)) for r in rows]
+    async def get_project(self, project_id: str) -> e.Project:
+        if (r := await self._one("SELECT * FROM projects WHERE id = ?", (project_id,))) is None:
             raise ProjectNotFoundError(project_id)
-        return self._row_to_project(row)
-
-    async def get_project_by_path(self, path: str) -> Project | None:
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM projects WHERE path = ?",
-            (path,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return self._row_to_project(row) if row is not None else None
-
-    async def create_project(self, project: Project) -> Project:
-        async with self._connect() as db:
-            await db.execute(
-                """
-                INSERT INTO projects (id, name, path, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    project.id,
-                    project.name,
-                    project.path,
-                    project.created_at.isoformat(),
-                    project.updated_at.isoformat(),
-                ),
-            )
-            await db.commit()
-        return project
-
+        return _Proj(dict(r))
+    async def get_project_by_path(self, path: str) -> e.Project | None:
+        r = await self._one("SELECT * FROM projects WHERE path = ?", (path,))
+        return _Proj(dict(r)) if r else None
+    async def create_project(self, p: e.Project) -> e.Project:
+        vals = (p.id, p.name, p.path, p.created_at.isoformat(), p.updated_at.isoformat())
+        await self._exec(f"INSERT INTO projects {_PROJ_COLS} VALUES (?,?,?,?,?)", vals)
+        return p
     async def delete_project(self, project_id: str) -> list[str]:
         async with self._connect() as db:
-            async with db.execute(
-                "SELECT id FROM sessions WHERE project_id = ?",
-                (project_id,),
-            ) as cursor:
-                session_ids = [str(row["id"]) for row in await cursor.fetchall()]
-            await db.execute("DELETE FROM sessions WHERE project_id = ?", (project_id,))
-            cursor = await db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-            if cursor.rowcount == 0:
+            async with db.execute("SELECT id FROM sessions WHERE project_id=?", (project_id,)) as c:
+                sids = [str(r["id"]) for r in await c.fetchall()]
+            await db.execute("DELETE FROM sessions WHERE project_id=?", (project_id,))
+            if (await db.execute("DELETE FROM projects WHERE id=?", (project_id,))).rowcount == 0:
                 raise ProjectNotFoundError(project_id)
             await db.commit()
-        return session_ids
-
-    async def list_sessions(self) -> list[Session]:
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM sessions ORDER BY updated_at DESC"
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [self._row_to_session(row) for row in rows]
-
-    async def create_session(self, session: Session) -> Session:
-        async with self._connect() as db:
-            await db.execute(
-                """
-                INSERT INTO sessions (
-                    id, project_id, title, workspace_path, mode, status,
-                    pending_interrupt_json, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session.id,
-                    session.project_id,
-                    session.title,
-                    session.workspace_path,
-                    session.mode.value,
-                    session.status.value,
-                    session.pending_interrupt.model_dump_json()
-                    if session.pending_interrupt
-                    else None,
-                    session.created_at.isoformat(),
-                    session.updated_at.isoformat(),
-                ),
-            )
-            await db.commit()
-        return session
-
-    async def get_session(self, session_id: str) -> Session:
-        async with self._connect() as db, db.execute(
-            "SELECT * FROM sessions WHERE id = ?",
-            (session_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
+        return sids
+    async def list_sessions(self) -> list[e.Session]:
+        rows = await self._all("SELECT * FROM sessions ORDER BY updated_at DESC")
+        return [self._to_session(r) for r in rows]
+    async def create_session(self, s: e.Session) -> e.Session:
+        p = s.pending_interrupt.model_dump_json() if s.pending_interrupt else None
+        vals = (
+            s.id, s.project_id, s.title, s.workspace_path, s.mode.value,
+            s.status.value, p, s.created_at.isoformat(), s.updated_at.isoformat(),
+        )
+        await self._exec(f"INSERT INTO sessions {_SESS_COLS} VALUES (?,?,?,?,?,?,?,?,?)", vals)
+        return s
+    async def get_session(self, session_id: str) -> e.Session:
+        if (r := await self._one("SELECT * FROM sessions WHERE id = ?", (session_id,))) is None:
             raise SessionNotFoundError(session_id)
-        return self._row_to_session(row)
-
-    async def update_session(self, session: Session) -> Session:
-        updated = session.model_copy(update={"updated_at": datetime.now(UTC)})
-        async with self._connect() as db:
-            cursor = await db.execute(
-                """
-                UPDATE sessions
-                SET project_id = ?, title = ?, workspace_path = ?, mode = ?, status = ?,
-                    pending_interrupt_json = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    updated.project_id,
-                    updated.title,
-                    updated.workspace_path,
-                    updated.mode.value,
-                    updated.status.value,
-                    updated.pending_interrupt.model_dump_json()
-                    if updated.pending_interrupt
-                    else None,
-                    updated.updated_at.isoformat(),
-                    updated.id,
-                ),
-            )
-            if cursor.rowcount == 0:
-                raise SessionNotFoundError(session.id)
-            await db.commit()
-        return updated
-
-    async def update_session_status(
-        self,
-        session_id: str,
-        *,
-        status: SessionStatus,
-        pending_interrupt: PendingInterrupt | None,
-    ) -> None:
-        now_iso = datetime.now(UTC).isoformat()
-        pending_json = pending_interrupt.model_dump_json() if pending_interrupt else None
-        async with self._connect() as db:
-            await db.execute(
-                """
-                UPDATE sessions
-                SET status = ?, pending_interrupt_json = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (status.value, pending_json, now_iso, session_id),
-            )
-            await db.commit()
-
-    async def delete_session(self, session_id: str) -> None:
-        async with self._connect() as db:
-            cursor = await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-            if cursor.rowcount == 0:
-                raise SessionNotFoundError(session_id)
-            await db.commit()
-
-    async def append_message(self, message: ChatMessage) -> ChatMessage:
-        tool_json = json.dumps([tc.model_dump(mode="json") for tc in message.tool_calls])
-        meta_payload: dict[str, object] = {}
-        if message.checkpoint_id is not None:
-            meta_payload["checkpoint_id"] = message.checkpoint_id
-        if message.changed_files:
-            meta_payload["changed_files"] = list(message.changed_files)
-        if message.verification_stamp is not None:
-            meta_payload["verification_stamp"] = message.verification_stamp
-        if message.trace is not None:
-            meta_payload["trace"] = message.trace.model_dump(mode="json")
-        metadata_json = json.dumps(meta_payload, ensure_ascii=False)
-        async with self._connect() as db:
-            await db.execute(
-                """
-                INSERT INTO messages (
-                    id, session_id, role, content, thinking, tool_calls_json,
-                    metadata_json, created_at
+        return self._to_session(r)
+    async def patch_session(self, target: e.Session | str, **fields: object) -> e.Session | None:
+        sid = target.id if isinstance(target, e.Session) else target
+        now = datetime.now(UTC)
+        db_cols: dict[str, object] = {"updated_at": now.isoformat()}
+        for k, v in fields.items():
+            if k == "pending_interrupt":
+                db_cols["pending_interrupt_json"] = (
+                    v.model_dump_json() if isinstance(v, e.PendingInterrupt) else None
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message.id,
-                    message.session_id,
-                    message.role,
-                    message.content,
-                    message.thinking,
-                    tool_json,
-                    metadata_json,
-                    message.created_at.isoformat(),
-                ),
-            )
-            await db.commit()
-        return message
-
-    async def list_messages(self, session_id: str) -> list[ChatMessage]:
-        async with self._connect() as db:
-            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
-                if await scur.fetchone() is None:
-                    raise SessionNotFoundError(session_id)
-            async with db.execute(
-                "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC",
-                (session_id,),
-            ) as cursor:
-                rows = await cursor.fetchall()
-        return [self._row_to_message(row) for row in rows]
-
-    async def list_messages_page(
-        self,
-        session_id: str,
-        *,
-        before_id: str | None = None,
-        limit: int = 20,
-    ) -> tuple[list[ChatMessage], bool]:
-        async with self._connect() as db:
-            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
-                if await scur.fetchone() is None:
-                    raise SessionNotFoundError(session_id)
-            if before_id is not None:
-                async with db.execute(
-                    "SELECT rowid FROM messages WHERE session_id = ? AND id = ?",
-                    (session_id, before_id),
-                ) as cur:
-                    anchor = await cur.fetchone()
-                if anchor is None:
-                    return [], False
-                async with db.execute(
-                    """
-                    SELECT * FROM messages
-                    WHERE session_id = ? AND rowid < ?
-                    ORDER BY rowid DESC
-                    LIMIT ?
-                    """,
-                    (session_id, anchor["rowid"], limit + 1),
-                ) as cursor:
-                    rows = await cursor.fetchall()
             else:
-                async with db.execute(
-                    """
-                    SELECT * FROM messages
-                    WHERE session_id = ?
-                    ORDER BY rowid DESC
-                    LIMIT ?
-                    """,
-                    (session_id, limit + 1),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-
-        has_more = len(rows) > limit
-        page_rows = list(reversed(rows[:limit]))
-        return [self._row_to_message(row) for row in page_rows], has_more
-
-    async def truncate_messages_from(
-        self,
-        session_id: str,
-        from_message_id: str,
-    ) -> list[ChatMessage]:
+                db_cols[k] = v.value if isinstance(v, StrEnum) else v
+        sets = ", ".join(f"{col}=?" for col in db_cols)
+        rc = await self._exec(f"UPDATE sessions SET {sets} WHERE id=?", (*db_cols.values(), sid))
+        if isinstance(target, e.Session):
+            if rc == 0:
+                raise SessionNotFoundError(sid)
+            return target.model_copy(update={**fields, "updated_at": now})
+        return None
+    async def delete_session(self, session_id: str) -> None:
+        if await self._exec("DELETE FROM sessions WHERE id = ?", (session_id,)) == 0:
+            raise SessionNotFoundError(session_id)
+    async def append_message(self, m: e.ChatMessage) -> e.ChatMessage:
+        tools = json.dumps([tc.model_dump(mode="json") for tc in m.tool_calls])
+        tr = m.trace.model_dump(mode="json") if m.trace else None
+        pairs = (
+            ("checkpoint_id", m.checkpoint_id), ("changed_files", list(m.changed_files) or None),
+            ("verification_stamp", m.verification_stamp), ("trace", tr),
+        )
+        meta = json.dumps({k: v for k, v in pairs if v is not None}, ensure_ascii=False)
+        ts = m.created_at.isoformat()
+        vals = (m.id, m.session_id, m.role, m.content, m.thinking, tools, meta, ts)
+        await self._exec(f"INSERT INTO messages {_MSG_COLS} VALUES (?,?,?,?,?,?,?,?)", vals)
+        return m
+    async def list_messages(self, session_id: str) -> list[e.ChatMessage]:
         async with self._connect() as db:
-            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as scur:
-                if await scur.fetchone() is None:
-                    raise SessionNotFoundError(session_id)
-            async with db.execute(
-                "SELECT rowid FROM messages WHERE session_id = ? AND id = ?",
-                (session_id, from_message_id),
-            ) as cur:
-                anchor = await cur.fetchone()
-            if anchor is None:
-                raise DomainError(
-                    f"Message '{from_message_id}' not found in session '{session_id}'.",
-                    status_code=404,
-                    code="MESSAGE_NOT_FOUND",
-                )
-            anchor_rowid = int(anchor["rowid"])
-            async with db.execute(
-                """
-                SELECT * FROM messages
-                WHERE session_id = ? AND rowid >= ?
-                ORDER BY rowid ASC
-                """,
-                (session_id, anchor_rowid),
-            ) as cursor:
-                rows = await cursor.fetchall()
-
-            deleted = [self._row_to_message(row) for row in rows]
+            await self._ensure_session(db, session_id)
+            sql = "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC"
+            async with db.execute(sql, (session_id,)) as c:
+                return [self._to_msg(r) for r in await c.fetchall()]
+    async def list_messages_page(
+        self, session_id: str, *, before_id: str | None = None, limit: int = 20
+    ) -> tuple[list[e.ChatMessage], bool]:
+        async with self._connect() as db:
+            if before_id is not None:
+                if (rowid := await self._anchor_rowid(db, session_id, before_id)) is None:
+                    return [], False
+                where, params = "session_id = ? AND rowid < ?", (session_id, rowid, limit + 1)
+            else:
+                await self._ensure_session(db, session_id)
+                where, params = "session_id = ?", (session_id, limit + 1)  # type: ignore[assignment]
+            sql = f"SELECT * FROM messages WHERE {where} ORDER BY rowid DESC LIMIT ?"
+            async with db.execute(sql, params) as c:
+                rows = await c.fetchall()
+        return [self._to_msg(r) for r in reversed(rows[:limit])], len(rows) > limit
+    async def truncate_messages_from(
+        self, session_id: str, from_message_id: str
+    ) -> list[e.ChatMessage]:
+        async with self._connect() as db:
+            if (rowid := await self._anchor_rowid(db, session_id, from_message_id)) is None:
+                raise DomainError(f"Message '{from_message_id}' missing.", 404, "MESSAGE_NOT_FOUND")
+            q = "FROM messages WHERE session_id = ? AND rowid >= ?"
+            async with db.execute(f"SELECT * {q} ORDER BY rowid ASC", (session_id, rowid)) as cur:
+                deleted = [self._to_msg(r) for r in await cur.fetchall()]
             if deleted:
-                await db.execute(
-                    "DELETE FROM messages WHERE session_id = ? AND rowid >= ?",
-                    (session_id, anchor_rowid),
-                )
+                await db.execute(f"DELETE {q}", (session_id, rowid))
                 await db.commit()
         return deleted
-
     @staticmethod
-    def _row_to_message(row: aiosqlite.Row) -> ChatMessage:
-        raw_tools = json.loads(row["tool_calls_json"])
-        try:
-            raw_meta_str = row["metadata_json"]
-        except IndexError:
-            raw_meta_str = "{}"
-        try:
-            meta = json.loads(raw_meta_str or "{}")
-        except (TypeError, ValueError):
-            meta = {}
-        checkpoint_id = (
-            str(meta["checkpoint_id"])
-            if isinstance(meta.get("checkpoint_id"), str) and meta["checkpoint_id"]
-            else None
+    def _to_msg(row: aiosqlite.Row) -> e.ChatMessage:
+        meta: dict[str, object] = {}
+        with contextlib.suppress(IndexError, TypeError, ValueError):
+            meta = p if isinstance(p := json.loads(row["metadata_json"] or "{}"), dict) else {}
+        rcf, tr = meta.get("changed_files"), None
+        if isinstance(rt := meta.get("trace"), dict):
+            with contextlib.suppress(ValueError):
+                tr = e.TurnTrace.model_validate(rt)
+        cf = [str(p) for p in rcf if isinstance(p, str)] if isinstance(rcf, list) else []
+        return e.ChatMessage(
+            id=row["id"], session_id=row["session_id"], role=row["role"], content=row["content"],
+            thinking=row["thinking"], tool_calls=json.loads(row["tool_calls_json"]),
+            checkpoint_id=v if isinstance(v := meta.get("checkpoint_id"), str) and v else None,
+            changed_files=cf,
+            verification_stamp=s if (s := meta.get("verification_stamp")) in _STAMPS else None,  # type: ignore[arg-type]
+            trace=tr, created_at=row["created_at"],
         )
-        raw_changed = meta.get("changed_files")
-        changed_files = (
-            [str(p) for p in raw_changed if isinstance(p, str)]
-            if isinstance(raw_changed, list)
-            else []
-        )
-        raw_stamp = meta.get("verification_stamp")
-        verification_stamp = (
-            raw_stamp
-            if raw_stamp in {"passed", "failed", "none", "not_needed"}
-            else None
-        )
-        raw_trace = meta.get("trace")
-        trace: TurnTrace | None = None
-        if isinstance(raw_trace, dict):
-            try:
-                trace = TurnTrace.model_validate(raw_trace)
-            except ValueError:
-                trace = None
-        return ChatMessage(
-            id=row["id"],
-            session_id=row["session_id"],
-            role=row["role"],
-            content=row["content"],
-            thinking=row["thinking"],
-            tool_calls=[ToolCallRecord.model_validate(tc) for tc in raw_tools],
-            checkpoint_id=checkpoint_id,
-            changed_files=changed_files,
-            verification_stamp=verification_stamp,
-            trace=trace,
-            created_at=datetime.fromisoformat(row["created_at"]),
-        )
-
     @staticmethod
-    def _row_to_project(row: aiosqlite.Row) -> Project:
-        return Project(
-            id=row["id"],
-            name=row["name"],
-            path=row["path"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-            updated_at=datetime.fromisoformat(row["updated_at"]),
-        )
+    def _to_session(row: aiosqlite.Row) -> e.Session:
+        d = dict(row)
+        raw = d.pop("pending_interrupt_json", None)
+        d["pending_interrupt"] = e.PendingInterrupt.model_validate_json(raw) if raw else None
+        return e.Session.model_validate(d)
 
-    @staticmethod
-    def _row_to_session(row: aiosqlite.Row) -> Session:
-        raw_int = row["pending_interrupt_json"]
-        pending = PendingInterrupt.model_validate_json(raw_int) if raw_int else None
-        return Session(
-            id=row["id"],
-            project_id=row["project_id"],
-            title=row["title"],
-            workspace_path=row["workspace_path"],
-            mode=RunMode(row["mode"]),
-            status=SessionStatus(row["status"]),
-            pending_interrupt=pending,
-            created_at=datetime.fromisoformat(row["created_at"]),
-            updated_at=datetime.fromisoformat(row["updated_at"]),
-        )
+SessionRepository = SQLiteSessionRepository

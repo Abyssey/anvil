@@ -1,82 +1,51 @@
-"""Project-scoped long-term memory file store (.data/memories/projects/{project_id}/)."""
-
 from __future__ import annotations
 
-import os
+import contextlib
 import shutil
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from backend.app.shared.errors import DomainError, PathEscapeError
+from backend.app.domains.sessions.entities import Project, ProjectMemory
+from backend.app.shared.errors import DomainError, atomic_write, safe_child_dir
 
 MAX_PROJECT_MEMORY_BYTES = 32 * 1024
 _MEMORY_FILENAME = "AGENTS.md"
 
 
 class ProjectMemoryStore:
-    """Manages isolated per-project long-term Markdown memory files safely outside target repos."""
-
     def __init__(self, memories_root: Path) -> None:
         self._projects_root = (memories_root.resolve() / "projects").resolve()
-
     def project_dir(self, project_id: str) -> Path:
-        raw = project_id.strip()
-        if not raw or "/" in raw or "\\" in raw or raw in {".", ".."}:
-            raise PathEscapeError(project_id)
-        safe_id = Path(raw).name
-        target = (self._projects_root / safe_id).resolve()
-        try:
-            target.relative_to(self._projects_root)
-        except ValueError as exc:
-            raise PathEscapeError(project_id) from exc
-        if target == self._projects_root:
-            raise PathEscapeError(project_id)
-        return target
-
+        return safe_child_dir(self._projects_root, project_id)
     def memory_file(self, project_id: str) -> Path:
         return self.project_dir(project_id) / _MEMORY_FILENAME
-
     def read(self, project_id: str) -> tuple[str, datetime | None]:
         path = self.memory_file(project_id)
-        try:
-            if not path.is_file():
-                return "", None
-            stat = path.stat()
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            return "", None
-        return text, datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-
+        with contextlib.suppress(FileNotFoundError):
+            if path.is_file():
+                ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+                return path.read_text("utf-8", errors="replace"), ts
+        return "", None
     def write(self, project_id: str, content: str) -> tuple[str, datetime]:
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_PROJECT_MEMORY_BYTES:
-            raise DomainError(
-                f"Project memory exceeds maximum size of {MAX_PROJECT_MEMORY_BYTES} bytes.",
-                status_code=400,
-                code="PROJECT_MEMORY_TOO_LARGE",
-                details={
-                    "max_bytes": MAX_PROJECT_MEMORY_BYTES,
-                    "actual_bytes": len(encoded),
-                },
-            )
+            msg = f"Project memory exceeds maximum size of {MAX_PROJECT_MEMORY_BYTES} bytes."
+            det: dict[str, object] = {
+                "max_bytes": MAX_PROJECT_MEMORY_BYTES, "actual_bytes": len(encoded)
+            }
+            raise DomainError(msg, 400, "PROJECT_MEMORY_TOO_LARGE", det)
         target = self.memory_file(project_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.parent / f"{_MEMORY_FILENAME}.tmp.{uuid.uuid4().hex[:8]}"
-        try:
-            tmp_path.write_bytes(encoded)
-            os.replace(tmp_path, target)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-        stat = target.stat()
-        return content, datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-
+        atomic_write(target, encoded)
+        return content, datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
     def clear(self, project_id: str) -> None:
-        path = self.memory_file(project_id)
-        path.unlink(missing_ok=True)
-
+        self.memory_file(project_id).unlink(missing_ok=True)
     def delete_project_dir(self, project_id: str) -> None:
-        target = self.project_dir(project_id)
-        if target != self._projects_root and target.is_dir():
+        if (target := self.project_dir(project_id)) != self._projects_root and target.is_dir():
             shutil.rmtree(target)
+    def to_entity(self, proj: Project, content: str | None = None) -> ProjectMemory:
+        txt, ts = self.read(proj.id) if content is None else self.write(proj.id, content)
+        return ProjectMemory(
+            project_id=proj.id, content=txt, updated_at=ts,
+            has_repo_agents_md=(Path(proj.path) / _MEMORY_FILENAME).is_file(),
+            max_bytes=MAX_PROJECT_MEMORY_BYTES,
+        )
