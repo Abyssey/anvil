@@ -15,58 +15,37 @@ import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import {
-  ArrowsPointingInIcon,
-  DocumentTextIcon,
-  ExclamationTriangleIcon,
-  MagnifyingGlassMinusIcon,
-  MagnifyingGlassPlusIcon,
-  SparklesIcon,
+  ArrowsPointingInIcon, DocumentTextIcon, ExclamationTriangleIcon,
+  MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, SparklesIcon,
 } from "@heroicons/react/24/outline";
 import { useWorkspace } from "../../state/workspaceContext";
+import { isNodeUnfolded, type TrailInspectPayload, type TrailTaskItem, type TrailUiState } from "../../utils/agenttrailGraph";
+import { mountAgentTrailStage, type AgentTrailController } from "../../utils/agentTrailRenderer";
 import {
-  isNodeUnfolded,
-  type TrailInspectPayload,
-  type TrailTaskItem,
-  type TrailUiState,
-} from "../../utils/agenttrailGraph";
-import {
-  mountAgentTrailStage,
-  type AgentTrailController,
-} from "../../utils/agentTrailRenderer";
-import {
-  buildAgentTrailBoard,
-  collectTrailIssues,
-  deriveSessionTrace,
-  formatDurationCompact,
-  scrubArgsJson,
-  scrubTraceText,
-  summarizeToolTarget,
-  toToolInspectPayload,
+  buildAgentTrailBoard, collectTrailIssues, deriveSessionTrace, formatDurationCompact,
+  summarizeToolTarget, toGuardrailInspectPayload, toReasoningInspectPayload,
+  toSubagentInspectPayload, toToolInspectPayload,
 } from "../../utils/sessionTrace";
 import { Composer } from "../chat/Composer";
 import { ShellApprovalCard } from "../chat/ShellApprovalCard";
-import {
-  TrailInspectorPanel,
-  type TrailInspectorSelection,
-} from "./TrailInspectorPanel";
+import { TrailInspectorPanel, type TrailInspectorSelection } from "./TrailInspectorPanel";
 
 type TrailSubView = "pipeline" | "timeline";
 type TurnScope = "all" | "latest";
 
-function statusBadgeVariant(status: string): "success" | "warning" | "error" | "info" | "neutral" {
-  if (status === "success") return "success";
-  if (status === "error") return "error";
-  if (status === "running") return "info";
-  if (status === "cancelled") return "warning";
-  return "neutral";
-}
+const STATUS_BADGE: Record<string, "success" | "warning" | "error" | "info" | "neutral"> = {
+  success: "success", error: "error", running: "info", cancelled: "warning",
+};
+const emptyUiState = (): TrailUiState => ({ openNodes: new Set(), closedNodes: new Set(), unfoldAll: false });
+const plural = (n: number, w: string): string => `${n} ${n === 1 ? w : `${w}s`}`;
 
-function emptyUiState(): TrailUiState {
-  return {
-    openNodes: new Set(),
-    closedNodes: new Set(),
-    unfoldAll: false,
-  };
+function ToolBadges({ durationMs, status }: { durationMs?: number | null; status: string }) {
+  return (
+    <HStack gap={1} vAlign="center">
+      {durationMs != null && <Badge label={formatDurationCompact(durationMs)} variant="neutral" />}
+      <Badge label={status} variant={STATUS_BADGE[status] ?? "neutral"} />
+    </HStack>
+  );
 }
 
 export function AgentTrailView() {
@@ -76,21 +55,12 @@ export function AgentTrailView() {
   const [uiState, setUiState] = useState<TrailUiState>(emptyUiState);
   const [inspectorSelection, setInspectorSelection] = useState<TrailInspectorSelection | null>(null);
   const [zoomPct, setZoomPct] = useState(100);
-
   const stageHostRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<AgentTrailController | null>(null);
 
   const sessionId = state.activeSession?.id ?? "empty";
-  useEffect(() => {
-    setUiState(emptyUiState());
-    setInspectorSelection(null);
-  }, [sessionId]);
-
-  useEffect(() => {
-    if (state.rightDrawerTab !== null) {
-      setInspectorSelection(null);
-    }
-  }, [state.rightDrawerTab]);
+  useEffect(() => { setUiState(emptyUiState()); setInspectorSelection(null); }, [sessionId]);
+  useEffect(() => { if (state.rightDrawerTab !== null) setInspectorSelection(null); }, [state.rightDrawerTab]);
 
   const streamingTools = state.streamingAssistant?.toolCalls;
   const streamingSteps = state.streamingAssistant?.steps;
@@ -98,30 +68,15 @@ export function AgentTrailView() {
   const hasStreamingContent = Boolean(state.streamingAssistant?.content.trim().length);
 
   const liveDraft = useMemo(
-    () =>
-      streamingTools !== undefined && streamingStart !== undefined
-        ? {
-            thinking: "",
-            content: "",
-            tool_calls: streamingTools,
-            steps: streamingSteps ?? [],
-            startedAtMs: streamingStart,
-          }
-        : null,
+    () => streamingTools !== undefined && streamingStart !== undefined
+      ? { thinking: "", content: "", tool_calls: streamingTools, steps: streamingSteps ?? [], startedAtMs: streamingStart }
+      : null,
     [streamingTools, streamingSteps, streamingStart],
   );
-
   const summary = useMemo(
-    () =>
-      deriveSessionTrace(
-        state.messages,
-        liveDraft,
-        state.workspacePath,
-        state.turnDurationsMs,
-      ),
+    () => deriveSessionTrace(state.messages, liveDraft, state.workspacePath, state.turnDurationsMs),
     [state.messages, liveDraft, state.workspacePath, state.turnDurationsMs],
   );
-
   const issues = useMemo(
     () => collectTrailIssues(summary, state.streamError, state.mode, state.workspacePath),
     [summary, state.streamError, state.mode, state.workspacePath],
@@ -129,32 +84,13 @@ export function AgentTrailView() {
 
   const effectiveScope: TurnScope = summary.turns.length > 1 ? turnScope : "all";
   const board = useMemo(
-    () =>
-      buildAgentTrailBoard(
-        summary,
-        state.activeSession,
-        state.workspaceInfo,
-        state.mode,
-        effectiveScope,
-        { hasStreamingContent, streamError: state.streamError },
-      ),
-    [
-      summary,
-      state.activeSession,
-      state.workspaceInfo,
-      state.mode,
-      effectiveScope,
-      hasStreamingContent,
-      state.streamError,
-    ],
-  );
-
-  const effectiveUiState = useMemo<TrailUiState>(
-    () => ({
-      ...uiState,
-      selectedTaskId:
-        inspectorSelection?.mode === "task" ? inspectorSelection.taskId : null,
+    () => buildAgentTrailBoard(summary, state.activeSession, state.workspaceInfo, state.mode, effectiveScope, {
+      hasStreamingContent, streamError: state.streamError,
     }),
+    [summary, state.activeSession, state.workspaceInfo, state.mode, effectiveScope, hasStreamingContent, state.streamError],
+  );
+  const effectiveUiState = useMemo<TrailUiState>(
+    () => ({ ...uiState, selectedTaskId: inspectorSelection?.mode === "task" ? inspectorSelection.taskId : null }),
     [uiState, inspectorSelection],
   );
 
@@ -162,124 +98,74 @@ export function AgentTrailView() {
   boardRef.current = board;
 
   const ensureRightDrawerClosed = useCallback(() => {
-    if (state.rightDrawerTab !== null) {
-      actions.openRightDrawer(null);
-    }
+    if (state.rightDrawerTab !== null) actions.openRightDrawer(null);
   }, [actions, state.rightDrawerTab]);
 
   const handleToggleNode = useCallback((nodeId: string) => {
     setUiState((prev) => {
       const node = boardRef.current.components.find((c) => c.id === nodeId);
-      const currentlyOpen = node
-        ? isNodeUnfolded(boardRef.current, node, prev)
-        : prev.openNodes.has(nodeId);
-      const nextOpen = new Set(prev.openNodes);
-      const nextClosed = new Set(prev.closedNodes);
-      if (currentlyOpen) {
-        nextOpen.delete(nodeId);
-        nextClosed.add(nodeId);
-      } else {
-        nextClosed.delete(nodeId);
-        nextOpen.add(nodeId);
-      }
-      return {
-        openNodes: nextOpen,
-        closedNodes: nextClosed,
-        unfoldAll: prev.unfoldAll,
-      };
+      const isOpen = node ? isNodeUnfolded(boardRef.current, node, prev) : prev.openNodes.has(nodeId);
+      const openNodes = new Set(prev.openNodes), closedNodes = new Set(prev.closedNodes);
+      if (isOpen) { openNodes.delete(nodeId); closedNodes.add(nodeId); }
+      else { closedNodes.delete(nodeId); openNodes.add(nodeId); }
+      return { openNodes, closedNodes, unfoldAll: prev.unfoldAll };
     });
   }, []);
 
-  const handleToggleUnfoldAll = useCallback(() => {
-    setUiState((prev) => ({
-      openNodes: new Set(),
-      closedNodes: new Set(),
-      unfoldAll: !prev.unfoldAll,
-    }));
-  }, []);
+  const handleJumpToDiff = useCallback((filePath: string) => {
+    setInspectorSelection(null);
+    void actions.jumpToDiffHunk(filePath);
+  }, [actions]);
 
-  const handleJumpToDiff = useCallback(
-    (filePath: string) => {
-      setInspectorSelection(null);
-      void actions.jumpToDiffHunk(filePath);
-    },
-    [actions],
-  );
+  const handleInspectPayload = useCallback((taskId: string, payload: TrailInspectPayload) => {
+    ensureRightDrawerClosed();
+    setInspectorSelection({ mode: "task", taskId, payload });
+  }, [ensureRightDrawerClosed]);
 
-  const handleInspectPayload = useCallback(
-    (taskId: string, payload: TrailInspectPayload) => {
-      ensureRightDrawerClosed();
-      setInspectorSelection({ mode: "task", taskId, payload });
-    },
-    [ensureRightDrawerClosed],
-  );
+  const handleSelectTask = useCallback((task: TrailTaskItem) => {
+    if (task.inspect) handleInspectPayload(task.id, task.inspect);
+  }, [handleInspectPayload]);
 
-  const handleSelectTask = useCallback(
-    (task: TrailTaskItem) => {
-      if (!task.inspect) return;
-      handleInspectPayload(task.id, task.inspect);
-    },
-    [handleInspectPayload],
-  );
-
-  const handleOpenPromptInspector = useCallback(() => {
+  const toggleInspectorMode = useCallback((mode: "prompt" | "issues") => {
     setInspectorSelection((prev) => {
-      if (prev?.mode === "prompt" && prev.focusTurnIndex == null) {
-        return null;
-      }
+      if (mode === "prompt" ? (prev?.mode === "prompt" && prev.focusTurnIndex == null) : prev?.mode === "issues") return null;
       ensureRightDrawerClosed();
-      return { mode: "prompt" };
+      return { mode };
     });
   }, [ensureRightDrawerClosed]);
 
-  const handleOpenIssuesInspector = useCallback(() => {
-    setInspectorSelection((prev) => {
-      if (prev?.mode === "issues") {
-        return null;
-      }
-      ensureRightDrawerClosed();
-      return { mode: "issues" };
-    });
-  }, [ensureRightDrawerClosed]);
+  const stageCallbacks = useMemo(() => ({
+    onToggleNode: handleToggleNode, onJumpToDiff: handleJumpToDiff, onSelectTask: handleSelectTask, onZoomChange: setZoomPct,
+  }), [handleToggleNode, handleJumpToDiff, handleSelectTask]);
 
   useLayoutEffect(() => {
-    if (subView !== "pipeline") {
-      controllerRef.current?.destroy();
-      controllerRef.current = null;
-      return;
-    }
+    if (subView !== "pipeline") { controllerRef.current?.destroy(); controllerRef.current = null; return; }
     const host = stageHostRef.current;
     if (!host) return;
-
-    const controller = mountAgentTrailStage(host, {
-      onToggleNode: handleToggleNode,
-      onJumpToDiff: handleJumpToDiff,
-      onSelectTask: handleSelectTask,
-      onZoomChange: setZoomPct,
-    });
-    controllerRef.current = controller;
-
-    return () => {
-      controller.destroy();
-      controllerRef.current = null;
-    };
-  }, [subView, handleJumpToDiff, handleToggleNode, handleSelectTask]);
+    const ctrl = mountAgentTrailStage(host, stageCallbacks);
+    controllerRef.current = ctrl;
+    return () => { ctrl.destroy(); controllerRef.current = null; };
+  }, [subView, stageCallbacks]);
 
   useLayoutEffect(() => {
-    if (subView !== "pipeline") return;
-    controllerRef.current?.update(board, effectiveUiState, {
-      onToggleNode: handleToggleNode,
-      onJumpToDiff: handleJumpToDiff,
-      onSelectTask: handleSelectTask,
-      onZoomChange: setZoomPct,
-    });
-  }, [subView, board, effectiveUiState, handleJumpToDiff, handleToggleNode, handleSelectTask]);
+    if (subView === "pipeline") controllerRef.current?.update(board, effectiveUiState, stageCallbacks);
+  }, [subView, board, effectiveUiState, stageCallbacks]);
 
   const { totals } = summary;
   const totalTokens = totals.inputTokens + totals.outputTokens;
   const pending = state.activeSession?.pending_interrupt;
-  const showInlinePlanReview =
-    pending?.kind === "plan_review" && state.rightDrawerTab !== "artifacts";
+  const showInlinePlanReview = pending?.kind === "plan_review" && state.rightDrawerTab !== "artifacts";
+  const isTaskSelected = (id: string): boolean => inspectorSelection?.mode === "task" && inspectorSelection.taskId === id;
+
+  const streamErrorBanner = state.streamError?.trim() ? (
+    <Banner
+      status="error"
+      collapsible={false}
+      title="Execution error"
+      description={state.streamError}
+      endContent={<Button label="Inspect Error" variant="secondary" size="sm" onClick={() => toggleInspectorMode("issues")} />}
+    />
+  ) : null;
 
   return (
     <Layout
@@ -295,53 +181,32 @@ export function AgentTrailView() {
                   label={summary.isStreaming ? "Agent running" : "Idle"}
                   isPulsing={summary.isStreaming}
                 />
-                <Badge
-                  label={`${totals.turnCount} ${totals.turnCount === 1 ? "turn" : "turns"} · ${totals.modelSteps} ${totals.modelSteps === 1 ? "step" : "steps"}`}
-                  variant="neutral"
-                />
+                <Badge label={`${plural(totals.turnCount, "turn")} · ${plural(totals.modelSteps, "step")}`} variant="neutral" />
                 <Badge label={formatDurationCompact(totals.totalDurationMs)} variant="neutral" />
                 {totalTokens > 0 && (
-                  <Badge
-                    label={`${totals.inputTokens.toLocaleString()} in / ${totals.outputTokens.toLocaleString()} out tok`}
-                    variant="info"
-                  />
+                  <Badge label={`${totals.inputTokens.toLocaleString()} in / ${totals.outputTokens.toLocaleString()} out tok`} variant="info" />
                 )}
-                <Badge
-                  label={`${totals.filesRead} read · ${totals.filesEdited} edited`}
-                  variant={totals.filesEdited > 0 ? "success" : "neutral"}
-                />
-                {totals.subagentRuns > 0 && (
-                  <Badge label={`${totals.subagentRuns} subagent`} variant="purple" />
-                )}
-                {totals.guardrailBlocks > 0 && (
-                  <Badge label={`${totals.guardrailBlocks} guardrail`} variant="warning" />
-                )}
+                <Badge label={`${totals.filesRead} read · ${totals.filesEdited} edited`} variant={totals.filesEdited > 0 ? "success" : "neutral"} />
+                {totals.subagentRuns > 0 && <Badge label={`${totals.subagentRuns} subagent`} variant="purple" />}
+                {totals.guardrailBlocks > 0 && <Badge label={`${totals.guardrailBlocks} guardrail`} variant="warning" />}
                 {state.streamError?.trim() && <Badge label="stream error" variant="error" />}
               </HStack>
             </StackItem>
-
             <StackItem size="static">
               <HStack gap={1.5} vAlign="center">
                 {summary.turns.length > 1 && (
-                  <SegmentedControl
-                    label="Turn scope"
-                    size="sm"
-                    value={effectiveScope}
-                    onChange={(v) => setTurnScope(v as TurnScope)}
-                  >
+                  <SegmentedControl label="Turn scope" size="sm" value={effectiveScope} onChange={(v) => setTurnScope(v as TurnScope)}>
                     <SegmentedControlItem value="all" label="All" />
                     <SegmentedControlItem value="latest" label="Latest" />
                   </SegmentedControl>
                 )}
-
                 <Button
                   label="Prompt"
                   variant={inspectorSelection?.mode === "prompt" ? "primary" : "secondary"}
                   size="sm"
                   icon={<Icon icon={DocumentTextIcon} size="sm" />}
-                  onClick={handleOpenPromptInspector}
+                  onClick={() => toggleInspectorMode("prompt")}
                 />
-
                 {issues.length > 0 && (
                   <Button
                     label="Inspect Issues"
@@ -349,52 +214,30 @@ export function AgentTrailView() {
                     size="sm"
                     icon={<Icon icon={ExclamationTriangleIcon} size="sm" />}
                     endContent={<Badge label={String(issues.length)} variant="error" />}
-                    onClick={handleOpenIssuesInspector}
+                    onClick={() => toggleInspectorMode("issues")}
                   />
                 )}
-
-                <SegmentedControl
-                  label="Trail view mode"
-                  size="sm"
-                  value={subView}
-                  onChange={(v) => setSubView(v as TrailSubView)}
-                >
+                <SegmentedControl label="Trail view mode" size="sm" value={subView} onChange={(v) => setSubView(v as TrailSubView)}>
                   <SegmentedControlItem value="pipeline" label="Pipeline" />
                   <SegmentedControlItem value="timeline" label="Timeline" />
                 </SegmentedControl>
-
                 {subView === "pipeline" && (
                   <HStack gap={1} vAlign="center">
-                    <IconButton
-                      label="Zoom out"
-                      tooltip="Zoom out"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={MagnifyingGlassMinusIcon} size="sm" />}
-                      onClick={() => controllerRef.current?.zoomBy(0.85)}
-                    />
-                    <Badge label={`${zoomPct}%`} variant="neutral" />
-                    <IconButton
-                      label="Zoom in"
-                      tooltip="Zoom in"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={MagnifyingGlassPlusIcon} size="sm" />}
-                      onClick={() => controllerRef.current?.zoomBy(1.18)}
-                    />
-                    <IconButton
-                      label="Fit pipeline"
-                      tooltip="Fit pipeline"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={ArrowsPointingInIcon} size="sm" />}
-                      onClick={() => controllerRef.current?.fit()}
-                    />
+                    {([
+                      ["Zoom out", MagnifyingGlassMinusIcon, () => controllerRef.current?.zoomBy(0.85)],
+                      ["Zoom in", MagnifyingGlassPlusIcon, () => controllerRef.current?.zoomBy(1.18)],
+                      ["Fit pipeline", ArrowsPointingInIcon, () => controllerRef.current?.fit()],
+                    ] as const).map(([lbl, Ic, fn], i) => (
+                      <Fragment key={lbl}>
+                        {i === 1 && <Badge label={`${zoomPct}%`} variant="neutral" />}
+                        <IconButton label={lbl} tooltip={lbl} variant="ghost" size="sm" icon={<Icon icon={Ic} size="sm" />} onClick={fn} />
+                      </Fragment>
+                    ))}
                     <Button
                       label={uiState.unfoldAll ? "Collapse All" : "Unfold All"}
                       variant="secondary"
                       size="sm"
-                      onClick={handleToggleUnfoldAll}
+                      onClick={() => setUiState((p) => ({ openNodes: new Set(), closedNodes: new Set(), unfoldAll: !p.unfoldAll }))}
                     />
                   </HStack>
                 )}
@@ -407,30 +250,8 @@ export function AgentTrailView() {
         subView === "pipeline" ? (
           <LayoutContent padding={2} isScrollable={false} label="Pipeline visualization stage">
             <VStack height="100%" minHeight={0} width="100%" gap={2}>
-              {state.streamError?.trim() && (
-                <Banner
-                  status="error"
-                  collapsible={false}
-                  title="Execution error"
-                  description={state.streamError}
-                  endContent={
-                    <Button
-                      label="Inspect Error"
-                      variant="secondary"
-                      size="sm"
-                      onClick={handleOpenIssuesInspector}
-                    />
-                  }
-                />
-              )}
-              <ScrollableArea
-                ref={stageHostRef}
-                axis="both"
-                overscroll="contain"
-                height="100%"
-                width="100%"
-                label="AgentTrail pipeline canvas"
-              />
+              {streamErrorBanner}
+              <ScrollableArea ref={stageHostRef} axis="both" overscroll="contain" height="100%" width="100%" label="AgentTrail pipeline canvas" />
             </VStack>
           </LayoutContent>
         ) : (
@@ -444,66 +265,25 @@ export function AgentTrailView() {
               />
             ) : (
               <VStack gap={3}>
-                {state.streamError?.trim() && (
-                  <Banner
-                    status="error"
-                    collapsible={false}
-                    title="Execution error"
-                    description={state.streamError}
-                    endContent={
-                      <Button
-                        label="Inspect Error"
-                        variant="secondary"
-                        size="sm"
-                        onClick={handleOpenIssuesInspector}
-                      />
-                    }
-                  />
-                )}
+                {streamErrorBanner}
                 {summary.turns.map((turn) => (
                   <Section key={turn.assistantMessageId} variant="section" padding={3}>
                     <VStack gap={2}>
                       <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
                         <HStack gap={1.5} vAlign="center">
-                          {turn.isStreaming && (
-                            <StatusDot variant="accent" label="Streaming turn" isPulsing />
-                          )}
+                          {turn.isStreaming && <StatusDot variant="accent" label="Streaming turn" isPulsing />}
                           <Heading level={4}>{`Turn ${turn.turnIndex}`}</Heading>
                           <Badge label={formatDurationCompact(turn.durationMs)} variant="neutral" />
                         </HStack>
                         <HStack gap={1} vAlign="center" wrap="wrap">
-                          {turn.inputTokens + turn.outputTokens > 0 && (
-                            <Badge
-                              label={`${turn.inputTokens.toLocaleString()} in / ${turn.outputTokens.toLocaleString()} out`}
-                              variant="info"
-                            />
-                          )}
-                          {turn.verificationStamp === "passed" && (
-                            <Badge label="Verified" variant="success" />
-                          )}
-                          {turn.verificationStamp === "failed" && (
-                            <Badge label="Checks failed" variant="error" />
-                          )}
-                          <Button
-                            label="Prompt"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              ensureRightDrawerClosed();
-                              setInspectorSelection({
-                                mode: "prompt",
-                                focusTurnIndex: turn.turnIndex,
-                              });
-                            }}
-                          />
+                          {turn.inputTokens + turn.outputTokens > 0 && <Badge label={`${turn.inputTokens.toLocaleString()} in / ${turn.outputTokens.toLocaleString()} out`} variant="info" />}
+                          {turn.verificationStamp === "passed" && <Badge label="Verified" variant="success" />}
+                          {turn.verificationStamp === "failed" && <Badge label="Checks failed" variant="error" />}
+                          <Button label="Prompt" variant="ghost" size="sm" onClick={() => { ensureRightDrawerClosed(); setInspectorSelection({ mode: "prompt", focusTurnIndex: turn.turnIndex }); }} />
                         </HStack>
                       </HStack>
 
-                      {turn.userPrompt && (
-                        <Text type="supporting" color="secondary" maxLines={2}>
-                          {turn.userPrompt}
-                        </Text>
-                      )}
+                      {turn.userPrompt && <Text type="supporting" color="secondary" maxLines={2}>{turn.userPrompt}</Text>}
 
                       {turn.guardrails.map((g, idx) => (
                         <Banner
@@ -512,77 +292,27 @@ export function AgentTrailView() {
                           collapsible={false}
                           title={`${g.kind} intercepted ${g.toolName}`}
                           description={g.reason}
-                          endContent={
-                            <Button
-                              label="Inspect"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() =>
-                                handleInspectPayload(`tl-guard-${turn.turnIndex}-${idx}`, {
-                                  kind: "guardrail",
-                                  turnIndex: turn.turnIndex,
-                                  guardrailKind: g.kind,
-                                  toolName: g.toolName,
-                                  reason: g.reason,
-                                  command: g.command,
-                                  argsJson: scrubArgsJson(g.args),
-                                  fullOutput: g.fullOutput,
-                                  durationMs: g.durationMs ?? null,
-                                })
-                              }
-                            />
-                          }
+                          endContent={<Button label="Inspect" variant="ghost" size="sm" onClick={() => handleInspectPayload(`tl-guard-${turn.turnIndex}-${idx}`, toGuardrailInspectPayload(g, turn.turnIndex))} />}
                         />
                       ))}
 
                       {turn.steps.length > 0 && (
                         <VStack gap={1}>
-                          <Text type="label" weight="semibold">
-                            Model Inference Steps
-                          </Text>
+                          <Text type="label" weight="semibold">Model Inference Steps</Text>
                           <List density="compact" hasDividers={false}>
                             {turn.steps.map((step) => {
-                              const toolsLabel =
-                                step.tool_names.length > 0
-                                  ? step.tool_names.join(", ")
-                                  : "final response";
-                              const prefix = step.subagent ? `[${step.subagent}] ` : "";
-                              const tokDesc =
-                                step.input_tokens + step.output_tokens > 0
-                                  ? `${step.input_tokens} in / ${step.output_tokens} out tok`
-                                  : undefined;
                               const stepId = `tl-step-${turn.turnIndex}-${step.step_index}`;
                               return (
                                 <ListItem
                                   key={`${turn.turnIndex}-step-${step.step_index}`}
-                                  label={`${prefix}Step ${step.step_index} → ${toolsLabel}`}
-                                  description={tokDesc}
-                                  isSelected={
-                                    inspectorSelection?.mode === "task" &&
-                                    inspectorSelection.taskId === stepId
-                                  }
-                                  onClick={() =>
-                                    handleInspectPayload(stepId, {
-                                      kind: "reasoning",
-                                      turnIndex: turn.turnIndex,
-                                      stepIndex: step.step_index,
-                                      thinking: turn.thinking,
-                                      assistantContent: turn.assistantContent,
-                                      userPrompt: turn.userPrompt,
-                                      inputTokens: step.input_tokens,
-                                      outputTokens: step.output_tokens,
-                                      durationMs: step.duration_ms,
-                                      toolNames: [...step.tool_names],
-                                      subagent: step.subagent ?? null,
-                                    })
-                                  }
+                                  label={`${step.subagent ? `[${step.subagent}] ` : ""}Step ${step.step_index} → ${step.tool_names.length > 0 ? step.tool_names.join(", ") : "final response"}`}
+                                  description={step.input_tokens + step.output_tokens > 0 ? `${step.input_tokens} in / ${step.output_tokens} out tok` : undefined}
+                                  isSelected={isTaskSelected(stepId)}
+                                  onClick={() => handleInspectPayload(stepId, toReasoningInspectPayload(turn, step))}
                                   endContent={
                                     <HStack gap={1} vAlign="center">
                                       {step.has_thinking && <Badge label="think" variant="purple" />}
-                                      <Badge
-                                        label={formatDurationCompact(step.duration_ms)}
-                                        variant="neutral"
-                                      />
+                                      <Badge label={formatDurationCompact(step.duration_ms)} variant="neutral" />
                                     </HStack>
                                   }
                                 />
@@ -594,80 +324,21 @@ export function AgentTrailView() {
 
                       {turn.rootTools.length > 0 && (
                         <VStack gap={1}>
-                          <Text type="label" weight="semibold">
-                            Tool & Subagent Execution
-                          </Text>
+                          <Text type="label" weight="semibold">Tool & Subagent Execution</Text>
                           <List density="compact" hasDividers={false}>
                             {turn.rootTools.map((node, rIdx) => {
                               const rootId = `tl-root-${turn.turnIndex}-${node.record.id || rIdx}`;
-                              const handleSelectRoot = () => {
-                                if (node.record.name === "task") {
-                                  const rawType =
-                                    typeof node.record.args?.subagent_type === "string"
-                                      ? node.record.args.subagent_type.trim()
-                                      : "subagent";
-                                  const desc =
-                                    typeof node.record.args?.description === "string" &&
-                                    node.record.args.description.trim()
-                                      ? node.record.args.description.trim()
-                                      : node.targetSummary;
-                                  handleInspectPayload(rootId, {
-                                    kind: "subagent",
-                                    turnIndex: turn.turnIndex,
-                                    subagentType: rawType || "subagent",
-                                    description: scrubTraceText(desc),
-                                    argsJson: scrubArgsJson(node.record.args),
-                                    output: scrubTraceText(node.record.output || ""),
-                                    status: node.record.status,
-                                    durationMs: node.record.duration_ms ?? null,
-                                    childCalls: node.children.map((child) => ({
-                                      id: child.id,
-                                      name: child.name,
-                                      status: child.status,
-                                      target: summarizeToolTarget(child, state.workspacePath),
-                                      argsJson: scrubArgsJson(child.args),
-                                      output: scrubTraceText(child.output || ""),
-                                      durationMs: child.duration_ms ?? null,
-                                    })),
-                                  });
-                                  return;
-                                }
-                                handleInspectPayload(
-                                  rootId,
-                                  toToolInspectPayload(
-                                    node.record,
-                                    state.workspacePath,
-                                    turn.turnIndex,
-                                  ),
-                                );
-                              };
-
                               return (
-                                <Fragment
-                                  key={node.record.id || `${node.record.name}-${node.targetSummary}`}
-                                >
+                                <Fragment key={node.record.id || `${node.record.name}-${node.targetSummary}`}>
                                   <ListItem
                                     label={node.record.name}
                                     description={node.targetSummary}
-                                    isSelected={
-                                      inspectorSelection?.mode === "task" &&
-                                      inspectorSelection.taskId === rootId
-                                    }
-                                    onClick={handleSelectRoot}
-                                    endContent={
-                                      <HStack gap={1} vAlign="center">
-                                        {node.record.duration_ms != null && (
-                                          <Badge
-                                            label={formatDurationCompact(node.record.duration_ms)}
-                                            variant="neutral"
-                                          />
-                                        )}
-                                        <Badge
-                                          label={node.record.status}
-                                          variant={statusBadgeVariant(node.record.status)}
-                                        />
-                                      </HStack>
-                                    }
+                                    isSelected={isTaskSelected(rootId)}
+                                    onClick={() => handleInspectPayload(
+                                      rootId,
+                                      node.record.name === "task" ? toSubagentInspectPayload(node, turn.turnIndex, state.workspacePath) : toToolInspectPayload(node.record, state.workspacePath, turn.turnIndex),
+                                    )}
+                                    endContent={<ToolBadges durationMs={node.record.duration_ms} status={node.record.status} />}
                                   />
                                   {node.children.map((child) => {
                                     const childId = `tl-child-${turn.turnIndex}-${child.id}`;
@@ -676,34 +347,9 @@ export function AgentTrailView() {
                                         key={child.id}
                                         label={`↳ ${child.subagent ?? "subagent"}: ${child.name}`}
                                         description={summarizeToolTarget(child, state.workspacePath)}
-                                        isSelected={
-                                          inspectorSelection?.mode === "task" &&
-                                          inspectorSelection.taskId === childId
-                                        }
-                                        onClick={() =>
-                                          handleInspectPayload(
-                                            childId,
-                                            toToolInspectPayload(
-                                              child,
-                                              state.workspacePath,
-                                              turn.turnIndex,
-                                            ),
-                                          )
-                                        }
-                                        endContent={
-                                          <HStack gap={1} vAlign="center">
-                                            {child.duration_ms != null && (
-                                              <Badge
-                                                label={formatDurationCompact(child.duration_ms)}
-                                                variant="neutral"
-                                              />
-                                            )}
-                                            <Badge
-                                              label={child.status}
-                                              variant={statusBadgeVariant(child.status)}
-                                            />
-                                          </HStack>
-                                        }
+                                        isSelected={isTaskSelected(childId)}
+                                        onClick={() => handleInspectPayload(childId, toToolInspectPayload(child, state.workspacePath, turn.turnIndex))}
+                                        endContent={<ToolBadges durationMs={child.duration_ms} status={child.status} />}
                                       />
                                     );
                                   })}
@@ -721,55 +367,26 @@ export function AgentTrailView() {
           </LayoutContent>
         )
       }
-      end={
-        inspectorSelection ? (
-          <TrailInspectorPanel
-            selection={inspectorSelection}
-            turns={summary.turns}
-            issues={issues}
-            onClose={() => setInspectorSelection(null)}
-            onSelectPayload={handleInspectPayload}
-            onJumpToDiff={handleJumpToDiff}
-          />
-        ) : undefined
-      }
+      end={inspectorSelection ? (
+        <TrailInspectorPanel
+          selection={inspectorSelection}
+          turns={summary.turns}
+          issues={issues}
+          onClose={() => setInspectorSelection(null)}
+          onSelectPayload={handleInspectPayload}
+          onJumpToDiff={handleJumpToDiff}
+        />
+      ) : undefined}
       footer={
         <LayoutFooter padding={0} hasDivider>
           <Section variant="transparent" paddingInline={3} paddingBlock={2}>
             <VStack gap={2} width="100%">
               {showInlinePlanReview && pending && (
-                <Banner
-                  status="info"
-                  collapsible={false}
-                  title="Plan ready for review"
-                  description={
-                    pending.summary ?? "Open the implementation plan to review or proceed."
-                  }
-                >
+                <Banner status="info" collapsible={false} title="Plan ready for review" description={pending.summary ?? "Open the implementation plan to review or proceed."}>
                   <HStack gap={2} hAlign="end">
-                    <Button
-                      label="Open Plan"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        actions.setActiveArtifactTab("implementation_plan");
-                        actions.openRightDrawer("artifacts");
-                      }}
-                    />
-                    <Button
-                      label="Cancel"
-                      variant="ghost"
-                      size="sm"
-                      isDisabled={state.isStreaming}
-                      onClick={() => void actions.resumeInterrupt("deny")}
-                    />
-                    <Button
-                      label="Proceed"
-                      variant="primary"
-                      size="sm"
-                      isDisabled={state.isStreaming}
-                      onClick={() => void actions.resumeInterrupt("approve")}
-                    />
+                    <Button label="Open Plan" variant="secondary" size="sm" onClick={() => { actions.setActiveArtifactTab("implementation_plan"); actions.openRightDrawer("artifacts"); }} />
+                    <Button label="Cancel" variant="ghost" size="sm" isDisabled={state.isStreaming} onClick={() => void actions.resumeInterrupt("deny")} />
+                    <Button label="Proceed" variant="primary" size="sm" isDisabled={state.isStreaming} onClick={() => void actions.resumeInterrupt("approve")} />
                   </HStack>
                 </Banner>
               )}
