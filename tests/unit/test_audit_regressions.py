@@ -431,3 +431,72 @@ def test_walkthrough_diff_unidiff_quoted_korean_paths_and_triple_dash_lines() ->
     assert len(parsed[0].hunks) == 1
     # Line 1 is context ' ---', so the modified '-name: old' / '+name: new' is at line 2!
     assert parsed[0].hunks[0].name in {"-2", "+2"}
+
+
+@pytest.mark.asyncio
+async def test_recursion_limit_2500_and_soft_step_budget_wind_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.shared.config import AppConfig
+    from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
+
+    monkeypatch.delenv("MAX_RECURSION_LIMIT", raising=False)
+    monkeypatch.delenv("SOFT_STEP_LIMIT", raising=False)
+    default_cfg = AppConfig.for_data_dir(tmp_path / "d1")
+    assert default_cfg.max_recursion_limit == 2500
+    assert default_cfg.soft_step_limit == 450
+
+    monkeypatch.setenv("MAX_RECURSION_LIMIT", "60")
+    scaled_cfg = AppConfig.for_data_dir(tmp_path / "d2")
+    assert scaled_cfg.max_recursion_limit == 60
+    assert scaled_cfg.soft_step_limit == 8
+
+    monkeypatch.setenv("SOFT_STEP_LIMIT", "4")
+    capped_cfg = AppConfig.for_data_dir(tmp_path / "d3")
+    capped_cfg.ensure_directories()
+    assert capped_cfg.soft_step_limit == 4
+
+    ws = tmp_path / "ws_budget"
+    ws.mkdir()
+    (ws / "hello.py").write_text("x = 1\n", encoding="utf-8")
+
+    turns = [
+        WireTurn(tool_calls=[{"id": "c1", "name": "ls", "args": {"path": "/"}}]),
+        WireTurn(
+            tool_calls=[{"id": "c2", "name": "read_file", "args": {"file_path": "/hello.py"}}]
+        ),
+        WireTurn(tool_calls=[{"id": "c3", "name": "ls", "args": {"path": "/"}}]),
+        WireTurn(content="스텝 예산에 도달하여 지금까지 확인한 내용을 요약합니다."),
+    ]
+    harness = DeepAgentHarness(
+        config=capped_cfg, artifact_store=ArtifactStore(capped_cfg.artifacts_root)
+    )
+    try:
+        with run_mock_openai_server(turns) as (base_url, mock_state):
+            creds = LLMCredentials(base_url=base_url, model="qwen3.8-flash", api_key="sk-budget")
+            events = [
+                ev
+                async for ev in harness.stream_run(
+                    session_id="sess-budget",
+                    workspace_path=ws,
+                    mode="ask",
+                    user_message="끝없이 탐색해줘",
+                    creds=creds,
+                )
+            ]
+        event_names = [e.event for e in events]
+        assert "error" not in event_names
+        assert "done" in event_names
+        assert len(mock_state.requests) == 4
+        assert bool(mock_state.requests[0].get("tools")) is True
+        assert bool(mock_state.requests[2].get("tools")) is True
+        assert not mock_state.requests[3].get("tools")
+        sys_msgs = [
+            str(m.get("content") or "")
+            for m in mock_state.requests[3].get("messages", [])
+            if m.get("role") == "system"
+        ]
+        assert any("Step Budget Reached" in s for s in sys_msgs)
+    finally:
+        await harness._model_factory.aclose()

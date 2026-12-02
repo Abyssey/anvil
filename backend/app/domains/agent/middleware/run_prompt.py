@@ -87,8 +87,21 @@ class RunPromptMiddleware(AgentMiddleware):
             if cat is not None
             else [BASE_AGENT_GUIDANCE, MODE_PROMPTS.get(mode, MODE_PROMPTS["ask"])]
         )
+        over_budget = False
+        if cat is not None:
+            cat.root_model_calls[0] += 1
+            over_budget = cat.root_model_calls[0] >= cat.soft_step_limit
+        if over_budget:
+            tail.append(
+                "## Step Budget Reached\n- Per-turn tool step budget reached. Do NOT call any "
+                "further tools; summarize completed work, findings, and remaining next steps "
+                "clearly in Korean (한국어)."
+            )
         merged = "\n\n".join(p for p in [_sys_text(request.system_message), *tail] if p.strip())
-        return await handler(request.override(system_message=SystemMessage(content=merged)))
+        overrides: dict[str, Any] = {"system_message": SystemMessage(content=merged)}
+        if over_budget:
+            overrides["tools"] = []
+        return await handler(request.override(**overrides))
 
 
 def _decode(sources: Sequence[str], res: Sequence[FileDownloadResponse]) -> MemoryStateUpdate:

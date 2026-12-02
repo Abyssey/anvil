@@ -469,7 +469,7 @@ class DeepAgentHarness:
             git_tracker=git_evidence.GitEvidenceTracker(workspace_path=ws),
             checkpoint_capture=self._checkpoint_store.new_capture(sid, ws),
             verification_tracker=verification.VerificationTracker(), steering_inbox=[],
-            cjk_allowance=alw,
+            cjk_allowance=alw, soft_step_limit=self._config.soft_step_limit,
         )
         cfg = {
             "configurable": {"thread_id": sid}, "recursion_limit": self._config.max_recursion_limit

@@ -670,28 +670,72 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     const { rerender } = renderWorkspace(initialVal);
 
-    // Non-read tool renders individually immediately, while read exploration groups start collapsed
-    expect(screen.getByText("edit_file")).toBeInTheDocument();
-    expect(screen.getByText("execute")).toBeInTheDocument();
+    // Persisted unified activity group starts collapsed; active streaming group shows 1-line live status
+    expect(screen.queryByText("edit_file")).not.toBeInTheDocument();
+    expect(screen.queryByText("execute")).not.toBeInTheDocument();
+    expect(screen.getByText("npm test 실행 중...")).toBeInTheDocument();
     const persistedTrigger = screen.getByRole("button", {
-      name: "폴더 1개 탐색 · 파일 1개 읽음",
-    });
-    const streamingTrigger = screen.getByRole("button", {
-      name: "검색 1회",
+      name: "폴더 1개 탐색 · 파일 1개 읽음 · 파일 1개 수정",
     });
     expect(persistedTrigger).toHaveAttribute("aria-expanded", "false");
-    expect(streamingTrigger).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("read_file")).not.toBeInTheDocument();
     expect(screen.queryByText("grep")).not.toBeInTheDocument();
 
-    // User manually expands both persisted and streaming-draft exploration groups
+    // User manually expands persisted group; streaming group finishes st-2 and collapses
     fireEvent.click(persistedTrigger);
-    fireEvent.click(streamingTrigger);
     expect(persistedTrigger).toHaveAttribute("aria-expanded", "true");
-    expect(streamingTrigger).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("read_file")).toBeInTheDocument();
     expect(screen.getByText("ls")).toBeInTheDocument();
+    expect(screen.getByText("edit_file")).toBeInTheDocument();
+
+    const settledStreamingVal = makeMockValue({
+      messages,
+      isStreaming: true,
+      streamingAssistant: {
+        content: "Follow-up token 1",
+        thinking: "",
+        toolCalls: [
+          {
+            id: "st-1",
+            name: "grep",
+            args: { pattern: "WorkspaceProvider", path: "/frontend" },
+            output: "workspaceContext.tsx:175",
+            status: "success",
+            subagent: null,
+          },
+          {
+            id: "st-2",
+            name: "execute",
+            args: { command: "npm test" },
+            output: "1 failed",
+            status: "error",
+            subagent: null,
+          },
+        ],
+        startedAtMs: initialVal.state.streamingAssistant?.startedAtMs ?? Date.now(),
+        textSplitAfterIndices: [],
+        hasTrailingAssistantText: true,
+      },
+    });
+    rerender(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <WorkspaceProvider initialValue={settledStreamingVal}>
+          <WorkspaceShell />
+          <SettingsDialog />
+          <AddProjectDialog />
+        </WorkspaceProvider>
+      </Theme>,
+    );
+
+    expect(screen.getByText("실패 1건")).toBeInTheDocument();
+    const streamingTrigger = screen.getByRole("button", {
+      name: /검색 1회 · 명령 1회 실행/,
+    });
+    expect(streamingTrigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(streamingTrigger);
+    expect(streamingTrigger).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("grep")).toBeInTheDocument();
+    expect(screen.getByText("execute")).toBeInTheDocument();
 
     // Subsequent SSE token + new tool call triggers re-render; manual expanded state MUST persist
     const updatedVal = makeMockValue({
@@ -713,22 +757,22 @@ describe("Workspace UI (Astryx + HITL)", () => {
             id: "st-2",
             name: "execute",
             args: { command: "npm test" },
-            output: "PASS",
-            status: "success",
+            output: "1 failed",
+            status: "error",
             subagent: null,
           },
           {
             id: "st-3",
             name: "read_file",
             args: { file_path: "/frontend/src/App.tsx" },
-            output: "",
-            status: "running",
+            output: "export function App() {}",
+            status: "success",
             subagent: null,
           },
         ],
         startedAtMs: initialVal.state.streamingAssistant?.startedAtMs ?? Date.now(),
         textSplitAfterIndices: [],
-        hasTrailingAssistantText: false,
+        hasTrailingAssistantText: true,
       },
     });
     rerender(
@@ -742,15 +786,14 @@ describe("Workspace UI (Astryx + HITL)", () => {
     );
 
     expect(
-      screen.getByRole("button", { name: "폴더 1개 탐색 · 파일 1개 읽음" }),
+      screen.getByRole("button", { name: "폴더 1개 탐색 · 파일 1개 읽음 · 파일 1개 수정" }),
     ).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("button", { name: "검색 1회" })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
-    expect(screen.getByText("read_file")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /파일 1개 읽음 · 검색 1회 · 명령 1회 실행/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByText("read_file").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("grep")).toBeInTheDocument();
-    expect(screen.getByText("App.tsx 읽는 중...")).toBeInTheDocument();
+    expect(screen.getByText("execute")).toBeInTheDocument();
   });
 
   it("renders Verified stamp and Revert action on assistant turns, confirms via AlertDialog, and restores rewound prompt to Composer", async () => {

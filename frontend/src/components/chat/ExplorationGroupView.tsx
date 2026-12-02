@@ -1,4 +1,4 @@
-import { ChatToolCalls, CodeBlock, Collapsible, HStack, Spinner, Text, VStack, type ChatToolCallItem } from "@astryxdesign/core";
+import { Badge, ChatToolCalls, CodeBlock, Collapsible, HStack, Spinner, Text, VStack, type ChatToolCallItem } from "@astryxdesign/core";
 import type { ToolCallRecord } from "../../api/types";
 import { formatToolTarget, type ExplorationGroupBlock } from "../../utils/toolCallGroups";
 
@@ -33,10 +33,18 @@ export function ExplorationGroupView({ group, isOpen, onToggle }: ExplorationGro
       </HStack>
     );
   }
+  const trigger = group.errorCount > 0 ? (
+    <HStack gap={1.5} vAlign="center">
+      <Text type="supporting" color="secondary">{group.summaryLabel}</Text>
+      <Badge label={`실패 ${group.errorCount}건`} variant="orange" />
+    </HStack>
+  ) : (
+    <Text type="supporting" color="secondary">{group.summaryLabel}</Text>
+  );
   return (
     <Collapsible
       isOpen={isOpen} onOpenChange={(next) => onToggle(group.id, next)} chevronPosition="start"
-      trigger={<Text type="supporting" color="secondary">{group.summaryLabel}</Text>}>
+      trigger={trigger}>
       {isOpen ? (
         <VStack gap={0} paddingInlineStart={3}>
           {group.calls.map((tc, i) => <ChatToolCalls key={tc.id || `${tc.name}-${i}`} calls={[toChatToolCallItem(tc, i)]} />)}

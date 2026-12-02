@@ -27,7 +27,8 @@ class AppConfig:
     default_workspace_path: Path
     frontend_dist_dir: Path
     sqlite_journal_mode: SqliteJournalMode = "WAL"
-    max_recursion_limit: int = 120
+    max_recursion_limit: int = 2500
+    soft_step_limit: int = 450
     @classmethod
     def for_data_dir(
         cls, data_dir: Path, *, default_workspace_path: Path | None = None,
@@ -37,13 +38,16 @@ class AppConfig:
         res, repo = data_dir.expanduser().resolve(), Path(__file__).resolve().parents[3]
         builtin = Path(__file__).resolve().parents[1] / "domains/skills/builtin"
         rec = os.environ.get("MAX_RECURSION_LIMIT", "").strip()
+        max_rec = max(20, int(rec)) if rec.isdigit() else 2500
+        s_env = os.environ.get("SOFT_STEP_LIMIT", "").strip()
+        soft_lim = max(4, int(s_env)) if s_env.isdigit() else max(4, min(450, (max_rec - 20) // 5))
         return cls(
             data_dir=res, sqlite_path=res / "sessions.db", artifacts_root=res / "artifacts",
             bundled_skills_dir=(bundled_skills_dir or builtin).resolve(),
             default_workspace_path=(default_workspace_path or repo).resolve(),
             frontend_dist_dir=(frontend_dist_dir or repo / "frontend/dist").resolve(),
             sqlite_journal_mode=normalize_sqlite_journal_mode(sqlite_journal_mode),
-            max_recursion_limit=max(20, int(rec)) if rec.isdigit() else 120,
+            max_recursion_limit=max_rec, soft_step_limit=soft_lim,
         )
     @classmethod
     def from_repo_root(cls, repo_root: Path | None = None) -> AppConfig:

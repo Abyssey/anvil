@@ -3,6 +3,7 @@ import type { ChatMessage, ToolCallRecord } from "../api/types";
 export const MAX_DERIVED_TURN_DURATION_MS = 24 * 3600 * 1000;
 
 export type ExplorationToolCategory = "list" | "read" | "search";
+export type ActivityToolCategory = ExplorationToolCategory | "edit" | "exec" | "todo";
 export type ExplorationGroupStatus = "running" | "completed";
 export type SubagentRole = "explorer" | "reviewer" | "general";
 export type SubagentStatus = "running" | "completed" | "error";
@@ -14,6 +15,7 @@ export interface ExplorationGroupBlock {
   status: ExplorationGroupStatus;
   activeLabel: string;
   summaryLabel: string;
+  errorCount: number;
 }
 
 export interface SingleToolBlock { kind: "single_tool"; id: string; call: ToolCallRecord }
@@ -55,12 +57,18 @@ export interface GroupToolCallsOptions {
 const READ_TOOLS = new Set(["read_file", "view_file"]);
 const SEARCH_TOOLS = new Set(["grep", "glob", "find_files", "search", "search_files"]);
 const LIST_TOOLS = new Set(["ls", "list_files"]);
+const EDIT_TOOLS = new Set(["edit_file", "write_file", "delete"]);
+const EXEC_TOOLS = new Set(["execute", "bash"]);
+const TODO_TOOLS = new Set(["write_todos"]);
 const SEARCH_ARG_KEYS = ["pattern", "query", "q", "regex", "path", "file_path"] as const;
 const DEFAULT_ARG_KEYS = ["file_path", "path", "command", "subagent_type", "pattern", "query", "dir", "directory"] as const;
 
 const normTool = (name: string): string => name.trim().toLowerCase();
 const isInProgress = (call: ToolCallRecord): boolean => call.status === "running" || call.status === "pending";
+const isErrored = (call: ToolCallRecord): boolean => call.status === "error" || call.status === "cancelled";
 const truncate = (v: string, max: number): string => (v.length <= max ? v : `${v.slice(0, Math.max(1, max - 1))}…`);
+const fileBasename = (raw: string | undefined): string =>
+  raw ? (raw.trim().replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() ?? "") : "";
 
 export function getExplorationToolCategory(name: string): ExplorationToolCategory | null {
   const n = normTool(name);
@@ -70,7 +78,18 @@ export function getExplorationToolCategory(name: string): ExplorationToolCategor
   return null;
 }
 
+export function getActivityToolCategory(name: string): ActivityToolCategory | null {
+  const exp = getExplorationToolCategory(name);
+  if (exp) return exp;
+  const n = normTool(name);
+  if (EDIT_TOOLS.has(n)) return "edit";
+  if (EXEC_TOOLS.has(n)) return "exec";
+  if (TODO_TOOLS.has(n)) return "todo";
+  return null;
+}
+
 export const isReadExplorationTool = (name: string): boolean => getExplorationToolCategory(name) !== null;
+export const isGroupedActivityTool = (name: string): boolean => getActivityToolCategory(name) !== null;
 
 function firstStr(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
   for (const k of keys) {
@@ -87,16 +106,19 @@ function formatDirLabel(raw: string): string {
   return parts.length >= 2 ? `…/${parts.slice(-2).join("/")}` : truncate(trimmed, 44);
 }
 
-export const formatToolTarget = (args: Record<string, unknown>, toolName?: string): string | undefined =>
-  firstStr(args, toolName && getExplorationToolCategory(toolName) === "search" ? SEARCH_ARG_KEYS : DEFAULT_ARG_KEYS);
+export function formatToolTarget(args: Record<string, unknown>, toolName?: string): string | undefined {
+  if (toolName && TODO_TOOLS.has(normTool(toolName)) && Array.isArray(args.todos)) {
+    return `${args.todos.length}개 항목`;
+  }
+  return firstStr(args, toolName && getExplorationToolCategory(toolName) === "search" ? SEARCH_ARG_KEYS : DEFAULT_ARG_KEYS);
+}
 
 export function formatExplorationLiveStatus(calls: readonly ToolCallRecord[]): string {
   if (calls.length === 0) return "코드베이스 탐색 중...";
   const target = [...calls].reverse().find(isInProgress) ?? calls[calls.length - 1];
-  const cat = getExplorationToolCategory(target.name);
+  const cat = getActivityToolCategory(target.name);
   if (cat === "read") {
-    const raw = firstStr(target.args, ["file_path", "path", "file", "target"]);
-    const base = raw ? (raw.trim().replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() ?? "") : "";
+    const base = fileBasename(firstStr(target.args, ["file_path", "path", "file", "target"]));
     return base ? `${truncate(base, 44)} 읽는 중...` : "파일 읽는 중...";
   }
   if (cat === "search") {
@@ -109,21 +131,36 @@ export function formatExplorationLiveStatus(calls: readonly ToolCallRecord[]): s
     const dp = firstStr(target.args, ["path", "dir", "directory", "file_path"]);
     return dp ? `${formatDirLabel(dp)} 탐색 중...` : "폴더 탐색 중...";
   }
+  if (cat === "edit") {
+    const base = fileBasename(firstStr(target.args, ["file_path", "path", "file", "target"]));
+    return base ? `${truncate(base, 44)} 수정 중...` : "파일 수정 중...";
+  }
+  if (cat === "exec") {
+    const cmd = firstStr(target.args, ["command", "cmd"])?.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    return cmd ? `${truncate(cmd, 44)} 실행 중...` : "명령 실행 중...";
+  }
+  if (cat === "todo") return "작업 목록 갱신 중...";
   return "코드베이스 탐색 중...";
 }
 
 export function formatExplorationSummary(calls: readonly ToolCallRecord[]): string {
-  let lists = 0, reads = 0, searches = 0;
+  let lists = 0, reads = 0, searches = 0, edits = 0, execs = 0, todos = 0;
   for (const c of calls) {
-    const cat = getExplorationToolCategory(c.name);
+    const cat = getActivityToolCategory(c.name);
     if (cat === "list") lists += 1;
     else if (cat === "read") reads += 1;
     else if (cat === "search") searches += 1;
+    else if (cat === "edit") edits += 1;
+    else if (cat === "exec") execs += 1;
+    else if (cat === "todo") todos += 1;
   }
   const parts = [
     lists > 0 ? `폴더 ${lists}개 탐색` : "",
     reads > 0 ? `파일 ${reads}개 읽음` : "",
     searches > 0 ? `검색 ${searches}회` : "",
+    edits > 0 ? `파일 ${edits}개 수정` : "",
+    execs > 0 ? `명령 ${execs}회 실행` : "",
+    todos > 0 ? `할 일 ${todos}회 갱신` : "",
   ].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : `탐색 ${calls.length}회`;
 }
@@ -238,6 +275,7 @@ export function groupToolCalls(records: readonly ToolCallRecord[], options: Grou
       status: trailing && options.isStreaming && !options.hasAssistantTextStarted && calls.some(isInProgress) ? "running" : "completed",
       activeLabel: formatExplorationLiveStatus(calls),
       summaryLabel: formatExplorationSummary(calls),
+      errorCount: calls.filter(isErrored).length,
     });
   };
 
@@ -263,7 +301,7 @@ export function groupToolCalls(records: readonly ToolCallRecord[], options: Grou
       flushExp(false);
       if (subBuf.length === 0) subStart = i;
       subBuf.push(buildSubagentRunItem(call, i, childrenByTask.get(i) ?? [], options, prefix));
-    } else if (isReadExplorationTool(call.name)) {
+    } else if (isGroupedActivityTool(call.name)) {
       flushSub();
       if (expBuf.length === 0) expStart = i;
       expBuf.push(call);

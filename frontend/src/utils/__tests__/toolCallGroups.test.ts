@@ -7,6 +7,7 @@ import {
   formatWorkedDuration,
   formatWorkingDuration,
   groupToolCalls,
+  isGroupedActivityTool,
   isReadExplorationTool,
 } from "../toolCallGroups";
 
@@ -54,7 +55,7 @@ describe("isReadExplorationTool", () => {
     }
   });
 
-  it("classifies mutating, shell, and delegation tools as false", () => {
+  it("classifies mutating, shell, and delegation tools as false for pure read-only helper", () => {
     for (const tool of [
       "edit_file",
       "write_file",
@@ -66,6 +67,15 @@ describe("isReadExplorationTool", () => {
       "custom_tool",
     ]) {
       expect(isReadExplorationTool(tool)).toBe(false);
+    }
+  });
+
+  it("includes execute, file edits, and write_todos in isGroupedActivityTool while excluding task and ask_user", () => {
+    for (const tool of ["ls", "read_file", "grep", "edit_file", "write_file", "delete", "execute", "bash", "write_todos"]) {
+      expect(isGroupedActivityTool(tool)).toBe(true);
+    }
+    for (const tool of ["task", "ask_user", "custom_tool"]) {
+      expect(isGroupedActivityTool(tool)).toBe(false);
     }
   });
 });
@@ -102,10 +112,11 @@ describe("groupToolCalls", () => {
       expect(blocks[0].calls).toHaveLength(3);
       expect(blocks[0].status).toBe("completed");
       expect(blocks[0].summaryLabel).toBe("폴더 1개 탐색 · 파일 1개 읽음 · 검색 1회");
+      expect(blocks[0].errorCount).toBe(0);
     }
   });
 
-  it("splits groups immediately on edit_file, write_file, execute, and task", () => {
+  it("unifies exploration, edit_file, write_file, execute, and write_todos into one group and splits only on non-grouped tools", () => {
     const raw: ToolCallRecord[] = [
       makeTool("tc-1", "ls", { path: "/" }),
       makeTool("tc-2", "read_file", { file_path: "/a.py" }),
@@ -113,8 +124,10 @@ describe("groupToolCalls", () => {
       makeTool("tc-4", "read_file", { file_path: "/b.py" }),
       makeTool("tc-5", "glob", { pattern: "**/*.ts" }),
       makeTool("tc-6", "write_file", { file_path: "/c.py" }),
-      makeTool("tc-7", "execute", { command: "pytest -q" }),
-      makeTool("tc-8", "view_file", { path: "/README.md" }),
+      makeTool("tc-7", "execute", { command: "pytest -q" }, "error", "1 failed"),
+      makeTool("tc-8", "write_todos", { todos: [{ content: "Fix test", status: "in_progress" }] }),
+      makeTool("tc-9", "ask_user", { questions: [] }),
+      makeTool("tc-10", "view_file", { path: "/README.md" }),
     ];
 
     const blocks = groupToolCalls(raw, {
@@ -127,27 +140,21 @@ describe("groupToolCalls", () => {
       "exploration_group",
       "single_tool",
       "exploration_group",
-      "single_tool",
-      "single_tool",
-      "exploration_group",
     ]);
     if (blocks[0].kind === "exploration_group") {
-      expect(blocks[0].calls.map((c) => c.id)).toEqual(["tc-1", "tc-2"]);
+      expect(blocks[0].calls.map((c) => c.id)).toEqual([
+        "tc-1", "tc-2", "tc-3", "tc-4", "tc-5", "tc-6", "tc-7", "tc-8",
+      ]);
+      expect(blocks[0].summaryLabel).toBe(
+        "폴더 1개 탐색 · 파일 2개 읽음 · 검색 1회 · 파일 2개 수정 · 명령 1회 실행 · 할 일 1회 갱신",
+      );
+      expect(blocks[0].errorCount).toBe(1);
     }
     if (blocks[1].kind === "single_tool") {
-      expect(blocks[1].call.name).toBe("edit_file");
+      expect(blocks[1].call.name).toBe("ask_user");
     }
     if (blocks[2].kind === "exploration_group") {
-      expect(blocks[2].calls.map((c) => c.id)).toEqual(["tc-4", "tc-5"]);
-    }
-    if (blocks[3].kind === "single_tool") {
-      expect(blocks[3].call.name).toBe("write_file");
-    }
-    if (blocks[4].kind === "single_tool") {
-      expect(blocks[4].call.name).toBe("execute");
-    }
-    if (blocks[5].kind === "exploration_group") {
-      expect(blocks[5].calls.map((c) => c.id)).toEqual(["tc-8"]);
+      expect(blocks[2].calls.map((c) => c.id)).toEqual(["tc-10"]);
     }
   });
 
@@ -220,7 +227,7 @@ describe("groupToolCalls", () => {
     const nonTrailingGroup = groupToolCalls(
       [
         makeTool("tc-1", "read_file", { file_path: "/backend/app.py" }, "running"),
-        makeTool("tc-2", "edit_file", { file_path: "/backend/app.py" }, "running"),
+        makeTool("tc-2", "ask_user", { questions: [] }, "running"),
       ],
       {
         isStreaming: true,
@@ -255,7 +262,7 @@ describe("groupToolCalls", () => {
         makeTool("tc-1", "ls", { path: "/" }, "success"),
         makeTool("tc-2", "read_file", { file_path: "/README.md" }, "success"),
         makeTool("tc-3", "edit_file", { file_path: "/README.md" }, "success"),
-        makeTool("tc-4", "grep", { pattern: "SessionService" }, "running"),
+        makeTool("tc-4", "execute", { command: "pytest -q" }, "running"),
       ],
       {
         isStreaming: true,
@@ -266,12 +273,12 @@ describe("groupToolCalls", () => {
 
     expect(step1[0].id).toBe(step2[0].id);
     expect(step2[0].id).toBe(step3[0].id);
-    expect(step3[2].id).not.toBe(step3[0].id);
+    expect(step3).toHaveLength(1);
   });
 });
 
 describe("formatExplorationLiveStatus & formatExplorationSummary", () => {
-  it("formats concise live labels for read, search, and directory exploration calls", () => {
+  it("formats concise live labels for read, search, directory, edit, execute, and todo calls", () => {
     expect(
       formatExplorationLiveStatus([
         makeTool("tc-1", "ls", { path: "/backend" }, "success"),
@@ -292,6 +299,18 @@ describe("formatExplorationLiveStatus & formatExplorationSummary", () => {
     expect(formatExplorationLiveStatus([makeTool("tc-1", "read_file", {}, "running")])).toBe(
       "파일 읽는 중...",
     );
+
+    expect(
+      formatExplorationLiveStatus([makeTool("tc-1", "edit_file", { file_path: "/backend/app.py" }, "running")]),
+    ).toBe("app.py 수정 중...");
+
+    expect(
+      formatExplorationLiveStatus([makeTool("tc-1", "execute", { command: "pytest -q\necho ok" }, "running")]),
+    ).toBe("pytest -q 실행 중...");
+
+    expect(
+      formatExplorationLiveStatus([makeTool("tc-1", "write_todos", { todos: [] }, "running")]),
+    ).toBe("작업 목록 갱신 중...");
   });
 
   it("formats concise non-zero summaries", () => {
@@ -402,8 +421,8 @@ describe("subagent grouping & review telemetry", () => {
     });
 
     // Child read_file/grep calls MUST NOT leak into a top-level exploration_group!
-    expect(blocks.map((b) => b.kind)).toEqual(["single_tool", "single_tool", "subagent_group"]);
-    const subBlock = blocks[2];
+    expect(blocks.map((b) => b.kind)).toEqual(["exploration_group", "subagent_group"]);
+    const subBlock = blocks[1];
     expect(subBlock.kind).toBe("subagent_group");
     if (subBlock.kind === "subagent_group") {
       expect(subBlock.isParallel).toBe(false);

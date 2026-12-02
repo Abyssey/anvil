@@ -104,6 +104,8 @@ class RunCatalog:
     verification_tracker: VerificationTracker | None = field(default=None, compare=False)
     steering_inbox: Any = field(default=None, compare=False)
     cjk_allowance: CjkAllowance | None = field(default=None, compare=False)
+    soft_step_limit: int = 450
+    root_model_calls: list[int] = field(default_factory=lambda: [0], compare=False)
 
 
 _CURRENT_RUN: ContextVar[RunCatalog | None] = ContextVar("current_run", default=None)
