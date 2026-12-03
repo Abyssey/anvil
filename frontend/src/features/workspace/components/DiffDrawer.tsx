@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { Badge, Button, CodeBlock, HStack, List, ListItem, Text, VStack } from "@astryxdesign/core";
-import { ArrowUturnLeftIcon, TrashIcon } from "@heroicons/react/24/outline";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  ContextMenu,
+  HStack,
+  List,
+  ListItem,
+  Text,
+  VStack,
+} from "@astryxdesign/core";
+import { ArrowDownTrayIcon, ArrowUturnLeftIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { inferCodeLanguage } from "@/shared/codeLanguage";
-import { ConfirmAlert, smIcon } from "@/shared/ui";
+import { ConfirmAlert, errMsg, smIcon } from "@/shared/ui";
+import { workspaceApi } from "../api";
 import { useWorkspaceStore } from "../store";
 import type { FileDiff } from "../types";
 
@@ -37,6 +48,7 @@ export function DiffDrawer({
   onRevertDiffFiles,
 }: DiffDrawerProps) {
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
+  const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
   const diff = useWorkspaceStore((s) => s.diff);
   const diffFocus = useWorkspaceStore((s) => s.diffFocus);
   const refreshDiff = useWorkspaceStore((s) => s.refreshDiff);
@@ -45,11 +57,13 @@ export function DiffDrawer({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<DiffRevertTarget | null>(null);
   const [isReverting, setIsReverting] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedPath(null);
     setConfirmTarget(null);
     setIsReverting(false);
+    setDownloadError(null);
   }, [activeSessionId, workspacePath]);
 
   useEffect(() => {
@@ -77,6 +91,19 @@ export function DiffDrawer({
       setIsReverting(false);
     }
   }, [confirmTarget, isReverting, onRevertDiffFiles, selectedPath]);
+
+  const handleDownloadFile = useCallback(
+    async (relPath: string) => {
+      if (!workspacePath) return;
+      setDownloadError(null);
+      try {
+        await workspaceApi.downloadWorkspaceFile(workspacePath, relPath);
+      } catch (err) {
+        setDownloadError(errMsg(err, "Failed to download file"));
+      }
+    },
+    [workspacePath],
+  );
 
   const isAll = confirmTarget?.scope === "all";
   const targetName = confirmTarget?.scope === "file" ? confirmTarget.path : "this file";
@@ -111,15 +138,44 @@ export function DiffDrawer({
             />
           </HStack>
         </HStack>
+        {downloadError && (
+          <Text type="supporting" color="secondary">
+            {downloadError}
+          </Text>
+        )}
         {files.length === 0 ? (
-          <Text color="secondary">Working tree is clean.</Text>
+          workspaceInfo && !workspaceInfo.is_git_repo ? (
+            <VStack gap={1.5}>
+              <Text color="secondary">Working tree diff requires a Git repository.</Text>
+              <Text type="supporting" color="secondary">
+                Initialize Git in this folder (`git init`) to inspect uncommitted changes and revert individual hunks.
+              </Text>
+            </VStack>
+          ) : (
+            <Text color="secondary">Working tree is clean.</Text>
+          )
         ) : (
           <>
             <List density="compact" hasDividers={false}>
               {files.map((file) => (
                 <ListItem
                   key={file.path}
-                  label={file.path}
+                  label={
+                    <ContextMenu
+                      size="sm"
+                      label={`File actions for ${file.path}`}
+                      items={[
+                        {
+                          label: "Download",
+                          icon: smIcon(ArrowDownTrayIcon),
+                          isDisabled: file.status === "deleted",
+                          onClick: () => void handleDownloadFile(file.path),
+                        },
+                      ]}
+                    >
+                      {file.path}
+                    </ContextMenu>
+                  }
                   isSelected={activeFile?.path === file.path}
                   endContent={
                     <Badge

@@ -690,3 +690,108 @@ def test_extract_thinking_and_model_step_metric_fields() -> None:
     assert dumped["thinking"] == extracted
     assert dumped["tool_call_ids"] == ["tc-1"]
 
+
+@pytest.mark.asyncio
+async def test_auto_mode_synthesizes_fallback_walkthrough_when_omitted_and_preserves_custom_write(
+    tmp_path: Path,
+) -> None:
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.domains.artifacts.entities import ArtifactKind
+    from backend.app.shared.config import AppConfig
+    from backend.app.shared.llm_credentials import LLMCredentials
+    from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
+
+    cfg = AppConfig.for_data_dir(tmp_path / "data")
+    cfg.ensure_directories()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+
+    turns = [
+        # Session 1: edits main.py WITHOUT writing /artifacts/walkthrough.md
+        WireTurn(
+            tool_calls=[
+                {
+                    "id": "e1",
+                    "name": "edit_file",
+                    "args": {
+                        "file_path": "/main.py",
+                        "old_string": "return 'hi'",
+                        "new_string": "return 'hello'",
+                    },
+                }
+            ]
+        ),
+        WireTurn(content="main.py의 인사 문자열을 hello로 변경했습니다."),
+        # Session 2: edits main.py AND explicitly writes custom /artifacts/walkthrough.md
+        WireTurn(
+            tool_calls=[
+                {
+                    "id": "e2",
+                    "name": "edit_file",
+                    "args": {
+                        "file_path": "/main.py",
+                        "old_string": "return 'hello'",
+                        "new_string": "return 'welcome'",
+                    },
+                },
+                {
+                    "id": "w2",
+                    "name": "write_file",
+                    "args": {
+                        "file_path": "/artifacts/walkthrough.md",
+                        "content": "# Custom Walkthrough\nAuthor kept verbatim.\n",
+                    },
+                },
+            ]
+        ),
+        WireTurn(content="커스텀 walkthrough 작성까지 마쳤습니다."),
+    ]
+
+    store = ArtifactStore(cfg.artifacts_root)
+    harness = DeepAgentHarness(
+        config=cfg, artifact_store=store, checkpointer=MemorySaver()
+    )
+    try:
+        with run_mock_openai_server(turns) as (base_url, _):
+            creds = LLMCredentials(base_url=base_url, model="qwen3.8-flash", api_key="sk-wt")
+            evs_auto = [
+                ev
+                async for ev in harness.stream_run(
+                    session_id="s-wt-auto",
+                    workspace_path=ws,
+                    mode="auto",
+                    user_message="main.py 수정",
+                    creds=creds,
+                )
+            ]
+            evs_custom = [
+                ev
+                async for ev in harness.stream_run(
+                    session_id="s-wt-custom",
+                    workspace_path=ws,
+                    mode="auto",
+                    user_message="main.py 다시 수정",
+                    creds=creds,
+                )
+            ]
+
+        auto_wt_events = [
+            e
+            for e in evs_auto
+            if e.event == "artifact_updated" and e.data.get("kind") == "walkthrough"
+        ]
+        assert len(auto_wt_events) == 1
+        assert any(e.event == "diff_changed" for e in evs_auto)
+        synthesized = store.get_artifact("s-wt-auto", ArtifactKind.WALKTHROUGH)
+        assert "main.py의 인사 문자열을 hello로 변경했습니다." in synthesized.content
+        assert "main.py" in synthesized.content
+
+        custom_wt = store.get_artifact("s-wt-custom", ArtifactKind.WALKTHROUGH)
+        assert custom_wt.content == "# Custom Walkthrough\nAuthor kept verbatim.\n"
+        assert any(e.event == "diff_changed" for e in evs_custom)
+    finally:
+        await harness._model_factory.aclose()
+

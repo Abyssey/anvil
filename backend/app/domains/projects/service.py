@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import os
+import shutil
+import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +20,30 @@ from backend.app.domains.projects.repository import ProjectRepository
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError
 
 logger = logging.getLogger(__name__)
+
+_TRANSIENT_RM_ERRNOS = frozenset({errno.EBUSY, errno.ENOTEMPTY})
+
+
+def _handle_remove_readonly(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+    if isinstance(exc, PermissionError):
+        with suppress(OSError):
+            os.chmod(path, 0o700)
+        func(path)
+        return
+    raise exc
+
+
+def _remove_directory_tree(target: Path) -> None:
+    """Recursively delete a workspace tree, retrying brief NAS lock contention."""
+    for attempt in range(3):
+        try:
+            shutil.rmtree(target, onexc=_handle_remove_readonly)
+            return
+        except OSError as exc:
+            if exc.errno in _TRANSIENT_RM_ERRNOS and attempt < 2 and target.exists():
+                time.sleep(0.15)
+                continue
+            raise
 
 
 @dataclass(frozen=True)
@@ -35,10 +64,12 @@ class ProjectService:
         repo: ProjectRepository,
         memory_store: ProjectMemoryStore,
         validate_workspace: Callable[[str], Awaitable[WorkspaceGitMeta]],
+        data_dir: Path | None = None,
         on_delete_project_check: Callable[[str], Awaitable[None]] | None = None,
         on_purge_session: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._default_workspace_path = default_workspace_path
+        self._data_dir = data_dir.resolve() if data_dir is not None else None
         self._repo = repo
         self._memory_store = memory_store
         self._validate_workspace = validate_workspace
@@ -91,9 +122,72 @@ class ProjectService:
             return await self._repo.get_project(project_id)
         return await self.create_project(workspace_path or str(self._default_workspace_path))
 
-    async def delete_project(self, project_id: str) -> None:
+    def _assert_workspace_deletable(
+        self, project: e.Project, all_projects: list[e.Project]
+    ) -> Path:
+        raw = Path(project.path).expanduser()
+        if raw.is_symlink():
+            raise DomainError(
+                f"Refusing to delete symlinked workspace path: {raw}",
+                status_code=400,
+                code="WORKSPACE_DELETE_FORBIDDEN",
+            )
+        target = raw.resolve()
+        if target.exists() and not target.is_dir():
+            raise DomainError(
+                f"Refusing to delete non-directory workspace path: {target}",
+                status_code=400,
+                code="WORKSPACE_DELETE_FORBIDDEN",
+            )
+        if target == target.parent or len(target.parts) <= 2:
+            raise DomainError(
+                f"Refusing to delete root or top-level system directory: {target}",
+                status_code=400,
+                code="WORKSPACE_DELETE_FORBIDDEN",
+            )
+        protected_roots = [
+            Path.home().resolve(),
+            self._default_workspace_path.resolve(),
+            Path.cwd().resolve(),
+        ]
+        if self._data_dir is not None:
+            protected_roots.append(self._data_dir)
+        for protected in protected_roots:
+            if target == protected or target in protected.parents:
+                raise DomainError(
+                    f"Refusing to delete protected directory: {target}",
+                    status_code=400,
+                    code="WORKSPACE_DELETE_FORBIDDEN",
+                )
+        for other in all_projects:
+            if other.id == project.id:
+                continue
+            other_path = Path(other.path).expanduser().resolve()
+            if other_path == target or target in other_path.parents:
+                raise DomainError(
+                    f"Cannot delete folder containing another registered project "
+                    f"({other.name}): {target}",
+                    status_code=409,
+                    code="WORKSPACE_IN_USE",
+                )
+        return target
+
+    async def delete_project(self, project_id: str, *, delete_workspace: bool = False) -> None:
         if self._on_delete_project_check is not None:
             await self._on_delete_project_check(project_id)
+        project = await self._repo.get_project(project_id)
+        if delete_workspace:
+            all_projects = await self._repo.list_projects()
+            target = self._assert_workspace_deletable(project, all_projects)
+            if await asyncio.to_thread(target.exists):
+                try:
+                    await asyncio.to_thread(_remove_directory_tree, target)
+                except OSError as exc:
+                    raise DomainError(
+                        f"Failed to delete workspace folder '{target}': {exc}",
+                        status_code=400,
+                        code="WORKSPACE_DELETE_FAILED",
+                    ) from exc
         try:
             deleted_session_ids = await self._repo.delete_project(project_id)
         except DomainError:

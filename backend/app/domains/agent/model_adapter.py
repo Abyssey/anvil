@@ -197,7 +197,8 @@ class ModelFactory:
         return ReasoningChatOpenAI(
             model=creds.model, base_url=creds.base_url, api_key=creds.api_key,  # type: ignore[arg-type]
             temperature=0.2, top_p=0.85, max_retries=0, streaming=True, stream_usage=True,
-            extra_body=eb, http_client=self._get_sync_client(),
+            extra_body=eb, profile={"max_input_tokens": creds.effective_context_window},
+            http_client=self._get_sync_client(),
             http_async_client=self._get_async_client(),
         )
 

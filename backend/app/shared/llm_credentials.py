@@ -18,12 +18,37 @@ def parse_bool_flag(raw: str | None, *, default: bool = True) -> bool:
         return True
     return False if v in {"0", "false", "no", "off"} else default
 
+
+def parse_positive_int(raw: str | None, *, minimum: int = 1024) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val >= minimum else None
+
+
+def infer_context_window(model: str) -> int:
+    """Infer nominal input context window size from common OpenAI-compatible model IDs."""
+    low = (model or "").strip().lower()
+    if "gemini" in low:
+        return 1_000_000
+    if "claude" in low or any(tok in low for tok in ("gpt-5", "o3-", "o3", "o4-")):
+        return 200_000
+    return 128_000
+
+
 @dataclass(frozen=True)
 class LLMCredentials:
     base_url: str
     model: str
     api_key: str
     enable_thinking: bool = True
+    context_window: int | None = None
 
     def __post_init__(self) -> None:
         url = self.base_url.strip().rstrip("/")
@@ -43,21 +68,33 @@ class LLMCredentials:
             raise LLMSettingsRequiredError("Endpoint URL must not embed credentials.")
         if any(k.lower() in _SENSITIVE_QUERY for k, _ in parse_qsl(parsed.query, True)):
             raise LLMSettingsRequiredError("Endpoint URL must not embed API keys in query params.")
+        cw = self.context_window if self.context_window and self.context_window >= 1024 else None
         object.__setattr__(self, "base_url", url)
         object.__setattr__(self, "model", model)
         object.__setattr__(self, "api_key", key)
+        object.__setattr__(self, "context_window", cw)
+
+    @property
+    def effective_context_window(self) -> int:
+        if self.context_window is not None:
+            return self.context_window
+        return infer_context_window(self.model)
 
     def __repr__(self) -> str:
         return (
             f"LLMCredentials(base_url={self.base_url!r}, model={self.model!r}, "
-            f"api_key='***', enable_thinking={self.enable_thinking!r})"
+            f"api_key='***', enable_thinking={self.enable_thinking!r}, "
+            f"context_window={self.context_window!r})"
         )
 
     __str__ = __repr__
 
     def cache_fingerprint(self) -> str:
         digest = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:16]
-        return f"{self.base_url}|{self.model}|{self.enable_thinking}|{digest}"
+        return (
+            f"{self.base_url}|{self.model}|{self.enable_thinking}|"
+            f"{self.effective_context_window}|{digest}"
+        )
 
     def redact_secrets(self, text: str) -> str:
         cleaned = redact_text(text, extra_secrets=(self.api_key,))

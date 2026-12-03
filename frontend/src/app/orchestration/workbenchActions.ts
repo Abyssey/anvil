@@ -76,7 +76,7 @@ export async function addProject(path: string): Promise<void> {
   await ensureProjectSession(createdProj, useSessionsStore.getState().sessions, nextProjects);
 }
 
-export async function removeProject(projectId: string): Promise<void> {
+export async function removeProject(projectId: string, deleteWorkspace = false): Promise<void> {
   const projs = useProjectsStore.getState().projects;
   const pid = useProjectsStore.getState().activeProjectId;
   const ss = useSessionsStore.getState().sessions;
@@ -84,7 +84,7 @@ export async function removeProject(projectId: string): Promise<void> {
   const cur = useSessionsStore.getState().activeSession;
   const isRemovingActive = pid === projectId || Boolean(cur && (cur.project_id === projectId || (targetProj && sessionMatchesProject(cur, targetProj))));
 
-  try { await projectsApi.deleteProject(projectId); }
+  try { await projectsApi.deleteProject(projectId, { deleteWorkspace }); }
   catch (err) { useSessionsStore.getState().setStreamError(errMsg(err, "Failed to remove project")); throw err; }
   if (isRemovingActive) resetActiveSessionView();
   const remProj = projs.filter((p) => p.id !== projectId);

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Badge, Banner, Button, ChatLayout, ChatMessage, ChatMessageBubble, ChatMessageList, HStack, Icon, Markdown, Spinner, Text, VStack } from "@astryxdesign/core";
+import {
+  Badge, Banner, Button, Card, ChatLayout, ChatMessage, ChatMessageBubble, ChatMessageList,
+  Collapsible, HStack, Icon, Markdown, Spinner, Text, VStack,
+} from "@astryxdesign/core";
 import { Heading } from "@astryxdesign/core/Heading";
 import { ArrowUturnLeftIcon } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
 import { MARKDOWN_PLUGINS } from "@/shared/markdown";
 import { ConfirmAlert, PlanReviewBanner } from "@/shared/ui";
+import { formatCompactTokenCount } from "../contextUsage";
 import { formatRevertDescription, summarizeRevertImpact } from "../revertSummary";
 import { useSessionsStore } from "../store";
 import { computeAssistantTurnDurationMs, formatWorkedDuration, formatWorkingDuration, groupToolCalls } from "../toolCallGroups";
@@ -20,9 +24,12 @@ export interface MessageStreamProps {
   isLlmConfigured: boolean;
   isArtifactsDrawerOpen: boolean;
   pinnedSkills: readonly string[];
+  availableSkills?: readonly { name: string; description: string }[];
+  contextWindowLimit?: number;
   onUnpinSkill: (name: string) => void;
   onSetMode: (mode: RunMode) => Promise<void>;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, explicitPinnedSkills?: string[]) => Promise<void>;
+  onCompactSession?: (focus?: string) => Promise<void>;
   onEnqueueMessage: (content: string) => Promise<void>;
   onSteerMessage: (content: string) => Promise<void>;
   onSteerQueuedMessage: (queueId: string) => Promise<void>;
@@ -38,10 +45,11 @@ export interface MessageStreamProps {
 }
 
 export function MessageStream({
-  workspacePath, isLlmConfigured, isArtifactsDrawerOpen, pinnedSkills, onUnpinSkill,
-  onSetMode, onSendMessage, onEnqueueMessage, onSteerMessage, onSteerQueuedMessage,
-  onSendQueuedMessageNow, onEditQueuedMessage, onRemoveQueuedMessage, onStopStream,
-  onResumeInterrupt, onLoadOlderMessages, onRevertFromMessage, onOpenSettings, onOpenPlanArtifact,
+  workspacePath, isLlmConfigured, isArtifactsDrawerOpen, pinnedSkills, availableSkills,
+  contextWindowLimit, onUnpinSkill, onSetMode, onSendMessage, onCompactSession, onEnqueueMessage,
+  onSteerMessage, onSteerQueuedMessage, onSendQueuedMessageNow, onEditQueuedMessage,
+  onRemoveQueuedMessage, onStopStream, onResumeInterrupt, onLoadOlderMessages,
+  onRevertFromMessage, onOpenSettings, onOpenPlanArtifact,
 }: MessageStreamProps) {
   const activeSession = useSessionsStore((s) => s.activeSession);
   const messages = useSessionsStore((s) => s.messages);
@@ -171,8 +179,10 @@ export function MessageStream({
         key={sessionKey} ref={chatScrollRef} density="balanced" scrollButton={null}
         composer={
           <Composer
-            pinnedSkills={pinnedSkills} onUnpinSkill={onUnpinSkill} onSetMode={onSetMode}
-            onSendMessage={onSendMessage} onEnqueueMessage={onEnqueueMessage} onSteerMessage={onSteerMessage}
+            pinnedSkills={pinnedSkills} availableSkills={availableSkills}
+            contextWindowLimit={contextWindowLimit} onUnpinSkill={onUnpinSkill} onSetMode={onSetMode}
+            onSendMessage={onSendMessage} onCompactSession={onCompactSession}
+            onEnqueueMessage={onEnqueueMessage} onSteerMessage={onSteerMessage}
             onSteerQueuedMessage={onSteerQueuedMessage} onSendQueuedMessageNow={onSendQueuedMessageNow}
             onEditQueuedMessage={onEditQueuedMessage} onRemoveQueuedMessage={onRemoveQueuedMessage}
             onStopStream={onStopStream} onResumeInterrupt={onResumeInterrupt}
@@ -204,6 +214,31 @@ export function MessageStream({
               </HStack>
             )}
             {messages.map((msg, idx) => {
+              if (msg.compaction) {
+                const c = msg.compaction;
+                return (
+                  <Card key={msg.id} variant="muted" padding={3} width="100%">
+                    <Collapsible
+                      defaultIsOpen={false}
+                      trigger={
+                        <HStack hAlign="between" vAlign="center" gap={2} width="100%" wrap="wrap">
+                          <HStack gap={2} vAlign="center">
+                            <Badge label="Compacted" variant="info" />
+                            <Text type="label" weight="semibold">Context Compacted</Text>
+                          </HStack>
+                          <Text type="supporting" color="secondary" hasTabularNumbers>
+                            {`${formatCompactTokenCount(c.before_tokens)} → ${formatCompactTokenCount(c.after_tokens)} tokens · ${c.compacted_messages} messages${c.focus ? ` · focus: ${c.focus}` : ""}`}
+                          </Text>
+                        </HStack>
+                      }
+                    >
+                      <VStack paddingBlockStart={2} width="100%">
+                        <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>{msg.content}</Markdown>
+                      </VStack>
+                    </Collapsible>
+                  </Card>
+                );
+              }
               if (msg.role === "user") {
                 return (
                   <ChatMessage key={msg.id} sender="user">

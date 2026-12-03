@@ -23,6 +23,7 @@ export interface SessionsStoreState {
   isLoadingOlderMessages: boolean;
   streamingAssistant: StreamingAssistantDraft | null;
   isStreaming: boolean;
+  isCompacting: boolean;
   mode: RunMode;
   streamError: string | null;
   composerDraft: string;
@@ -46,6 +47,7 @@ export interface SessionsStoreState {
     options?: { nowMs?: number; toolStartedAt?: Map<string, number> },
   ) => void;
   stopStreamingState: () => void;
+  setIsCompacting: (compacting: boolean) => void;
   setMode: (mode: RunMode) => void;
   setStreamError: (error: string | null) => void;
   setComposerDraft: (draft: string) => void;
@@ -65,6 +67,7 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
   isLoadingOlderMessages: false,
   streamingAssistant: null,
   isStreaming: false,
+  isCompacting: false,
   mode: "ask",
   streamError: null,
   composerDraft: "",
@@ -108,6 +111,7 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
       streamingAssistant: applyStreamEvent(s.streamingAssistant, event, options),
     })),
   stopStreamingState: () => set({ isStreaming: false, streamingAssistant: null }),
+  setIsCompacting: (isCompacting) => set({ isCompacting }),
   setMode: (mode) => set({ mode }),
   setStreamError: (streamError) => set({ streamError }),
   setComposerDraft: (composerDraft) => set({ composerDraft }),
@@ -130,6 +134,7 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
       turnDurationsMs: {},
       streamingAssistant: null,
       isStreaming: false,
+      isCompacting: false,
       streamError: null,
       hasMoreMessages: false,
       isLoadingOlderMessages: false,
@@ -146,6 +151,7 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
       isLoadingOlderMessages: false,
       streamingAssistant: null,
       isStreaming: false,
+      isCompacting: false,
       mode: "ask",
       streamError: null,
       composerDraft: "",

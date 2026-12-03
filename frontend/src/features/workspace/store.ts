@@ -38,9 +38,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     }
     try {
       const diff = await workspaceApi.getWorkspaceDiff(target);
-      set({ diff });
+      if (get().workspacePath === target) set({ diff });
     } catch {
-      set({ diff: null });
+      // Preserve last known diff snapshot on transient refresh failure
     }
   },
   reset: () =>

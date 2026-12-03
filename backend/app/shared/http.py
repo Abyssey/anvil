@@ -16,7 +16,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.app.shared import errors as err
-from backend.app.shared.llm_credentials import LLMCredentials, parse_bool_flag
+from backend.app.shared.llm_credentials import LLMCredentials, parse_bool_flag, parse_positive_int
 from backend.app.shared.logging import bind_log_context, get_request_id
 
 logger = logging.getLogger(__name__)
@@ -48,12 +48,14 @@ def extract_llm_credentials(
     x_llm_model: Annotated[str | None, Header(alias="X-LLM-Model")] = None,
     x_llm_api_key: Annotated[str | None, Header(alias="X-LLM-Api-Key")] = None,
     x_llm_enable_thinking: Annotated[str | None, Header(alias="X-LLM-Enable-Thinking")] = None,
+    x_llm_context_window: Annotated[str | None, Header(alias="X-LLM-Context-Window")] = None,
 ) -> LLMCredentials:
     if not x_llm_base_url or not x_llm_model or not x_llm_api_key:
         raise err.LLMSettingsRequiredError()
     return LLMCredentials(
         base_url=x_llm_base_url, model=x_llm_model, api_key=x_llm_api_key,
         enable_thinking=parse_bool_flag(x_llm_enable_thinking, default=True),
+        context_window=parse_positive_int(x_llm_context_window),
     )
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(err.DomainError)

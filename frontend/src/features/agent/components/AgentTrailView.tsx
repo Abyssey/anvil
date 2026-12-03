@@ -17,7 +17,6 @@ import { TrailTimelineView } from "./TrailTimelineView";
 const emptyUiState = (): TrailUiState => ({ openNodes: new Set(), closedNodes: new Set(), unfoldAll: false });
 
 export interface AgentTrailViewProps {
-  embeddedInSplit?: boolean;
   workspacePath: string;
   workspaceInfo: WorkspaceInfo | null;
   activeProjectId: string | null;
@@ -39,7 +38,7 @@ export interface AgentTrailViewProps {
 }
 
 export function AgentTrailView({
-  embeddedInSplit = false, workspacePath, workspaceInfo, activeProjectId, activeSession, messages,
+  workspacePath, workspaceInfo, activeProjectId, activeSession, messages,
   turnDurationsMs, streamingAssistant, isStreaming, mode, streamError, isRightDrawerOpen,
   trailFocusNode, pinnedSkills, installedSkills, fetchProjectMemory, onCloseRightDrawer, onJumpToDiff, footerContent,
 }: AgentTrailViewProps) {
@@ -165,9 +164,9 @@ export function AgentTrailView({
 
   useLayoutEffect(() => {
     if (subView === "pipeline") {
-      controllerRef.current?.update(board, effectiveUiState, callbacksRef.current, { autoFollow, showMinimap: showMinimap && !embeddedInSplit });
+      controllerRef.current?.update(board, effectiveUiState, callbacksRef.current, { autoFollow, showMinimap });
     }
-  }, [subView, board, effectiveUiState, autoFollow, showMinimap, embeddedInSplit]);
+  }, [subView, board, effectiveUiState, autoFollow, showMinimap]);
 
   useEffect(() => {
     if (!trailFocusNode || trailFocusNode.seq === lastFocusSeqRef.current) return;
@@ -202,7 +201,7 @@ export function AgentTrailView({
       height="fill" padding={0}
       header={
         <TrailHeaderToolbar
-          embeddedInSplit={embeddedInSplit} isStreaming={summary.isStreaming}
+          isStreaming={summary.isStreaming}
           hasPendingInterrupt={Boolean(activeSession?.pending_interrupt)} headline={board.hud.headline}
           turnCount={totals.turnCount} modelSteps={totals.modelSteps} totalDurationMs={totals.totalDurationMs}
           inputTokens={totals.inputTokens} outputTokens={totals.outputTokens}
@@ -245,7 +244,7 @@ export function AgentTrailView({
         ) : undefined
       }
       footer={
-        embeddedInSplit || !footerContent ? undefined : (
+        !footerContent ? undefined : (
           <LayoutFooter padding={0} hasDivider><Section variant="transparent" paddingInline={3} paddingBlock={2}>{footerContent}</Section></LayoutFooter>
         )
       }

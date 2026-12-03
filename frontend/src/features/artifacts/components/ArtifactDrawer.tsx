@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import {
   Button,
   Collapsible,
+  ContextMenu,
   HStack,
   List,
   ListItem,
@@ -14,8 +15,10 @@ import {
   VStack,
 } from "@astryxdesign/core";
 import { Heading } from "@astryxdesign/core/Heading";
+import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
+import { downloadTextFile } from "@/shared/download";
 import { MARKDOWN_PLUGINS } from "@/shared/markdown";
-import { errMsg, PlanReviewBanner } from "@/shared/ui";
+import { errMsg, PlanReviewBanner, smIcon } from "@/shared/ui";
 import { useArtifactsStore } from "../store";
 import type { ArtifactKind } from "../types";
 
@@ -58,6 +61,8 @@ export function ArtifactDrawer({
 
   const activeDoc = artifacts.artifacts.find((a) => a.kind === activeArtifactTab);
   const chunks = artifacts.walkthrough_plan?.chunks ?? [];
+  const otherFiles = artifacts.walkthrough_plan?.other_files ?? [];
+  const hasWalkthroughPlan = activeArtifactTab === "walkthrough" && (chunks.length > 0 || otherFiles.length > 0);
 
   const handleSave = async () => {
     if (!activeDoc) return;
@@ -116,62 +121,107 @@ export function ArtifactDrawer({
       )}
       <VStack id={`${baseId}-${activeArtifactTab}`} role="tabpanel" width="100%">
         <Section variant="transparent" padding={2}>
-          {activeDoc ? (
+          {activeDoc || hasWalkthroughPlan ? (
             <VStack gap={4} width="100%">
-              <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>
-                {activeDoc.content}
-              </Markdown>
-              {activeArtifactTab === "walkthrough" && chunks.length > 0 && (
-                <VStack gap={2}>
-                  <Heading level={4}>Walkthrough Chunks</Heading>
-                  <List density="compact" hasDividers>
-                    {chunks.map((chunk) => (
-                      <ListItem
-                        key={chunk.id}
-                        label={chunk.title}
-                        description={chunk.explanation}
-                        endContent={
-                          <HStack gap={1} wrap="wrap">
-                            {chunk.file_hunks.map((fh) => (
-                              <Button
-                                key={fh.path}
-                                label={`${fh.path} (${fh.hunks.join(", ")})`}
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => void onJumpToDiffHunk(fh.path, fh.hunks[0])}
-                              />
-                            ))}
-                          </HStack>
-                        }
-                      />
-                    ))}
-                  </List>
-                </VStack>
-              )}
-              <Collapsible defaultIsOpen={false} trigger={<Text type="label">Save to Workspace</Text>}>
-                <VStack gap={2} paddingBlockStart={2}>
-                  <TextInput
-                    label="Target workspace path"
-                    width="100%"
-                    value={saveRelPath}
-                    onChange={setSaveRelPath}
-                    placeholder="docs/ONBOARDING.md"
-                  />
-                  <HStack hAlign="start">
+              {activeDoc && (
+                <>
+                  <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+                    <Text type="label" weight="semibold">
+                      {activeDoc.title}
+                    </Text>
                     <Button
-                      label="Save File"
-                      variant="secondary"
+                      label="Download"
                       size="sm"
-                      onClick={() => void handleSave()}
+                      variant="secondary"
+                      icon={smIcon(ArrowDownTrayIcon)}
+                      onClick={() => downloadTextFile(activeDoc.content, `${activeDoc.kind}.md`)}
                     />
                   </HStack>
-                  {saveMessage && (
-                    <Text type="supporting" color="secondary">
-                      {saveMessage}
-                    </Text>
+                  <ContextMenu
+                    size="sm"
+                    label={`Artifact actions for ${activeDoc.kind}.md`}
+                    items={[
+                      {
+                        label: `Download ${activeDoc.kind}.md`,
+                        icon: smIcon(ArrowDownTrayIcon),
+                        onClick: () => downloadTextFile(activeDoc.content, `${activeDoc.kind}.md`),
+                      },
+                    ]}
+                  >
+                    <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>
+                      {activeDoc.content}
+                    </Markdown>
+                  </ContextMenu>
+                </>
+              )}
+              {hasWalkthroughPlan && (
+                <VStack gap={2}>
+                  <Heading level={4}>Walkthrough Chunks</Heading>
+                  {chunks.length > 0 && (
+                    <List density="compact" hasDividers>
+                      {chunks.map((chunk) => (
+                        <ListItem
+                          key={chunk.id}
+                          label={chunk.title}
+                          description={chunk.explanation}
+                          endContent={
+                            <HStack gap={1} wrap="wrap">
+                              {chunk.file_hunks.map((fh) => (
+                                <Button
+                                  key={fh.path}
+                                  label={`${fh.path} (${fh.hunks.join(", ")})`}
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => void onJumpToDiffHunk(fh.path, fh.hunks[0])}
+                                />
+                              ))}
+                            </HStack>
+                          }
+                        />
+                      ))}
+                    </List>
+                  )}
+                  {otherFiles.length > 0 && (
+                    <HStack gap={1} wrap="wrap">
+                      {otherFiles.map((fp) => (
+                        <Button
+                          key={fp}
+                          label={fp}
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => void onJumpToDiffHunk(fp)}
+                        />
+                      ))}
+                    </HStack>
                   )}
                 </VStack>
-              </Collapsible>
+              )}
+              {activeDoc && (
+                <Collapsible defaultIsOpen={false} trigger={<Text type="label">Save to Workspace</Text>}>
+                  <VStack gap={2} paddingBlockStart={2}>
+                    <TextInput
+                      label="Target workspace path"
+                      width="100%"
+                      value={saveRelPath}
+                      onChange={setSaveRelPath}
+                      placeholder="docs/ONBOARDING.md"
+                    />
+                    <HStack hAlign="start">
+                      <Button
+                        label="Save File"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleSave()}
+                      />
+                    </HStack>
+                    {saveMessage && (
+                      <Text type="supporting" color="secondary">
+                        {saveMessage}
+                      </Text>
+                    )}
+                  </VStack>
+                </Collapsible>
+              )}
             </VStack>
           ) : (
             <Text color="secondary">

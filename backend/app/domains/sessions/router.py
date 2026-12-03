@@ -76,6 +76,14 @@ async def revert_session_turn(
     return await svc.revert_from_message(session_id, message_id)
 
 
+@router.post("/{session_id}/compact")
+async def compact_session_history(
+    session_id: str, creds: LLMCredentialsDep, svc: SessionServiceDep,
+    focus: Annotated[str | None, Body(embed=True)] = None,
+) -> e.CompactSessionResult:
+    return await svc.compact_session(session_id, creds=creds, focus=focus)
+
+
 @router.post("/{session_id}/steer", status_code=status.HTTP_202_ACCEPTED)
 async def steer_session_run(
     session_id: str, content: Annotated[str, Body(min_length=1)],

@@ -1,114 +1,120 @@
 # 시스템 아키텍처
 
-로컬 파일시스템과 셸 위에서 동작하는 코딩 에이전트의 디렉터리 구조, 도메인 경계, 런타임 파이프라인을 코드 기준으로 요약한 레퍼런스 문서입니다.
+로컬 파일시스템과 셸 위에서 동작하는 코딩 에이전트 **Anvil**의 6개 DDD Bounded Context, 모듈 경계, 에이전트 파이프라인, 컨텍스트 압축 및 Bulletproof React v2 프론트엔드 구조를 코드 기준으로 정리한 레퍼런스 문서입니다.
 
-> Tool Calling 루프부터 Context 관리·Subagent·Interrupt·Revert까지의 상세 동작 원리는 **[코딩 에이전트 구현 Review (`docs/coding-agent-study.md`)](coding-agent-study.md)**를 참고하세요.
+> Tool Calling 루프부터 5단계 Context 압축 전략·Subagent·Interrupt·Revert까지의 상세 원리는 **[코딩 에이전트 구현 Review (`docs/coding-agent-study.md`)](coding-agent-study.md)**를, 도메인 용어는 **[GLOSSARY.md](../GLOSSARY.md)**를 참고하세요.
 
 ---
 
-## 1. 디렉터리 구조 및 DDD Bounded Contexts
+## 1. 디렉터리 구조 및 6개 DDD Bounded Contexts
 
-도메인 간 순환 참조와 프레임워크 결합을 막기 위해 백엔드를 역할별 Bounded Context(`sessions`, `agent`, `artifacts`, `skills`)와 공통 계층(`shared`)으로 분리하고, `tests/test_architecture_boundaries.py`에서 파이썬 `ast` 모듈로 모든 파일의 `import` 규칙을 검증합니다.
+도메인 간 순환 참조와 프레임워크 결합을 차단하기 위해 백엔드를 **6개 Bounded Context(`projects`, `workspace`, `sessions`, `agent`, `artifacts`, `skills`)**와 공통 계층(`shared`)으로 분리하고, `tests/test_architecture_boundaries.py`에서 Python `ast` 모듈로 모든 `.py` 파일의 `import` 규칙과 캡슐화를 정적으로 검증합니다.
 
 ```text
 backend/app/
-├── main.py                        # FastAPI 앱 진입점 · lifespan(스토리지 검증, 상태 복구, HTTP 풀 종료) · 정적 SPA 서빙
-├── shared/                        # config · errors · llm_credentials · logging(표준 라이브러리) · http · dependencies
+├── main.py                        # FastAPI 앱 진입점 · lifespan(스토리지 검증, 상태 복구, HTTP 풀 종료) · SPA 서빙
+├── shared/                        # config · errors · fs · diff_types · diff_parser · llm_credentials · sqlite · logging · http · dependencies
 └── domains/
-    ├── sessions/                  # 프로젝트·세션 생명주기, SSE 스트림 소비·영속화, 동기화 Revert 조율, 프로젝트 메모리
-    ├── agent/                     # DeepAgentHarness, ModelFactory, DynamicRunBackend, ShellGuard, Subagents, Checkpoints, Middleware
-    ├── artifacts/                 # 세션 산출물(implementation_plan · task · walkthrough) 스토어 및 Git Diff 청크 매핑
-    └── skills/                    # 내장(builtin/) · 전역 · 워크스페이스 SKILL.md 로더 및 skills.sh 레지스트리 설치기
+    ├── projects/                  # 프로젝트 등록·삭제 연쇄 정리(선택적 ?delete_workspace=true 실제 폴더/NAS 삭제 및 보호 경로 가드), ProjectMemoryStore(/memories/project/AGENTS.md)
+    ├── workspace/                 # WorkspaceInspector(파일 트리, 프리뷰, Git diff, hunk revert, 안전 다운로드), git_cli
+    ├── sessions/                  # SessionService, SQLiteSessionRepository, SessionStreamOrchestrator, /compact·/revert·/steer
+    ├── agent/                     # DeepAgentHarness, ModelFactory, compaction, sandbox_mounts, shell_guard, skill_mount, checkpoints, subagents, middleware/*
+    ├── artifacts/                 # 세션 산출물(implementation_plan · task · walkthrough) ArtifactStore 및 walkthrough_diff 청크 매핑
+    └── skills/                    # 내장(builtin/{codebase-onboarding,verify,grill-me}/SKILL.md) · 전역 · 워크스페이스 SkillStore 및 skills.sh 클라이언트
 ```
 
 ```mermaid
 flowchart TD
-  UI["Web Client (React 19 + Astryx)\nREST · SSE · X-LLM-* Headers"] --> HTTP["Thin FastAPI Routers + shared/http.py"]
-  HTTP --> SESS["sessions\nSessionService · SQLiteSessionRepository · ProjectMemoryStore"]
-  HTTP --> SKILLS["skills\nSkillStore · skills.sh Client · Frontmatter Parser"]
-  HTTP --> ART["artifacts\nArtifactStore · Walkthrough Diff Planner"]
-  SESS --> AGENT["agent\nDeepAgentHarness · ModelFactory · DynamicRunBackend · ShellGuard · TurnCheckpointStore"]
+  UI["Web Client (React 19 + Zustand v5 + Astryx)\nREST · SSE · X-LLM-* + X-LLM-Context-Window"] --> HTTP["Thin FastAPI Routers + shared/http.py"]
+  HTTP --> PROJ["projects\nProjectService · ProjectMemoryStore"]
+  HTTP --> WS["workspace\nWorkspaceInspector · git_cli · /download"]
+  HTTP --> SESS["sessions\nSessionService · SQLiteSessionRepository · StreamOrchestrator"]
+  HTTP --> AGENT_HTTP["agent router\nllm-ping · prompt-preview"]
+  HTTP --> SKILLS["skills\nSkillStore · skills.sh Client · Frontmatter"]
+  HTTP --> ART["artifacts\nArtifactStore · Walkthrough Diff"]
+  SESS --> PROJ
+  SESS --> WS
+  SESS --> ART
+  SESS --> AGENT["agent\nDeepAgentHarness · ModelFactory · compaction\nsandbox_mounts · ShellGuard · TurnCheckpointStore"]
   AGENT --> ART
-  SESS --> SHARED["shared\nconfig · errors · llm_credentials · stdlib logging"]
-  AGENT --> SHARED
-  ART --> SHARED
-  SKILLS --> SHARED
+  PROJ & WS & SESS & AGENT & ART & SKILLS --> SHARED["shared (zero FastAPI imports except shared/http.py)"]
 ```
 
 ### 아키텍처 경계 불변 규칙 (`tests/test_architecture_boundaries.py`)
 
-- **최소 의존성 경계 모듈**: `domains/agent/cjk_guard.py`와 `shared/logging.py`는 Python 표준 라이브러리만 사용하며, `domains/agent/shell_guard.py`는 표준 라이브러리 + `tree-sitter-bash`, `domains/artifacts/walkthrough_diff.py`는 표준 라이브러리 + `unidiff`만 허용합니다.
-- **순수 엔티티**: 각 도메인의 `entities.py`는 표준 라이브러리와 `pydantic`만 허용합니다.
-- **도메인 간 격리**:
-  - `agent` 도메인(`router.py` 제외)은 `sessions`나 `fastapi`/`starlette`를 참조하지 않습니다.
-  - `artifacts` 도메인(`router.py` 제외)은 `sessions`, `agent`, `langgraph`, `deepagents`, `fastapi`를 참조하지 않습니다.
-  - `skills` 도메인(`router.py` 제외)은 다른 비즈니스 도메인에 의존하지 않으며, 내장 스킬은 `domains/skills/builtin/<name>/SKILL.md` 아래에만 둡니다.
-  - 모든 `router.py`는 HTTP 변환만 담당하며 `sqlite3`, `aiosqlite`, `langgraph`, `deepagents`, `subprocess`를 직접 호출하지 않습니다.
-- **표시 상수와 내부 식별자 분리**: 서비스 표기 이름(`APP_NAME`)은 UI·페르소나 상수로만 격리하고, 저장 경로(`.data/sessions.db`), 환경변수(`DATA_DIR`, `SQLITE_JOURNAL_MODE`, `LOG_LEVEL`), `localStorage` 키, 테마(`themes/workbench`)는 모두 역할 기반 이름을 사용합니다.
+- **순수 stdlib / 단일 파서 모듈**: `domains/agent/cjk_guard.py`, `domains/artifacts/walkthrough_diff.py`, `shared/logging.py`는 Python 표준 라이브러리만 허용합니다. `domains/agent/shell_guard.py`는 stdlib + `tree_sitter`/`tree_sitter_bash`, `shared/diff_parser.py`는 stdlib + `unidiff`만 허용합니다.
+- **순수 엔티티 (`entities.py`)**: `projects`, `sessions`, `skills`의 `entities.py`는 stdlib + `pydantic`만, `workspace`와 `artifacts`의 `entities.py`는 stdlib + `pydantic` + `shared.diff_types`만 허용합니다.
+- **Context 격리**:
+  - `projects`, `workspace`, `artifacts`, `skills`의 비라우터 모듈은 형제 도메인 및 `fastapi`/`starlette`를 참조하지 않습니다(`workspace`·`artifacts`는 추가로 `langchain*`/`langgraph`/`deepagents`도 금지).
+  - `domains/agent/*`(단 `router.py` 제외)는 `domains.projects`, `domains.sessions`, `fastapi`/`starlette`를 참조하지 않으며 모든 `*Middleware` 클래스는 `domains/agent/middleware/` 아래에만 위치합니다.
+- **Thin Encapsulated Routers**: 모든 `router.py`에서 `sqlite3`, `aiosqlite`, `deepagents`, `langgraph`, `subprocess` 직접 `import` 및 `.repo` / `.memory_store` / `.registry` 내부 속성 직접 접근을 금지합니다. 엔드포인트는 도메인 Ownership(`/api/agent/llm-ping`, `/api/agent/prompt-preview`, `/api/workspace/download`, `/api/sessions/{id}/compact`)을 따릅니다.
+- **Zero Production Fakes**: `backend/app/` 내부에는 테스트 더블이나 Mock LLM을 절대 두지 않습니다(`tests/fakes/` 전용).
 
 ---
 
-## 2. 에이전트 하네스 · Virtual FS · Subagent (`domains/agent/`)
+## 2. 에이전트 하네스 · Virtual FS · Subagent · 컨텍스트 압축
 
-단일 서버 프로세스에서 여러 프로젝트와 세션이 동시에 실행되더라도 상태가 섞이지 않도록 **컴파일된 LangGraph 인스턴스는 `(모델 설정 해시, 실행 모드)` 키로 LRU 캐시에서 재사용**하고, 실제 실행 경로와 권한 객체(`RunCatalog`)는 요청별 `ContextVar`(`RunContext`)로 바인딩합니다.
+단일 서버 프로세스에서 여러 프로젝트와 세션이 동시에 실행되더라도 상태가 섞이지 않도록 **컴파일된 LangGraph 인스턴스는 `(설정 지문 + 유효 context_window, 실행 모드)` 키로 LRU 캐시에서 재사용**하고, 실행 경로·권한 객체(`RunCatalog`)는 비동기 요청별 `ContextVar`(`RunContext`)로 격리합니다.
 
-- **커넥션 풀 공유 (`model_adapter.py`)**: `ModelFactory`는 프로세스 단위의 단일 `httpx.Client` / `httpx.AsyncClient`(`trust_env=False`, `max_retries=0`) 풀을 공유하고 앱 종료(`lifespan`) 시 `aclose()`로 정리합니다. 오픈소스 추론 서버의 `reasoning_content` 스트리밍 추출과 미지원 파라미터 폴백은 `ReasoningChatOpenAI`에서 처리합니다.
-- **조건부 이력 시딩 (`service.py` · `harness.py`)**: 이미 LangGraph 스레드 체크포인트가 존재하는 세션에서는 매 턴 전체 DB 메시지를 다시 읽지 않고, 신규 스레드나 `Revert` 직후 재초기화된 스레드에만 `prior_messages`를 지연 조회해 주입합니다.
+- **커넥션 풀 공유 & `profile` 주입 (`model_adapter.py`)**: `ModelFactory`는 단일 `httpx.Client` / `httpx.AsyncClient`(`trust_env=False`, `max_retries=0`) 풀을 공유하고 종료 시 `aclose()`로 해제합니다. `build(creds)`는 `ReasoningChatOpenAI`에 **`profile={"max_input_tokens": creds.effective_context_window}`**를 전달해 `deepagents`의 85% 자동 요약/인자 절삭 임계치가 모델 한도에 맞춰 자동 활성화되도록 합니다.
+- **조건부 이력 시딩 & 압축 슬라이스 (`sessions/service.py`)**: 이미 LangGraph 스레드 체크포인트가 있는 세션은 매 턴 DB를 재조회하지 않으며, 신규 스레드·`Revert`·`/compact`로 체크포인트가 초기화된 스레드에만 `_active_context_messages()`(가장 마지막 `compaction` 요약 메시지 이후 구간)를 `prior_messages`로 주입합니다.
+- **수동 요약 압축 (`agent/compaction.py` · `POST /api/sessions/{id}/compact`)**: 사용자가 `/compact [focus]` 또는 컨텍스트 미터의 `Compact` 버튼을 실행하면 활성 대화 이력을 구조화된 4개 섹션 한국어 요약(`세션 목표`, `핵심 결정`, `수정된 파일/산출물`, `검증/다음 단계`)으로 압축하고, `CompactionMetadata`를 `metadata_json`에 영속화한 뒤 `DeepAgentHarness.reset_thread()`로 LangGraph 체크포인트를 깨끗이 초기화합니다.
 
-### Virtual Filesystem 마운트 구조 (`DynamicRunBackend`)
+### Virtual Filesystem 마운트 구조 (`sandbox_mounts.py`)
 
 | 가상 경로 | 실제 연결 대상 | 실행 모드별 권한 |
 | :--- | :--- | :--- |
-| `/` (기본 워크스페이스) | 선택한 로컬 Git 저장소 / 폴더 | `Ask`: 읽기 전용(`FilesystemBackend`) / `Plan`·`Auto`: `DynamicGuardedShellBackend` |
-| `/artifacts/` | `{DATA_DIR}/artifacts/{session_id}/` | 세션 격리 문서(`implementation_plan.md`, `task.md`, `walkthrough.md`), 타깃 저장소 오염 방지 |
-| `/memories/project/` | `{DATA_DIR}/memories/projects/{project_id}/` | 프로젝트별 장기 기억(`AGENTS.md`), `Ask` 및 승인 전 `Plan`에서는 읽기 전용 |
-| `/skills/` | `builtin/` + `{DATA_DIR}/skills/` + 워크스페이스 `.agents/skills/` | 읽기 전용 가상 병합(`SkillFiles`) |
+| `/` (기본 워크스페이스) | 선택한 로컬 Git 저장소 / 폴더 | `Ask`: 읽기 전용(`VirtualWorkspaceRouter`) / `Plan`·`Auto`: `GuardedLocalShellSandbox` |
+| `/artifacts/` | `{DATA_DIR}/artifacts/{session_id}/` | 세션 격리 문서(`implementation_plan.md`, `task.md`, `walkthrough.md`) |
+| `/memories/project/` | `{DATA_DIR}/memories/projects/{project_id}/` | 프로젝트 장기 기억(`AGENTS.md`), `Ask` 및 승인 전 `Plan`은 읽기 전용 |
+| `/skills/` | `builtin/` + `{DATA_DIR}/skills/` + 워크스페이스 `.agents/skills/` | 읽기 전용 가상 병합(`SkillMount` / `skill_mount.py`) |
 
-### 코어 도구 및 읽기 전용 Subagent
+### 코어 도구 · Built-in 스킬 · 읽기 전용 Subagent
 
-- **코어 도구 구성**: `deepagents` 기본 파일·셸·위임 도구(`ls`, `glob`, `grep`, `read_file`, `write_file`, `edit_file`, `execute`, `task`)와 직접 구현한 구조화 질문 도구(`ask_user`)로 고정하고, 세부 절차 지식은 `/skills/<name>/SKILL.md` 문서로 분리합니다.
-- **Subagent 문맥 격리 (`subagents.py` · `harness.py`)**: 대량 코드 탐색(`explorer`)과 변경분 검토(`reviewer`)는 부모 대화 이력과 분리된 독립 `sub_messages` 루프에서 실행되며 `ReadOnlyToolGuardMiddleware`로 쓰기·셸 도구가 원천 차단됩니다. 실행 중 발생하는 하위 도구 이벤트는 스트리밍 메타데이터(`lc_subagent_tool_call_id`, `lc_agent_name`)를 파싱해 부모 `task` 호출의 `parent_id`로 매핑합니다.
+- **코어 도구 및 Progressive Disclosure**: `deepagents` 코어 8종(`ls`, `glob`, `grep`, `read_file`, `write_file`, `edit_file`, `execute`, `task`) + `ask_user` 1종으로 고정하고, 내장 절차(`codebase-onboarding`, `verify`, `grill-me`)는 `domains/skills/builtin/<name>/SKILL.md`로 지연 로드합니다.
+- **Subagent 격리 (`subagents.py`)**: `explorer`와 `reviewer`는 빈 `sub_messages` 루프와 `ReadOnlyToolGuardMiddleware`로 격리 실행되며 `lc_subagent_tool_call_id`로 부모 `task`와 연결됩니다.
 
 ---
 
 ## 3. Middleware Pipeline (`domains/agent/middleware/`)
 
-모델 호출과 도구 실행은 `DeepAgentHarness`에 등록된 아래 미들웨어 체인을 순서대로 통과합니다.
-
-1. **`TodoListMiddleware`** *(LangChain 제공)* — `write_todos` 작업 체크리스트 상태 관리
-2. **`SteeringQueueMiddleware`** *(직접 구현, `steering.py`)* — 실행 중 `POST /api/sessions/{id}/steer`로 적재된 사용자 개입 메시지를 다음 모델 호출 직전(`abefore_model`)에 주입
-3. **`RunPromptMiddleware`** *(직접 구현, `run_prompt.py`)* — Prompt Prefix Cache 적중률을 유지하도록 정적 기본 지침 → 모드 정책 → 프로젝트 메모리 → 세션 경로 순으로 시스템 프롬프트 조립
-4. **`DynamicMemoryMiddleware`** *(확장 구현, `memory.py`)* — 매 턴 시작 시 루트 `/AGENTS.md`와 프로젝트 메모리 `/memories/project/AGENTS.md`를 디스크에서 재로드
-5. **`SubdirAgentsReadMiddleware`** *(직접 구현, `subdir_agents.py`)* — 하위 디렉터리 파일을 처음 읽을 때 상위 경로의 로컬 `AGENTS.md` 규칙을 `ToolMessage`에 지연 주입
-6. **`LanguageGuardMiddleware`** *(직접 구현, `language_guard.py`)* — 다국어 프리트레이닝 모델의 비허용 중국어 한자(`CJK Han`) 누출 및 잘못된 `\uXXXX` `grep`/`sed` 정규식을 도구 실행 전에 차단하고 이전 턴 응답 이력을 정화해 연쇄 오염 방지
-7. **`ToolErrorMiddleware`** *(직접 구현, `tool_errors.py`)* — 일반 도구 실행 오류는 모델 자가 교정용 `ToolMessage`로 감싸 반환하되, LangGraph `GraphBubbleUp`(`interrupt`)과 `CancelledError`는 삼키지 않고 즉시 전파
-8. **`ModelRetryMiddleware`** *(직접 구현, `model_retries.py`)* — 일시적 네트워크·엔드포인트 오류 지수 백오프 재시도
-9. **`GitEvidenceMiddleware`** *(직접 구현, `git_evidence.py`)* — 턴 시작 전 베이스라인 파일 스냅샷(`TurnCheckpointStore`) 캡처 및 수정 직후 단일 프로세스(`git status --porcelain=v2 --branch -z`)로 Git 변경분 갱신
-10. **`VerificationLoopMiddleware`** *(직접 구현, `verification.py`)* — 코드 수정 대비 검증 명령(`pytest`, `ruff`, `npm test` 등) 종료 코드 추적, 연속 3회 실패 시 Three-Strike 중단 가이드 주입, 수정 재발생 시 기존 통과 스탬프 무효화
-11. **`ArtifactWorkflowMiddleware`** *(직접 구현, `workflow.py`)* — 승인 전 `Plan` 모드의 수정·셸 차단, 검증 기준 파일(`ShellGuard.is_verifier_rule_path`) 자기수정 승인 게이트, `plan_review` · `shell_approval` HITL 인터럽트 조율
-
----
-
-## 4. 스토리지 · 동시성 · 동기화 Revert
-
-### 런타임 스토리지 및 동시성 보호
-
-- **데이터 경로 및 저널 모드 (`DATA_DIR` · `SQLITE_JOURNAL_MODE`)**: 기본값은 로컬 `.data` + `WAL`이며, 공유 네트워크 볼륨 환경에서는 절대 경로와 `DELETE` 모드를 환경변수로 지정할 수 있습니다. 서버 기동 시 `verify_storage_writable()`로 쓰기 가능 여부를 선검증해 실패 시 즉시 기동을 중단하고, `recover_interrupted_runs()`로 비정상 종료된 `running` 세션을 `idle`로 복구합니다.
-- **동일 세션 중복 실행 차단 및 실행 중 방향 전환 (`sessions/router.py` · `service.py`)**: SSE 스트림(`EventSourceResponse`)을 열기 전 라우터 `Depends` 단계에서 이미 실행 중인 세션의 중복 스트림 요청은 `409 SESSION_RUNNING`으로 거절하며, 실행 도중 방향 수정은 `POST /api/sessions/{id}/steer`(`202 Accepted`) 인박스를 통해 스냅샷 세그먼트를 분할하며 안전하게 주입합니다.
-- **무저장 자격증명 보안 (`shared/llm_credentials.py` · `shared/logging.py`)**: LLM URL과 API 키는 매 요청 `X-LLM-*` 헤더로만 입력받으며 DB·체크포인트·캐시 키(SHA-256 해시 접두사만 사용)에 평문을 남기지 않습니다. 모든 로그는 `SecretRedactionFilter`를 통과합니다.
-
-### 파일 · DB · 체크포인터 동기화 Revert (`POST /api/sessions/{id}/revert`)
-
-특정 턴을 되돌릴 때 워크스페이스 파일과 LLM 기억이 어긋나지 않도록 세 저장소를 함께 되감습니다.
-
-1. **파일시스템 복원 (`TurnCheckpointStore`, `domains/agent/checkpoints.py`)**: SHA-256 Content-Addressed 블롭 스토어와 턴 매니페스트를 역순으로 적용해 수정·삭제된 파일을 복원하고 신규 파일과 빈 디렉터리를 정리합니다. 스캔 시 `(mtime_ns, ctime_ns, size, ino)` 메타데이터와 2초 안전 창을 함께 검사해 Racy-Git 누락 없이 불필요한 재해싱을 건너뛰며, 실행 도중 스트림이 중단(`Abort`)되더라도 `asyncio.shield` 블록에서 `finalize_pending_capture`로 직전 변경 매니페스트를 회수합니다.
-2. **대화 DB 절삭 (`SQLiteSessionRepository`, `domains/sessions/repository.py`)**: 대상 턴부터 이후 메시지를 삭제하고 원래 입력했던 프롬프트를 반환해 입력창에 복원합니다.
-3. **LLM 기억 재동기화 (`DeepAgentHarness`, `domains/agent/harness.py`)**: 기존 LangGraph 스레드 체크포인트를 삭제(`reset_thread`)하고, 다음 턴 시작 시 남은 이전 대화(`prior_messages`)만 재주입해 모델이 이미 되돌려진 코드를 전제로 추론하는 환각을 차단합니다.
+1. **`TodoListMiddleware`** *(LangChain)* — `write_todos` 작업 체크리스트 관리
+2. **`deepagents` 기본 stack** — `FilesystemMiddleware`(대형 출력 오프로드), `SubAgentMiddleware`, `create_summarization_middleware(model, backend)` (모델 `profile["max_input_tokens"]`의 **85% 도달 시 10% 최근 이력 보존 + 과거 `write_file`/`edit_file` 인자 선행 절삭 + `/conversation_history/{session_id}.md` 백업 오프로드**), `PatchToolCallsMiddleware`, `PromptCachingMiddleware`
+3. **`SteeringQueueMiddleware`** *(`steering_queue.py`)* — 실행 중 `POST /api/sessions/{id}/steer` 인박스 지시를 `abefore_model`에서 주입
+4. **`RunPromptMiddleware`** *(`run_prompt.py`)* — Prompt Prefix Cache 순서를 지켜 정적 지침 → 모드 정책 → 워크스페이스/세션 경로 순 조립
+5. **`DynamicMemoryMiddleware`** *(`run_prompt.py`)* — 매 턴 루트 `/AGENTS.md` 및 `/memories/project/AGENTS.md` 디스크 재로드
+6. **`SubdirAgentsReadMiddleware`** *(`subdir_agents.py`)* — 하위 폴더 파일 첫 열람 시 로컬 `AGENTS.md` 지연 주입
+7. **`LanguageGuardMiddleware`** *(`language_guard.py`)* — 비허용 CJK 한자 출력·잘못된 `\uXXXX` `grep`/`sed` 차단 및 이전 이력 정화
+8. **`ToolErrorMiddleware`** *(`tool_errors.py`)* — 일반 도구 오류를 `ToolMessage`로 변환하되 `(GraphBubbleUp, NodeCancelledError, asyncio.CancelledError)` 즉시 전파
+9. **`ModelRetryMiddleware`** *(`model_retries.py`)* — 일시적 HTTP/엔드포인트 오류 백오프 재시도
+10. **`GitEvidenceMiddleware`** *(`git_evidence.py`)* — 턴 스냅샷 및 `git status --porcelain=v2` diff 추적
+11. **`VerificationLoopMiddleware`** *(`verification.py`)* — 검증 명령 종료 코드 추적 및 3-Strike 중단 가이드
+12. **`ArtifactWorkflowMiddleware`** *(`artifact_workflow.py`)* — `Plan` 승인 게이트, 검증 기준 파일(`ShellGuard.is_verifier_rule_path`) 보호, HITL 인터럽트 조율
 
 ---
 
-## 5. 프론트엔드 연동 원칙 (`frontend/`)
+## 4. 스토리지 · 동시성 · 보안 · 동기화 Revert
 
-- **원본 보존 + 순수 파생 뷰**: 백엔드 SSE 스트림과 메시지 배열 원본은 변형 없이 유지하고, 렌더링 직전 순수 셀렉터 함수(`toolCallGroups.ts`, `sessionTrace.ts`, `agenttrailGraph.ts`)로만 연속 탐색 묶음(`ExplorationGroup`), 서브에이전트 실행 카드(`SubagentGroupView`), 실시간 파이프라인 스테이지(`AgentTrailView`), 되돌리기 영향 요약을 파생합니다.
-- **실시간 파이프라인 관측성(`Trail` 뷰 & Inspector)**: 상단 `Chat | Trail` 전환을 통해 4단계 실행 파이프라인(`AgentTrail` 레이아웃 엔진 + `ReasoningChatOpenAI` 토큰·지연시간 텔레메트리)을 실시간 캔버스로 시각화하며, 노드·태스크 클릭 시 조립된 시스템 프롬프트(`GET /api/workspace/prompt-preview`), `<think>` 추론 전문, 가드레일 차단 및 스트림 오류 원인을 `TrailInspectorPanel`(시크릿 자동 마스킹 적용)에서 즉시 확인할 수 있습니다.
-- **Astryx 컴포넌트 기반 구성**: 커스텀 CSS 파일이나 인라인 스타일 없이 `@astryxdesign/core` 프리미티브와 워크벤치 테마(`frontend/themes/workbench`) 조합만으로 UI를 구성합니다.
+- **데이터 경로 & 저널 모드 (`DATA_DIR`, `SQLITE_JOURNAL_MODE`)**: 로컬 `.data` + `WAL` 기본값, NAS 환경 `DELETE` 지원. 기동 시 `verify_storage_writable()` 및 `recover_interrupted_runs()` 수행.
+- **동시 실행 차단 및 안전 파일/폴더 작업**: 동일 세션 중복 SSE는 `409 SESSION_RUNNING`으로 차단합니다. 파일 다운로드는 `GET /api/workspace/download`가 `fs.resolve_confined(..., reject_root=True)` + `is_file()` 검증 후 `Content-Disposition: attachment` 및 `X-Content-Type-Options: nosniff`로 응답하며, 프로젝트 삭제(`DELETE /api/projects/{id}?delete_workspace=true`)는 기본 DB·메모리 삭제 외에도 사용자 명시 동의 시 루트·시스템·홈·`DATA_DIR`·기본 워크스페이스·심볼릭 링크·다른 등록 프로젝트 포함 상위 폴더를 차단한 뒤 실제 워크스페이스/NAS 디렉터리까지 안전하게 제거합니다(`.git` 읽기 전용 파일 권한 해제 및 NAS 일시 잠금 재시도 포함).
+- **Zero-Persistence 자격증명 보안 (`shared/llm_credentials.py`)**: `X-LLM-Base-Url`, `X-LLM-Model`, `X-LLM-Api-Key`, `X-LLM-Enable-Thinking`, `X-LLM-Context-Window`를 요청 단위로만 파싱하고 DB·로그(`SecretRedactionFilter`)·체크포인트에 평문을 남기지 않습니다.
+- **동기화 Revert (`POST /api/sessions/{id}/revert`)**: `TurnCheckpointStore` SHA-256 역순 파일 복원 + `SQLiteSessionRepository` 메시지 절삭 + `DeepAgentHarness.reset_thread()` 및 `prior_messages` 재동기화를 하나로 묶어 처리합니다.
+
+---
+
+## 5. 프론트엔드 레이어링 (`Bulletproof React v2 + Zustand v5 + Astryx`)
+
+프론트엔드는 백엔드 6개 Bounded Context를 그대로 미러링하며 `frontend/src/__tests__/architectureBoundaries.test.ts`에서 TypeScript AST로 레이어 방향, barrel import, 비테스트 모듈 `< 400` LOC, JSX 순수성, 레거시 엔드포인트 금지를 강제합니다.
+
+```text
+frontend/src/
+├── shared/       # http.ts · settings.ts (X-LLM-Context-Window) · download.ts · markdown/ · ui/ (app/features 참조 금지)
+├── features/     # {projects, workspace, sessions, agent, artifacts, skills}/ (형제 간 @/features/<name> barrel만 허용)
+└── app/          # stores/workbenchUiStore.ts · orchestration/{workbenchActions,sessionLifecycle,streamCoordinator,queueActions}.ts · shell/WorkspaceShell.tsx
+```
+
+- **컨텍스트 점유율 및 슬래시 커맨드 (`features/sessions/`)**:
+  - `ContextUsageMeter.tsx` (`contextUsage.ts`): 마지막 **루트 모델 스텝**(서브에이전트 제외)의 `input_tokens + output_tokens` 실측값과 압축 경계 이후 추정치를 조합해 컴포저 하단 `Context X%` + `Popover`(`ProgressBar` 및 `Compact (/compact)`)로 표시합니다.
+  - `SlashCommandMenu.tsx` (`slashCommands.ts`): 입력창에서 `/` 입력 시 `/compact [focus]`, `/plan [요청]`, `/grill-me [주제]` 및 설치된 스킬 목록을 키보드(`↑↓`, `Tab`, `Enter`, `Esc`, IME 안전)와 마우스로 선택·실행합니다.
+  - `QueuedMessagesDrawer.tsx`: `Composer` 폭(`ResizeObserver`)을 실측해 `maxWidth`를 제한하고 `< 460px`에서는 버튼(`Steer`, `Edit`, `Remove`)을 두 번째 행으로 자동 줄바꿈해 좁은 화면 잘림을 방지합니다.
+- **관측성 (`Chat | Trail`) & 인스펙터**: 상단 `Chat | Trail` 스위처를 통해 4단계 `AgentTrail` DAG 및 노드 입출력/프롬프트 프리뷰(`/api/agent/prompt-preview`)를 확인하고, 우측 드로어(`Files`, `Diff`, `Artifacts`)에서 파일 프리뷰·우클릭 다운로드·아티팩트 저장을 수행합니다.

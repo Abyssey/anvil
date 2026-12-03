@@ -4,7 +4,10 @@ import type { Project, ProjectMemory } from "./types";
 export const projectsApi = {
   listProjects: (): Promise<Project[]> => fetchJson("/api/projects"),
   createProject: (path: string): Promise<Project> => postJson("/api/projects", { path }),
-  deleteProject: (projectId: string): Promise<void> => del(`/api/projects/${enc(projectId)}`),
+  deleteProject: (projectId: string, options?: { deleteWorkspace?: boolean }): Promise<void> =>
+    del(
+      `/api/projects/${enc(projectId)}${options?.deleteWorkspace ? "?delete_workspace=true" : ""}`,
+    ),
   getProjectMemory: (projectId: string): Promise<ProjectMemory> =>
     fetchJson(`/api/projects/${enc(projectId)}/memory`),
   updateProjectMemory: (projectId: string, content: string): Promise<ProjectMemory> =>

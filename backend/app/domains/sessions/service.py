@@ -32,6 +32,23 @@ _Q_DEC, _A_DEC = frozenset({"answer", "skip"}), frozenset({"approve", "revise", 
 _QA_PFX = ("Q. ", "1. Q. ", "질문 건너뜀")
 
 
+def _active_context_messages(msgs: list[e.ChatMessage]) -> list[e.ChatMessage]:
+    for idx in range(len(msgs) - 1, -1, -1):
+        if msgs[idx].compaction is not None:
+            return msgs[idx:]
+    return msgs
+
+
+def _latest_root_step_tokens(msgs: list[e.ChatMessage]) -> int | None:
+    for m in reversed(msgs):
+        if m.trace is None:
+            continue
+        for st in reversed(m.trace.steps):
+            if st.subagent is None and st.input_tokens > 0:
+                return st.input_tokens + st.output_tokens
+    return None
+
+
 def _uid() -> str:
     return uuid.uuid4().hex[:12]
 
@@ -195,6 +212,48 @@ class SessionService:
                 reverted_files=rev, rewound_user_prompt=rewound,
             )
 
+    async def compact_session(
+        self, session_id: str, *, creds: LLMCredentials, focus: str | None = None
+    ) -> e.CompactSessionResult:
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            s = await self._repo.get_session(session_id)
+            if s.status == e.SessionStatus.RUNNING or s.id in self._active_runs:
+                raise err.DomainError("Cannot compact while streaming.", 409, "SESSION_RUNNING")
+            if s.pending_interrupt is not None:
+                raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
+            all_msgs = await self._repo.list_messages(session_id)
+            active = _active_context_messages(all_msgs)
+            if not any(m.compaction is None and m.content.strip() for m in active):
+                raise err.DomainError(
+                    "No conversation history to compact yet.", 400, "NOTHING_TO_COMPACT"
+                )
+            transcript = [(m.role, m.content) for m in active if m.content.strip()]
+            before_hint = _latest_root_step_tokens(active) or (
+                active[0].compaction.after_tokens if active and active[0].compaction else None
+            )
+            outcome = await self._harness.compact_session(
+                session_id=s.id, creds=creds, transcript=transcript,
+                focus=focus, before_tokens_hint=before_hint,
+            )
+            meta = e.CompactionMetadata(
+                before_tokens=outcome.before_tokens, after_tokens=outcome.after_tokens,
+                compacted_messages=outcome.compacted_messages, focus=outcome.focus,
+            )
+            summary_msg = await self._append_msg(
+                s.id, "assistant", outcome.summary, compaction=meta,
+            )
+            upd = await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
+            logger.info("session.compacted", extra={
+                "event": "session.compacted", "session_id": s.id,
+                "before_tokens": outcome.before_tokens, "after_tokens": outcome.after_tokens,
+                "compacted_messages": outcome.compacted_messages,
+            })
+            return e.CompactSessionResult(
+                session=upd, summary_message=summary_msg, before_tokens=outcome.before_tokens,
+                after_tokens=outcome.after_tokens, compacted_messages=outcome.compacted_messages,
+                focus=outcome.focus,
+            )
+
     async def validate_stream_start(self, session_id: str) -> e.Session:
         s = await self._repo.get_session(session_id)
         self._guard_idle(s.id)
@@ -251,8 +310,18 @@ class SessionService:
     ) -> AsyncIterator[e.StreamEvent]:
         async def _prep(s: e.Session) -> tuple[e.Session, AsyncIterator[HarnessEvent]]:
             seeded = await self._harness.has_thread_checkpoint(s.id)
-            msgs = [] if seeded else await self._repo.list_messages(s.id)
-            prior = [(m.role, m.content) for m in msgs]
+            msgs = [] if seeded else _active_context_messages(await self._repo.list_messages(s.id))
+            prior = [
+                (
+                    "assistant" if m.compaction is not None else m.role,
+                    (
+                        f"[이전 대화 압축 요약]\n{m.content}"
+                        if m.compaction is not None
+                        else m.content
+                    ),
+                )
+                for m in msgs
+            ]
             act, txt = mode or s.mode, content.strip()
             title = txt.splitlines()[0][:60] if s.title == "New Session" and txt else s.title
             upd = await self._patch(

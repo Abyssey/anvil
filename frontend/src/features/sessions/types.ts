@@ -33,6 +33,13 @@ export interface TurnTrace {
   steps: ModelStepMetric[];
 }
 
+export interface CompactionMetadata {
+  before_tokens: number;
+  after_tokens: number;
+  compacted_messages: number;
+  focus?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
@@ -44,7 +51,17 @@ export interface ChatMessage {
   changed_files?: string[];
   verification_stamp?: VerificationStamp | null;
   trace?: TurnTrace | null;
+  compaction?: CompactionMetadata | null;
   created_at: string;
+}
+
+export interface CompactSessionResponse {
+  session: Session;
+  summary_message: ChatMessage;
+  before_tokens: number;
+  after_tokens: number;
+  compacted_messages: number;
+  focus?: string | null;
 }
 
 export interface QuestionOption {

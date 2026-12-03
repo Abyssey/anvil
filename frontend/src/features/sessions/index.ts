@@ -1,11 +1,30 @@
 export { sessionsApi } from "./api";
 export { Composer, type ComposerProps } from "./components/Composer";
+export { ContextUsageMeter, type ContextUsageMeterProps } from "./components/ContextUsageMeter";
 export { ExplorationGroupView, toChatToolCallItem } from "./components/ExplorationGroupView";
 export { MessageStream, type MessageStreamProps } from "./components/MessageStream";
+export { QueuedMessagesDrawer, type QueuedMessagesDrawerProps } from "./components/QueuedMessagesDrawer";
 export { ShellApprovalCard, type ShellApprovalCardProps } from "./components/ShellApprovalCard";
+export { SlashCommandMenu, type SlashCommandMenuProps } from "./components/SlashCommandMenu";
 export { SubagentGroupView } from "./components/SubagentCardView";
 export { UserQuestionCard, type UserQuestionCardProps } from "./components/UserQuestionCard";
 export { useSessionsStore, type RewoundDraft, type SessionsStoreState } from "./store";
+export {
+  computeContextUsage,
+  estimateTextTokens,
+  formatCompactTokenCount,
+  type ContextUsageSnapshot,
+} from "./contextUsage";
+export {
+  BUILT_IN_SLASH_COMMANDS,
+  buildSlashCommandList,
+  filterSlashCommands,
+  getSlashQuery,
+  GRILL_ME_DEFAULT_PROMPT,
+  parseSlashCommandInvocation,
+  type ParsedSlashCommand,
+  type SlashCommandItem,
+} from "./slashCommands";
 export {
   applyStreamEvent,
   createInitialStreamingState,
@@ -39,6 +58,8 @@ export {
 } from "./toolCallGroups";
 export type {
   ChatMessage,
+  CompactionMetadata,
+  CompactSessionResponse,
   MessagePageResponse,
   ModelStepMetric,
   PendingInterrupt,

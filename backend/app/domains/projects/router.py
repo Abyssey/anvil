@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, status
+from fastapi import APIRouter, Body, Query, status
 
 from backend.app.domains.projects import entities as e
 from backend.app.shared.dependencies import ProjectServiceDep
@@ -25,8 +25,12 @@ async def create_project(
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_project(project_id: str, svc: ProjectServiceDep) -> None:
-    await svc.delete_project(project_id)
+async def delete_project(
+    project_id: str,
+    svc: ProjectServiceDep,
+    delete_workspace: Annotated[bool, Query()] = False,
+) -> None:
+    await svc.delete_project(project_id, delete_workspace=delete_workspace)
 
 
 @router.get("/{project_id}/memory")

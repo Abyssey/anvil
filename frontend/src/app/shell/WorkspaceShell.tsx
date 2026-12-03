@@ -6,18 +6,18 @@ import {
 } from "@astryxdesign/core";
 import { MoonIcon, SunIcon } from "@heroicons/react/24/outline";
 import { useColorMode } from "@/shared/colorMode";
-import { isLLMConfigured } from "@/shared/settings";
+import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
 import { ConfirmAlert, PlanReviewBanner, smIcon, useMediaQuery } from "@/shared/ui";
 import { AgentTrailView, summarizeToolTarget, useAgentStore } from "@/features/agent";
 import { useArtifactsStore } from "@/features/artifacts";
-import { type Project, projectsApi, useProjectsStore } from "@/features/projects";
+import { DeleteProjectDialog, type Project, projectsApi, useProjectsStore } from "@/features/projects";
 import { Composer, MessageStream, type Session, ShellApprovalCard, useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore } from "@/features/workspace";
 import {
-  createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk, loadOlderMessages,
-  removeProject, removeQueuedMessage, removeSession, resumeInterrupt, revertFromMessage,
-  selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
+  compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
+  loadOlderMessages, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
+  revertFromMessage, selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
   steerMessage, steerQueuedMessage, stopStream,
 } from "@/app/orchestration/workbenchActions";
 import { type RightDrawerTab, useWorkbenchUiStore, type WorkspaceView } from "@/app/stores/workbenchUiStore";
@@ -25,7 +25,6 @@ import { DRAWER_TITLES, RightInspectorDrawer } from "./RightInspectorDrawer";
 import { sessionsForProject, SidebarNav } from "./SidebarNav";
 
 type DrawerKey = Exclude<RightDrawerTab, null>;
-type PendingConfirm = { kind: "session"; session: Session } | { kind: "project"; project: Project };
 const EMPTY_STRINGS: string[] = [];
 
 export function WorkspaceShell() {
@@ -54,27 +53,35 @@ export function WorkspaceShell() {
   const { effectiveDark, toggleColorMode } = useColorMode();
   const isCompactShell = useMediaQuery("(max-width: 767px)");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [pendingSessionDelete, setPendingSessionDelete] = useState<Session | null>(null);
+  const [pendingProjectDelete, setPendingProjectDelete] = useState<Project | null>(null);
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
 
   useEffect(() => { if (!isCompactShell) setMobileSidebarOpen(false); }, [isCompactShell]);
 
-  const handleConfirmDelete = async () => {
-    if (!pendingConfirm || isConfirmBusy) return;
+  const handleConfirmSessionDelete = async () => {
+    if (!pendingSessionDelete || isConfirmBusy) return;
     setIsConfirmBusy(true);
-    try {
-      if (pendingConfirm.kind === "session") await removeSession(pendingConfirm.session.id);
-      else await removeProject(pendingConfirm.project.id);
-    } catch { /* Surfaced via sessions streamError */ } finally { setPendingConfirm(null); setIsConfirmBusy(false); }
+    try { await removeSession(pendingSessionDelete.id); }
+    catch { /* Surfaced via sessions streamError */ }
+    finally { setPendingSessionDelete(null); setIsConfirmBusy(false); }
   };
 
   const sidebarResizable = useResizable({ defaultSize: 280, minSize: 220, maxSize: 520, autoSaveId: "layout.sidebar.width" });
-  const splitResizable = useResizable({ defaultSize: 540, minSize: 360, maxSize: 940, autoSaveId: "layout.split.chat_width" });
   const drawerResizable = useResizable({ defaultSize: 460, minSize: 340, maxSize: 720, autoSaveId: "layout.drawer.width" });
 
   const dirtyCount = diff?.files.length ?? 0;
-  const artifactCount = artifacts.artifacts.length;
-  const toggleDrawer = (tab: DrawerKey) => ui.setRightDrawerTab(ui.rightDrawerTab === tab ? null : tab);
+  const hasWalkthroughPlan = Boolean(
+    !artifacts.artifacts.some((a) => a.kind === "walkthrough") &&
+      (artifacts.walkthrough_plan?.chunks.length || artifacts.walkthrough_plan?.other_files.length),
+  );
+  const artifactCount = artifacts.artifacts.length + (hasWalkthroughPlan ? 1 : 0);
+  const toggleDrawer = (tab: DrawerKey) => {
+    const next = ui.rightDrawerTab === tab ? null : tab;
+    ui.setRightDrawerTab(next);
+    if (next === "diff") void useWorkspaceStore.getState().refreshDiff();
+    if (next === "artifacts") void useArtifactsStore.getState().refreshArtifacts(activeSession?.id);
+  };
   const configured = isLLMConfigured(settings);
   const themeLabel = effectiveDark ? "Switch to light mode" : "Switch to dark mode";
   const ThemeIcon = effectiveDark ? SunIcon : MoonIcon;
@@ -104,41 +111,33 @@ export function WorkspaceShell() {
       onCloseMobileNav={() => setMobileSidebarOpen(false)} onOpenAddProject={ui.openAddProject}
       onCreateSession={(pid) => void createNewSession(pid)} onSelectSession={(sid) => void selectSession(sid)}
       onSelectProject={(pid) => void selectProject(pid)}
-      onRequestDeleteSession={(session) => setPendingConfirm({ kind: "session", session })}
-      onRequestDeleteProject={(project) => setPendingConfirm({ kind: "project", project })}
+      onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
+      onRequestDeleteProject={(project) => setPendingProjectDelete(project)}
       onOpenSkills={ui.openSkills} onOpenMemory={ui.openMemory} onOpenSettings={ui.openSettings} onToggleColorMode={toggleColorMode}
     />
   );
 
-  const rawView: WorkspaceView = ui.workspaceView ?? "chat";
-  const workspaceView: WorkspaceView = isCompactShell && rawView === "split" ? "chat" : rawView;
+  const workspaceView: WorkspaceView = ui.workspaceView ?? "chat";
   const activeTitle = activeSession?.title ?? "New Session";
   const titleText = <Text type="label" weight="semibold" maxLines={1}>{activeTitle}</Text>;
   const pendingInterrupt = activeSession?.pending_interrupt;
   const openArtifactsPlan = () => { setActiveArtifactTab("implementation_plan"); ui.setRightDrawerTab("artifacts"); };
 
   const confirmCopy = (() => {
-    if (!pendingConfirm) return { title: "", description: "", actionLabel: "Delete" };
-    if (pendingConfirm.kind === "session") {
-      const s = pendingConfirm.session;
-      const running = s.status === "running" || (activeSession?.id === s.id && isStreaming);
-      return {
-        title: `Delete session "${s.title}"?`,
-        description: running ? "This session is currently running. Deleting it will stop the active run and permanently remove its conversation history, artifacts, and turn snapshots." : "This permanently deletes the conversation history, artifacts, and turn snapshots for this session.",
-        actionLabel: "Delete Session",
-      };
-    }
-    const p = pendingConfirm.project;
-    const n = sessionsForProject(sessions, p).length;
+    if (!pendingSessionDelete) return { title: "", description: "", actionLabel: "Delete Session" };
+    const running = pendingSessionDelete.status === "running" || (activeSession?.id === pendingSessionDelete.id && isStreaming);
     return {
-      title: `Remove project "${p.name}"?`,
-      description: `This removes "${p.name}" along with ${n} ${n === 1 ? "session" : "sessions"} and its project memory. Local files on disk (${p.path}) will not be deleted.`,
-      actionLabel: "Remove Project",
+      title: `Delete session "${pendingSessionDelete.title}"?`,
+      description: running ? "This session is currently running. Deleting it will stop the active run and permanently remove its conversation history, artifacts, and turn snapshots." : "This permanently deletes the conversation history, artifacts, and turn snapshots for this session.",
+      actionLabel: "Delete Session",
     };
   })();
 
   const composerProps = {
-    pinnedSkills, onUnpinSkill: unpinSkill, onSetMode: setMode, onSendMessage: (c: string) => sendMessage(c),
+    pinnedSkills, availableSkills: installedSkills,
+    contextWindowLimit: resolveContextWindow(settings),
+    onUnpinSkill: unpinSkill, onSetMode: setMode, onSendMessage: sendMessage,
+    onCompactSession: compactSession,
     onEnqueueMessage: enqueueMessage, onSteerMessage: (c: string) => steerMessage(c),
     onSteerQueuedMessage: steerQueuedMessage, onSendQueuedMessageNow: sendQueuedMessageNow,
     onEditQueuedMessage: editQueuedMessage, onRemoveQueuedMessage: removeQueuedMessage,
@@ -153,16 +152,16 @@ export function WorkspaceShell() {
     />
   );
 
-  const renderTrail = (embeddedInSplit: boolean) => (
+  const renderTrail = () => (
     <AgentTrailView
-      embeddedInSplit={embeddedInSplit} workspacePath={workspacePath} workspaceInfo={workspaceInfo}
+      workspacePath={workspacePath} workspaceInfo={workspaceInfo}
       activeProjectId={activeProjectId} activeSession={activeSession} messages={messages}
       turnDurationsMs={turnDurationsMs} streamingAssistant={streamingAssistant} isStreaming={isStreaming}
       mode={mode} streamError={streamError} isRightDrawerOpen={ui.rightDrawerTab !== null}
       trailFocusNode={ui.trailFocusNode} pinnedSkills={pinnedSkills} installedSkills={installedSkills}
       fetchProjectMemory={(pid) => projectsApi.getProjectMemory(pid)}
       onCloseRightDrawer={() => ui.setRightDrawerTab(null)} onJumpToDiff={(fp) => void jumpToDiffHunk(fp)}
-      footerContent={embeddedInSplit ? undefined : (
+      footerContent={
         <VStack gap={2} width="100%">
           {pendingInterrupt?.kind === "plan_review" && ui.rightDrawerTab !== "artifacts" && (
             <PlanReviewBanner
@@ -174,7 +173,7 @@ export function WorkspaceShell() {
           <ShellApprovalCard workspacePath={workspacePath} onResumeInterrupt={(d) => resumeInterrupt(d)} />
           <Composer {...composerProps} />
         </VStack>
-      )}
+      }
     />
   );
 
@@ -236,7 +235,6 @@ export function WorkspaceShell() {
                           )}
                           <SegmentedControl label="Workspace view" size="sm" value={workspaceView} onChange={(val) => ui.setWorkspaceView(val as WorkspaceView)}>
                             <SegmentedControlItem value="chat" label="Chat" />
-                            <SegmentedControlItem value="split" label="Split" />
                             <SegmentedControlItem value="trail" label="Trail" />
                           </SegmentedControl>
                           <ButtonGroup label="Right inspector panels" size="sm">
@@ -256,22 +254,9 @@ export function WorkspaceShell() {
               }
               content={
                 <LayoutContent padding={0} isScrollable={false}>
-                  {workspaceView === "split" ? (
-                    <Layout
-                      height="fill" padding={0}
-                      start={
-                        <>
-                          <LayoutPanel resizable={splitResizable} padding={0} isScrollable={false} label="Chat split pane">
-                            <VStack width="100%" height="100%" minHeight={0}>{renderMessageStream()}</VStack>
-                          </LayoutPanel>
-                          <ResizeHandle resizable={splitResizable} direction="horizontal" hasDivider isAlwaysVisible label="Resize chat and trail split" />
-                        </>
-                      }
-                      content={<LayoutContent padding={0} isScrollable={false}><VStack width="100%" height="100%" minHeight={0}>{renderTrail(true)}</VStack></LayoutContent>}
-                    />
-                  ) : (
-                    <VStack width="100%" height="100%" minHeight={0}>{workspaceView === "trail" ? renderTrail(false) : renderMessageStream()}</VStack>
-                  )}
+                  <VStack width="100%" height="100%" minHeight={0}>
+                    {workspaceView === "trail" ? renderTrail() : renderMessageStream()}
+                  </VStack>
                 </LayoutContent>
               }
               end={!isCompactShell && ui.rightDrawerTab ? (
@@ -291,9 +276,17 @@ export function WorkspaceShell() {
         </>
       )}
       <ConfirmAlert
-        isOpen={pendingConfirm !== null} isBusy={isConfirmBusy} title={confirmCopy.title}
+        isOpen={pendingSessionDelete !== null} isBusy={isConfirmBusy} title={confirmCopy.title}
         description={confirmCopy.description} actionLabel={confirmCopy.actionLabel}
-        onCancel={() => setPendingConfirm(null)} onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => setPendingSessionDelete(null)} onConfirm={() => void handleConfirmSessionDelete()}
+      />
+      <DeleteProjectDialog
+        project={pendingProjectDelete}
+        sessionCount={pendingProjectDelete ? sessionsForProject(sessions, pendingProjectDelete).length : 0}
+        onClose={() => setPendingProjectDelete(null)}
+        onConfirm={async (deleteWorkspace) => {
+          if (pendingProjectDelete) await removeProject(pendingProjectDelete.id, deleteWorkspace);
+        }}
       />
     </AppShell>
   );

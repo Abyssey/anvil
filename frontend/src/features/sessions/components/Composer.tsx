@@ -1,40 +1,53 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Badge,
   Banner,
   Button,
   ChatComposer,
-  ChatComposerDrawer,
   HStack,
   IconButton,
   Kbd,
   SegmentedControl,
   SegmentedControlItem,
-  StackItem,
-  Text,
-  Token,
   useHotkeys,
   VStack,
 } from "@astryxdesign/core";
-import { PaperAirplaneIcon, PencilSquareIcon, StopIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { StopIcon } from "@heroicons/react/24/outline";
 import { smIcon } from "@/shared/ui";
+import { computeContextUsage } from "../contextUsage";
+import {
+  buildSlashCommandList,
+  filterSlashCommands,
+  getSlashQuery,
+  GRILL_ME_DEFAULT_PROMPT,
+  type ParsedSlashCommand,
+  parseSlashCommandInvocation,
+  type SlashCommandItem,
+} from "../slashCommands";
 import { useSessionsStore } from "../store";
 import type { QuestionAnswer, QueuedPrompt, ResumeDecision, RunMode } from "../types";
+import { ContextUsageMeter } from "./ContextUsageMeter";
+import { QueuedMessagesDrawer } from "./QueuedMessagesDrawer";
+import { SlashCommandMenu } from "./SlashCommandMenu";
 import { UserQuestionCard } from "./UserQuestionCard";
 
 const EMPTY_QUEUED: QueuedPrompt[] = [];
+const EMPTY_SKILLS: readonly { name: string; description: string }[] = [];
+const NARROW_COMPOSER_THRESHOLD_PX = 460;
 
 const PLACEHOLDER_BY_MODE: Record<RunMode, string> = {
-  ask: "코드베이스 구조나 동작 원리를 질문해보세요 (읽기 전용)...",
-  plan: "구현 계획을 세우고 승인 후 실행할 작업을 설명해주세요...",
-  auto: "탐색부터 수정·검증까지 자율 수행할 작업을 입력해주세요...",
+  ask: "코드베이스 구조나 동작 원리를 질문하거나 / 명령어를 입력해보세요...",
+  plan: "구현 계획을 세우고 승인 후 실행할 작업을 설명해주세요 (/plan, /grill-me)...",
+  auto: "탐색부터 수정·검증까지 자율 수행할 작업을 입력해주세요 (/compact, /plan)...",
 };
 
 export interface ComposerProps {
   pinnedSkills: readonly string[];
+  availableSkills?: readonly { name: string; description: string }[];
+  contextWindowLimit?: number;
   onUnpinSkill: (name: string) => void;
   onSetMode: (mode: RunMode) => Promise<void>;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, explicitPinnedSkills?: string[]) => Promise<void>;
+  onCompactSession?: (focus?: string) => Promise<void>;
   onEnqueueMessage: (content: string) => Promise<void>;
   onSteerMessage: (content: string) => Promise<void>;
   onSteerQueuedMessage: (queueId: string) => Promise<void>;
@@ -51,9 +64,12 @@ export interface ComposerProps {
 
 export function Composer({
   pinnedSkills,
+  availableSkills = EMPTY_SKILLS,
+  contextWindowLimit = 128_000,
   onUnpinSkill,
   onSetMode,
   onSendMessage,
+  onCompactSession,
   onEnqueueMessage,
   onSteerMessage,
   onSteerQueuedMessage,
@@ -64,7 +80,10 @@ export function Composer({
   onResumeInterrupt,
 }: ComposerProps) {
   const activeSession = useSessionsStore((s) => s.activeSession);
+  const messages = useSessionsStore((s) => s.messages);
+  const streamingAssistant = useSessionsStore((s) => s.streamingAssistant);
   const isStreaming = useSessionsStore((s) => s.isStreaming);
+  const isCompacting = useSessionsStore((s) => s.isCompacting);
   const mode = useSessionsStore((s) => s.mode);
   const streamError = useSessionsStore((s) => s.streamError);
   const composerDraft = useSessionsStore((s) => s.composerDraft);
@@ -78,6 +97,28 @@ export function Composer({
   const isQueuePaused = useSessionsStore((s) => (sid ? Boolean(s.queuePausedBySession[sid]) : false));
 
   const lastRewoundSeqRef = useRef<number | null>(null);
+  const composerRef = useRef<HTMLElement>(null);
+  const [composerWidth, setComposerWidth] = useState(0);
+  const [dismissedSlashDraft, setDismissedSlashDraft] = useState<string | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const syncWidth = (w: number) => {
+      if (w > 0) setComposerWidth(w);
+    };
+    syncWidth(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      syncWidth(w);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const isNarrowComposer = composerWidth > 0 && composerWidth < NARROW_COMPOSER_THRESHOLD_PX;
+
   useEffect(() => {
     if (rewoundDraft && rewoundDraft.seq !== lastRewoundSeqRef.current) {
       lastRewoundSeqRef.current = rewoundDraft.seq;
@@ -91,6 +132,105 @@ export function Composer({
   const trimmedDraft = composerDraft.trim();
   const hasStreamingDraft = isStreaming && trimmedDraft.length > 0;
   const trimmedError = streamError?.trim() || "";
+
+  const slashItems = useMemo(() => buildSlashCommandList(availableSkills), [availableSkills]);
+  const slashQuery = !isStreaming && !hasPendingInterrupt ? getSlashQuery(composerDraft) : null;
+  const filteredSlash = useMemo(
+    () => filterSlashCommands(slashItems, slashQuery),
+    [slashItems, slashQuery],
+  );
+  const isSlashMenuOpen =
+    slashQuery !== null && filteredSlash.length > 0 && dismissedSlashDraft !== composerDraft;
+  const safeSlashIdx = Math.min(slashActiveIdx, Math.max(0, filteredSlash.length - 1));
+
+  const contextUsage = useMemo(
+    () => computeContextUsage(messages, streamingAssistant, contextWindowLimit),
+    [messages, streamingAssistant, contextWindowLimit],
+  );
+
+  const runParsedSlash = (cmd: ParsedSlashCommand) => {
+    setComposerDraft("");
+    setStreamError(null);
+    if (cmd.kind === "compact") {
+      if (!onCompactSession) return;
+      if (isStreaming) {
+        setStreamError("실행 중인 턴이 끝난 뒤 /compact를 실행해주세요.");
+        return;
+      }
+      void onCompactSession(cmd.focus || undefined);
+      return;
+    }
+    if (cmd.kind === "plan") {
+      void (async () => {
+        await onSetMode("plan");
+        if (cmd.prompt) await onSendMessage(cmd.prompt);
+      })();
+      return;
+    }
+    void onSendMessage(cmd.prompt || GRILL_ME_DEFAULT_PROMPT, ["grill-me"]);
+  };
+
+  const handleSelectSlashItem = (item: SlashCommandItem, action: "complete" | "execute") => {
+    setDismissedSlashDraft(null);
+    setSlashActiveIdx(0);
+    if (action === "execute") {
+      if (item.name === "compact") {
+        runParsedSlash({ kind: "compact", focus: "" });
+        return;
+      }
+      if (item.name === "plan") {
+        runParsedSlash({ kind: "plan", prompt: "" });
+        return;
+      }
+      if (item.name === "grill-me" && trimmedDraft.toLowerCase() === "/grill-me") {
+        runParsedSlash({ kind: "grill-me", prompt: "" });
+        return;
+      }
+    }
+    setComposerDraft(`${item.command} `);
+  };
+
+  const slashHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  slashHandlerRef.current = (e: KeyboardEvent) => {
+    if (!isSlashMenuOpen || e.isComposing || e.keyCode === 229) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      setSlashActiveIdx((idx) => (idx + 1) % filteredSlash.length);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      setSlashActiveIdx((idx) => (idx - 1 + filteredSlash.length) % filteredSlash.length);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setDismissedSlashDraft(composerDraft);
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSelectSlashItem(filteredSlash[safeSlashIdx], "complete");
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSelectSlashItem(filteredSlash[safeSlashIdx], "execute");
+    }
+  };
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    const onKeyDown = (e: KeyboardEvent) => slashHandlerRef.current(e);
+    el.addEventListener("keydown", onKeyDown, true);
+    return () => el.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   useHotkeys([
     {
@@ -112,6 +252,11 @@ export function Composer({
   const handleSubmit = (submitted: string) => {
     const trimmed = submitted.trim();
     if (!trimmed) return;
+    const parsedSlash = parseSlashCommandInvocation(trimmed);
+    if (parsedSlash) {
+      runParsedSlash(parsedSlash);
+      return;
+    }
     setComposerDraft("");
     setStreamError(null);
     if (isStreaming) void onEnqueueMessage(trimmed);
@@ -119,7 +264,7 @@ export function Composer({
   };
 
   return (
-    <VStack gap={2} width="100%">
+    <VStack ref={composerRef} gap={2} width="100%">
       {trimmedError && (
         <Banner
           status="error"
@@ -138,118 +283,50 @@ export function Composer({
           onResumeInterrupt={onResumeInterrupt}
         />
       )}
+      {isSlashMenuOpen && (
+        <SlashCommandMenu
+          items={filteredSlash}
+          activeIndex={safeSlashIdx}
+          onSelect={(item) => handleSelectSlashItem(item, "execute")}
+        />
+      )}
       <ChatComposer
         value={composerDraft}
-        onChange={setComposerDraft}
+        onChange={(next) => {
+          setComposerDraft(next);
+          if (dismissedSlashDraft !== null && next !== dismissedSlashDraft) {
+            setDismissedSlashDraft(null);
+          }
+          setSlashActiveIdx(0);
+        }}
         onSubmit={handleSubmit}
         onStop={onStopStream}
         isStopShown={isStreaming && !hasStreamingDraft}
-        isDisabled={hasPendingInterrupt}
+        isDisabled={hasPendingInterrupt || isCompacting}
         placeholder={
-          isUserQuestionPending
-            ? "위 질문에 먼저 답변해주세요..."
-            : isStreaming
-              ? "후속 메시지 대기열 추가 (Enter) 또는 즉시 방향 수정 (Steer)..."
-              : PLACEHOLDER_BY_MODE[mode]
+          isCompacting
+            ? "대화 컨텍스트를 압축하는 중입니다..."
+            : isUserQuestionPending
+              ? "위 질문에 먼저 답변해주세요..."
+              : isStreaming
+                ? "후속 메시지 대기열 추가 (Enter) 또는 즉시 방향 수정 (Steer)..."
+                : PLACEHOLDER_BY_MODE[mode]
         }
         drawer={
           pinnedSkills.length > 0 || queuedMessages.length > 0 ? (
-            <ChatComposerDrawer>
-              <VStack gap={2} width="100%">
-                {queuedMessages.length > 0 && (
-                  <VStack gap={1.5} width="100%">
-                    <HStack hAlign="between" vAlign="center" gap={2}>
-                      <HStack gap={1.5} vAlign="center">
-                        <Text type="label" weight="semibold">
-                          {`Queued (${queuedMessages.length})`}
-                        </Text>
-                        {isQueuePaused && !isStreaming && <Badge label="Paused" variant="warning" />}
-                      </HStack>
-                      {isStreaming && (
-                        <HStack gap={1} vAlign="center">
-                          <Text type="supporting" color="secondary">
-                            Steer
-                          </Text>
-                          <Kbd keys="mod+enter" />
-                        </HStack>
-                      )}
-                    </HStack>
-                    {queuedMessages.map((item, idx) => (
-                      <HStack key={item.id} gap={2} vAlign="center" width="100%">
-                        <StackItem size="static">
-                          <Kbd keys={String(idx + 1)} />
-                        </StackItem>
-                        <StackItem size="fill">
-                          <HStack gap={1.5} vAlign="center" width="100%">
-                            <StackItem size="fill">
-                              <Text type="body" size="sm" maxLines={1}>
-                                {item.content}
-                              </Text>
-                            </StackItem>
-                            {item.pinnedSkills.map((pin) => (
-                              <StackItem key={pin} size="static">
-                                <Kbd keys={`/${pin}`} />
-                              </StackItem>
-                            ))}
-                          </HStack>
-                        </StackItem>
-                        <StackItem size="static">
-                          <HStack gap={1} vAlign="center">
-                            {isStreaming ? (
-                              <Button
-                                label="Steer"
-                                variant="secondary"
-                                size="sm"
-                                tooltip="다음 스텝에 즉시 반영"
-                                onClick={() => void onSteerQueuedMessage(item.id)}
-                              />
-                            ) : (
-                              <IconButton
-                                label={`Send queued message ${idx + 1}`}
-                                tooltip="지금 전송"
-                                variant="primary"
-                                size="sm"
-                                icon={smIcon(PaperAirplaneIcon)}
-                                onClick={() => void onSendQueuedMessageNow(item.id)}
-                              />
-                            )}
-                            <IconButton
-                              label={`Edit queued message ${idx + 1}`}
-                              tooltip="입력창에서 수정"
-                              variant="ghost"
-                              size="sm"
-                              icon={smIcon(PencilSquareIcon)}
-                              onClick={() => onEditQueuedMessage(item.id)}
-                            />
-                            <IconButton
-                              label={`Remove queued message ${idx + 1}`}
-                              tooltip="대기열에서 제거"
-                              variant="ghost"
-                              size="sm"
-                              icon={smIcon(XMarkIcon)}
-                              onClick={() => onRemoveQueuedMessage(item.id)}
-                            />
-                          </HStack>
-                        </StackItem>
-                      </HStack>
-                    ))}
-                  </VStack>
-                )}
-                {pinnedSkills.length > 0 && (
-                  <HStack gap={1.5} vAlign="center" wrap="wrap">
-                    {pinnedSkills.map((s) => (
-                      <Token
-                        key={s}
-                        label={`/${s}`}
-                        size="sm"
-                        color="purple"
-                        onRemove={() => onUnpinSkill(s)}
-                      />
-                    ))}
-                  </HStack>
-                )}
-              </VStack>
-            </ChatComposerDrawer>
+            <QueuedMessagesDrawer
+              queuedMessages={queuedMessages}
+              pinnedSkills={pinnedSkills}
+              isStreaming={isStreaming}
+              isQueuePaused={isQueuePaused}
+              isNarrow={isNarrowComposer}
+              containerWidth={composerWidth}
+              onSteerQueuedMessage={onSteerQueuedMessage}
+              onSendQueuedMessageNow={onSendQueuedMessageNow}
+              onEditQueuedMessage={onEditQueuedMessage}
+              onRemoveQueuedMessage={onRemoveQueuedMessage}
+              onUnpinSkill={onUnpinSkill}
+            />
           ) : undefined
         }
         sendActions={
@@ -266,7 +343,7 @@ export function Composer({
                   void onSteerMessage(trimmedDraft);
                 }}
               />
-              <Kbd keys="mod+enter" />
+              {!isNarrowComposer && <Kbd keys="mod+enter" />}
               <IconButton
                 label="Stop generation"
                 tooltip="중지"
@@ -279,17 +356,28 @@ export function Composer({
           ) : undefined
         }
         footerActions={
-          <SegmentedControl
-            label="Execution mode"
-            size="sm"
-            value={mode}
-            isDisabled={isStreaming || hasPendingInterrupt}
-            onChange={(val) => void onSetMode(val as RunMode)}
-          >
-            <SegmentedControlItem value="ask" label="Ask" />
-            <SegmentedControlItem value="plan" label="Plan" />
-            <SegmentedControlItem value="auto" label="Auto" />
-          </SegmentedControl>
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <SegmentedControl
+              label="Execution mode"
+              size="sm"
+              value={mode}
+              isDisabled={isStreaming || hasPendingInterrupt}
+              onChange={(val) => void onSetMode(val as RunMode)}
+            >
+              <SegmentedControlItem value="ask" label="Ask" />
+              <SegmentedControlItem value="plan" label="Plan" />
+              <SegmentedControlItem value="auto" label="Auto" />
+            </SegmentedControl>
+            <ContextUsageMeter
+              usage={contextUsage}
+              isNarrow={isNarrowComposer}
+              isStreaming={isStreaming}
+              isCompacting={isCompacting}
+              onCompact={() => {
+                if (onCompactSession) void onCompactSession();
+              }}
+            />
+          </HStack>
         }
       />
     </VStack>

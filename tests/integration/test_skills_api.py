@@ -689,6 +689,7 @@ def test_create_app_mounts_skills_router_and_builtin_skills(tmp_path: Path) -> N
         assert resp.status_code == 200
         names = [(item["scope"], item["name"]) for item in resp.json()]
         assert ("bundled", "codebase-onboarding") in names
+        assert ("bundled", "grill-me") in names
 
 
 @pytest.mark.asyncio

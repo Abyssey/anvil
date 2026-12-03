@@ -85,6 +85,7 @@ def create_app(
                 repo=project_repo,
                 memory_store=ProjectMemoryStore(cfg.memories_root),
                 validate_workspace=_validate_ws_meta,
+                data_dir=cfg.data_dir,
                 on_delete_project_check=_on_delete_check,
                 on_purge_session=_on_purge_session,
             )

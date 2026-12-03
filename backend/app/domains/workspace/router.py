@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Query, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.app.domains.workspace import entities as e
@@ -58,6 +59,17 @@ async def list_tree(
 @router.get("/file")
 async def read_file(path: ReqStr, rel_path: ReqStr, inspector: Inspector) -> e.FilePreview:
     return await inspector.read_file(path, rel_path)
+
+
+@router.get("/download")
+async def download_file(path: ReqStr, rel_path: ReqStr, inspector: Inspector) -> FileResponse:
+    target = await inspector.resolve_download_file(path, rel_path)
+    return FileResponse(
+        path=target,
+        filename=target.name,
+        content_disposition_type="attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.get("/diff")

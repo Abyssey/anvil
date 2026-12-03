@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
-export type WorkspaceView = "chat" | "split" | "trail";
+export type WorkspaceView = "chat" | "trail";
 
 export interface TrailFocusRequest {
   nodeId: string;
@@ -51,10 +51,10 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   setWorkspaceView: (workspaceView) => set({ workspaceView }),
   setRightDrawerTab: (rightDrawerTab) => set({ rightDrawerTab }),
   focusTrailNode: (nodeId) =>
-    set((s) => ({
-      workspaceView: s.workspaceView === "chat" ? "split" : s.workspaceView,
+    set({
+      workspaceView: "trail",
       trailFocusNode: { nodeId, seq: Date.now() },
-    })),
+    }),
   reset: () =>
     set({
       settingsOpen: false,

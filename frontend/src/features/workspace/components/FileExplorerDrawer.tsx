@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Button,
   CodeBlock,
+  ContextMenu,
   HStack,
   Icon,
   Text,
@@ -10,7 +11,12 @@ import {
   VStack,
   type TreeListItemData,
 } from "@astryxdesign/core";
-import { ArrowLeftIcon, DocumentTextIcon, FolderIcon } from "@heroicons/react/24/outline";
+import {
+  ArrowDownTrayIcon,
+  ArrowLeftIcon,
+  DocumentTextIcon,
+  FolderIcon,
+} from "@heroicons/react/24/outline";
 import { inferCodeLanguage } from "@/shared/codeLanguage";
 import { errMsg, smIcon } from "@/shared/ui";
 import { workspaceApi } from "../api";
@@ -105,6 +111,19 @@ export function FileExplorerDrawer() {
     [workspacePath],
   );
 
+  const handleDownloadFile = useCallback(
+    async (relPath: string) => {
+      if (!workspacePath) return;
+      setError(null);
+      try {
+        await workspaceApi.downloadWorkspaceFile(workspacePath, relPath);
+      } catch (err) {
+        setError(errMsg(err, "Failed to download file"));
+      }
+    },
+    [workspacePath],
+  );
+
   if (preview) {
     return (
       <VStack gap={3} padding={3}>
@@ -146,7 +165,21 @@ export function FileExplorerDrawer() {
           }
         : {
             id: node.path,
-            label: node.name,
+            label: (
+              <ContextMenu
+                size="sm"
+                label={`File actions for ${node.name}`}
+                items={[
+                  {
+                    label: "Download",
+                    icon: smIcon(ArrowDownTrayIcon),
+                    onClick: () => void handleDownloadFile(node.path),
+                  },
+                ]}
+              >
+                {node.name}
+              </ContextMenu>
+            ),
             startContent: <Icon icon={DocumentTextIcon} size="sm" color="secondary" />,
             onClick: () => void handleOpenFile(node),
           },

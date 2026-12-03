@@ -1,5 +1,17 @@
-import { buildQuery, del, enc, fetchJson, postJson, sendJson, streamSSE, type LLMSettings } from "@/shared/http";
+import {
+  buildQuery,
+  del,
+  enc,
+  fetchJson,
+  JSON_HEADERS,
+  llmHeaders,
+  postJson,
+  sendJson,
+  streamSSE,
+  type LLMSettings,
+} from "@/shared/http";
 import type {
+  CompactSessionResponse,
   MessagePageResponse,
   QuestionAnswer,
   ResumeDecision,
@@ -40,6 +52,16 @@ export const sessionsApi = {
   deleteSession: (sessionId: string): Promise<void> => del(`/api/sessions/${enc(sessionId)}`),
   revertSessionTurn: (sessionId: string, messageId: string): Promise<RevertSessionResponse> =>
     postJson(`/api/sessions/${enc(sessionId)}/revert`, { message_id: messageId }),
+  compactSession: (
+    sessionId: string,
+    focus: string | undefined,
+    settings: LLMSettings,
+  ): Promise<CompactSessionResponse> =>
+    fetchJson(`/api/sessions/${enc(sessionId)}/compact`, {
+      method: "POST",
+      headers: { ...JSON_HEADERS, ...llmHeaders(settings) },
+      body: JSON.stringify({ focus: focus?.trim() || null }),
+    }),
   steerSession: (
     sessionId: string,
     body: { content: string; pinned_skills?: string[] },

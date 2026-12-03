@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -39,6 +39,27 @@ def _last_ai_text(state: Mapping[str, Any], alw: CjkAllowance | None) -> str:
         ):
             return cleaned
     return ""
+
+
+_VERIFY_LABELS: dict[str, str] = {
+    "passed": "자동 검증 통과 (`passed`)",
+    "failed": "검증 실패 (`failed`)",
+    "none": "별도 검증 명령 미실행 (`none`)",
+    "not_needed": "검증 불필요 (`not_needed`)",
+}
+
+
+def render_fallback_walkthrough(
+    summary: str, changed_files: Sequence[str], verification_stamp: str | None
+) -> str:
+    """Build a concise Korean walkthrough when file edits completed without an explicit write."""
+    clean = summary.strip() or "워크스페이스 파일 변경 및 작업이 완료되었습니다."
+    lines = ["# Walkthrough", "", "## 작업 요약", clean]
+    if changed_files:
+        lines.extend(["", "## 변경된 파일", *(f"- `{fp}`" for fp in changed_files)])
+    if verification_stamp and (lbl := _VERIFY_LABELS.get(verification_stamp)):
+        lines.extend(["", "## 검증 상태", f"- {lbl}"])
+    return "\n".join(lines).rstrip() + "\n"
 
 
 class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any]):

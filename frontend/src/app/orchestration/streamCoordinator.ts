@@ -85,7 +85,12 @@ async function runSSEStream(
       }
       return;
     }
-    if (event === "diff_changed") { useWorkspaceStore.getState().bumpTreeRevision(); return; }
+    if (event === "diff_changed") {
+      useWorkspaceStore.getState().bumpTreeRevision();
+      if (wsPath) void useWorkspaceStore.getState().refreshDiff(wsPath);
+      void useArtifactsStore.getState().refreshArtifacts(targetSessionId);
+      return;
+    }
     if (event === "error") {
       sawError = true;
       useSessionsStore.getState().setSessionQueuePaused(targetSessionId, true);

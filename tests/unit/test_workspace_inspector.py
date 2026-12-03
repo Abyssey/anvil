@@ -135,3 +135,67 @@ async def test_create_directory_creates_child_and_rejects_traversal_or_file_conf
     with pytest.raises(DomainError) as exc_info:
         await inspector.create_directory(str(tmp_path), "occupied.txt")
     assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_get_diff_handles_unborn_head_staged_and_preserves_porcelain_leading_space(
+    tmp_path: Path,
+) -> None:
+    inspector = WorkspaceInspector()
+
+    # 1. Unborn HEAD (fresh `git init` with 0 commits) includes staged + untracked files
+    fresh = tmp_path / "fresh_repo"
+    fresh.mkdir()
+    subprocess.run(["git", "init"], cwd=fresh, check=True, capture_output=True)
+    (fresh / "staged.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "staged.py"], cwd=fresh, check=True, capture_output=True)
+    (fresh / "untracked.py").write_text("y = 2\n", encoding="utf-8")
+
+    unborn_diff = await inspector.get_diff(str(fresh))
+    by_path = {f.path: f for f in unborn_diff.files}
+    assert unborn_diff.git_head == ""
+    assert "staged.py" in by_path
+    assert by_path["staged.py"].status == "added"
+    assert len(by_path["staged.py"].hunks) == 1
+    assert "untracked.py" in by_path
+    assert by_path["untracked.py"].status == "untracked"
+
+    # 2. Existing HEAD: modified file + untracked file doesn't corrupt first status entry `' M ...'`
+    committed = tmp_path / "committed_repo"
+    committed.mkdir()
+    _init_git_repo(committed)
+    (committed / "src" / "app.py").write_text("line1\nline2_mod\nline3\n", encoding="utf-8")
+    (committed / "notes.md").write_text("# Note\n", encoding="utf-8")
+
+    committed_diff = await inspector.get_diff(str(committed))
+    committed_paths = {f.path: f for f in committed_diff.files}
+    assert committed_paths["src/app.py"].status == "modified"
+    assert committed_paths["notes.md"].status == "untracked"
+    assert "line2_mod" in "\n".join(committed_paths["src/app.py"].hunks[0].lines)
+
+
+@pytest.mark.asyncio
+async def test_resolve_download_file_validates_files_and_blocks_escapes(tmp_path: Path) -> None:
+    inspector = WorkspaceInspector()
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    text_file = ws / "sub" / "notes.md"
+    text_file.write_text("# Hello\n", encoding="utf-8")
+    bin_file = ws / "sub" / "image.bin"
+    bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    symlink = ws / "leak.txt"
+    symlink.symlink_to(outside)
+
+    assert await inspector.resolve_download_file(str(ws), "sub/notes.md") == text_file.resolve()
+    assert await inspector.resolve_download_file(str(ws), "sub/image.bin") == bin_file.resolve()
+
+    with pytest.raises(InvalidWorkspaceError):
+        await inspector.resolve_download_file(str(ws), "sub")
+    with pytest.raises(InvalidWorkspaceError):
+        await inspector.resolve_download_file(str(ws), "sub/missing.txt")
+    with pytest.raises(PathEscapeError):
+        await inspector.resolve_download_file(str(ws), "../secret.txt")
+    with pytest.raises(PathEscapeError):
+        await inspector.resolve_download_file(str(ws), "leak.txt")

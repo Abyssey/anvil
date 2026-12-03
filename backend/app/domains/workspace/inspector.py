@@ -146,20 +146,36 @@ class WorkspaceInspector:
             is_binary=binary, truncated=size > _MAX_PREVIEW_BYTES, size=size,
         )
 
+    async def resolve_download_file(self, workspace_path: str, rel_path: str) -> Path:
+        root = self._resolve_root(workspace_path)
+        target = fs.resolve_confined(root, rel_path, reject_root=True)
+        if not await asyncio.to_thread(target.is_file):
+            raise InvalidWorkspaceError(rel_path, reason="File not found")
+        return target
+
     async def get_diff(self, workspace_path: str) -> WorkspaceDiffResponse:
         root = self._resolve_root(workspace_path)
         if not await self._is_git_repo(root):
             return WorkspaceDiffResponse(workspace_path=str(root))
         branch = await run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
         git_head = await run_git(root, "rev-parse", "HEAD")
-        raw = await run_git(root, "diff", "--no-color", "HEAD") or await run_git(
-            root, "diff", "--no-color"
-        )
+        if git_head:
+            raw = await run_git(
+                root, "diff", "--no-color", "HEAD", strip_output=False
+            ) or await run_git(root, "diff", "--no-color", strip_output=False)
+            parsed = parse_unified_diff(raw)
+        else:
+            cached = await run_git(root, "diff", "--no-color", "--cached", strip_output=False)
+            working = await run_git(root, "diff", "--no-color", strip_output=False)
+            by_path = {p.path: p for p in parse_unified_diff(cached)}
+            for p in parse_unified_diff(working):
+                by_path[p.path] = p
+            parsed = list(by_path.values())
         files = [
             FileDiff(path=p.path, status=p.status, hunks=[DiffHunk(**h.__dict__) for h in p.hunks])
-            for p in parse_unified_diff(raw)
+            for p in parsed
         ]
-        st = await run_git(root, "status", "--porcelain", "-z", "-uall")
+        st = await run_git(root, "status", "--porcelain", "-z", "-uall", strip_output=False)
         files.extend(await asyncio.to_thread(_untracked_diffs, root, {f.path for f in files}, st))
         return WorkspaceDiffResponse(
             workspace_path=str(root), branch=branch, git_head=git_head, files=files
@@ -181,7 +197,9 @@ class WorkspaceInspector:
                     untracked.append(target)
         else:
             has_tracked = False
-            status_raw = await run_git(root, "status", "--porcelain", "-z", "-uall")
+            status_raw = await run_git(
+                root, "status", "--porcelain", "-z", "-uall", strip_output=False
+            )
             for code, rel in _iter_porcelain_z(status_raw):
                 if code == "??":
                     with suppress(PathEscapeError):

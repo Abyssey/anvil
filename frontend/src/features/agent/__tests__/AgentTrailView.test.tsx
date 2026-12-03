@@ -351,7 +351,7 @@ describe("AgentTrailView", () => {
     expect(container.querySelector("g.at-world")?.getAttribute("transform")).toBe(lockedTransform);
   });
 
-  it("EMPIRICAL PROOF: deduplicates streamError into 1 dismissible Composer banner (standalone) and 0 banners in Split embed", () => {
+  it("EMPIRICAL PROOF: deduplicates streamError into 1 dismissible Composer banner in Trail view", () => {
     const errText = "Upstream 502 Bad Gateway timeout";
     useSessionsStore.setState({ activeSession: BASE_SESSION, streamError: errText });
     const composerNode = (
@@ -371,7 +371,7 @@ describe("AgentTrailView", () => {
       />
     );
 
-    const { container, rerender } = render(
+    const { container } = render(
       <Theme theme={themes[defaultThemeSlug]}>
         <AgentTrailView {...makeTrailProps({ streamError: errText, footerContent: composerNode })} />
       </Theme>,
@@ -382,13 +382,5 @@ describe("AgentTrailView", () => {
     expect(errorBanners[0]).toHaveTextContent(errText);
     fireEvent.click(screen.getByRole("button", { name: "닫기" }));
     expect(useSessionsStore.getState().streamError).toBeNull();
-
-    useSessionsStore.setState({ streamError: errText });
-    rerender(
-      <Theme theme={themes[defaultThemeSlug]}>
-        <AgentTrailView {...makeTrailProps({ embeddedInSplit: true, streamError: errText, footerContent: composerNode })} />
-      </Theme>,
-    );
-    expect(container.querySelectorAll('.astryx-banner[data-status="error"]')).toHaveLength(0);
   });
 });

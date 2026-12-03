@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { Banner, Button, HStack, Switch, TextInput, VStack } from "@astryxdesign/core";
-import { DEFAULT_LLM_SETTINGS, isLLMConfigured, type LLMSettings } from "@/shared/settings";
+import {
+  DEFAULT_LLM_SETTINGS,
+  inferModelContextWindow,
+  isLLMConfigured,
+  type LLMSettings,
+} from "@/shared/settings";
 import { errMsg, ModalFrame } from "@/shared/ui";
 import { agentApi } from "../api";
 import { useAgentStore } from "../store";
@@ -17,6 +22,9 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
   const clearSettings = useAgentStore((s) => s.clearSettings);
 
   const [draft, setDraft] = useState<LLMSettings>(settings);
+  const [contextWindowInput, setContextWindowInput] = useState<string>(
+    settings.contextWindow != null ? String(settings.contextWindow) : "",
+  );
   const [pingResult, setPingResult] = useState<{ status: "success" | "error"; text: string } | null>(
     null,
   );
@@ -25,6 +33,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
   useEffect(() => {
     if (isOpen) {
       setDraft(settings);
+      setContextWindowInput(settings.contextWindow != null ? String(settings.contextWindow) : "");
       setPingResult(null);
     }
   }, [isOpen, settings]);
@@ -72,6 +81,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
               onClick={() => {
                 clearSettings();
                 setDraft({ ...DEFAULT_LLM_SETTINGS });
+                setContextWindowInput("");
                 setPingResult(null);
               }}
             />
@@ -128,6 +138,23 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
           description="Stream Qwen 3.8 Flash reasoning_content traces into collapsible blocks."
           value={draft.enableThinking}
           onChange={(enableThinking) => setDraft((p) => ({ ...p, enableThinking }))}
+        />
+        <TextInput
+          label="Context Window (tokens)"
+          width="100%"
+          value={contextWindowInput}
+          onChange={(val) => {
+            const digits = val.replace(/[^0-9]/g, "");
+            setContextWindowInput(digits);
+            const num = Number(digits);
+            setDraft((p) => ({
+              ...p,
+              contextWindow: digits && Number.isFinite(num) && num >= 1024 ? Math.floor(num) : null,
+            }));
+          }}
+          placeholder={`Auto (${inferModelContextWindow(draft.model).toLocaleString()})`}
+          description="Optional limit for context meter and auto-compaction threshold (min 1,024; blank uses model default)."
+          hasClear
         />
         {pingResult && <Banner status={pingResult.status} title={pingResult.text} />}
       </VStack>

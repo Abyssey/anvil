@@ -951,19 +951,15 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     );
 
     const chatRadio = await screen.findByRole("radio", { name: "Chat" });
-    const splitRadio = screen.getByRole("radio", { name: "Split" });
+    expect(screen.queryByRole("radio", { name: "Split" })).not.toBeInTheDocument();
     const trailRadio = screen.getByRole("radio", { name: "Trail" });
 
-    // EMPIRICAL PROOF: Composer draft typed in Chat survives Chat -> Split -> Trail -> Chat 100% intact
+    // EMPIRICAL PROOF: Composer draft typed in Chat survives Chat -> Trail -> Chat 100% intact
     const chatInput = screen.getByRole("textbox", { name: "Message input" });
     chatInput.textContent = "Inspect main.py";
     fireEvent.input(chatInput);
 
-    fireEvent.click(splitRadio);
-    // Split view renders exactly 1 shared Message input alongside live Pipeline visualization stage
-    const splitInputs = screen.getAllByRole("textbox", { name: "Message input" });
-    expect(splitInputs).toHaveLength(1);
-    expect(splitInputs[0].textContent).toBe("Inspect main.py");
+    fireEvent.click(trailRadio);
     expect(screen.getByLabelText("Pipeline visualization stage")).toBeInTheDocument();
 
     fireEvent.click(chatRadio);

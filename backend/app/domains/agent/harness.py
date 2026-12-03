@@ -6,7 +6,7 @@ import inspect
 import logging
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,11 @@ from langgraph.types import Command
 from backend.app.domains.agent import run_context as rc
 from backend.app.domains.agent.checkpoints import CheckpointCapture, TurnCheckpointStore
 from backend.app.domains.agent.cjk_guard import CjkAllowance
+from backend.app.domains.agent.compaction import (
+    CompactionOutcome,
+    compact_conversation_history,
+    estimate_text_tokens,
+)
 from backend.app.domains.agent.middleware import (
     artifact_workflow,
     git_evidence,
@@ -155,6 +160,30 @@ class DeepAgentHarness:
     async def has_thread_checkpoint(self, session_id: str) -> bool:
         cp, cfg = await self._ready_cp("aget_tuple"), {"configurable": {"thread_id": session_id}}
         return cp is not None and await cp.aget_tuple(cfg) is not None
+
+    async def compact_session(
+        self, *, session_id: str, creds: LLMCredentials,
+        transcript: Sequence[tuple[str, str]],
+        focus: str | None = None, before_tokens_hint: int | None = None,
+    ) -> CompactionOutcome:
+        cp_hint = before_tokens_hint or 0
+        if (cp := await self._ready_cp("aget_tuple")) is not None:
+            tup = await cp.aget_tuple({"configurable": {"thread_id": session_id}})
+            ckpt = getattr(tup, "checkpoint", None) if tup is not None else None
+            cv = ckpt.get("channel_values") if isinstance(ckpt, Mapping) else None
+            msgs = cv.get("messages") if isinstance(cv, Mapping) else None
+            if isinstance(msgs, Sequence):
+                est = sum(
+                    estimate_text_tokens(str(getattr(m, "content", "") or "")) + 12
+                    for m in msgs
+                )
+                cp_hint = max(cp_hint, est + 1_200)
+        model = self._model_factory.build(creds)
+        outcome = await compact_conversation_history(
+            model, transcript, focus=focus, before_tokens_hint=cp_hint or None,
+        )
+        await self.reset_thread(session_id)
+        return outcome
 
     async def stream_run(
         self, *, session_id: str, workspace_path: Path, mode: str, user_message: str,
@@ -318,6 +347,7 @@ class DeepAgentHarness:
             "configurable": {"thread_id": sid}, "recursion_limit": self._config.max_recursion_limit
         }
         prev_mtimes = self._artifact_store.snapshot_mtimes(sid)
+        init_wt_mtime = prev_mtimes.get(ArtifactKind.WALKTHROUGH)
         self._unconsumed_steers.pop(sid, None)
         self._active_runs[sid] = catalog
         if catalog.checkpoint_capture is not None:
@@ -386,14 +416,27 @@ class DeepAgentHarness:
             ):
                 self._unconsumed_steers[sid] = rem
 
-        for art_ev in self._emit_artifacts(sid, prev_mtimes):
-            yield art_ev
+        if catalog.git_tracker is not None:
+            await catalog.git_tracker.refresh()
         changed, meta_ev = await self._build_turn_meta(catalog, tracker, with_stamp=True)
-        if meta_ev is not None:
-            yield meta_ev
         has_git = catalog.git_tracker is not None and catalog.git_tracker.has_changes
         git_changed = catalog.git_tracker.changed_files if has_git and catalog.git_tracker else []
-        if (combined := sorted(set(git_changed) | set(changed))) or has_git:
+        combined = sorted(set(git_changed) | set(changed))
+        wt_mtime = self._artifact_store.snapshot_mtimes(sid).get(ArtifactKind.WALKTHROUGH)
+        if (
+            not tracker.interrupted and mode in {"auto", "plan"}
+            and combined and wt_mtime == init_wt_mtime
+        ):
+            st = catalog.verification_tracker.stamp if catalog.verification_tracker else None
+            wt_md = artifact_workflow.render_fallback_walkthrough(
+                tracker.last_assistant_text, combined, st
+            )
+            self._artifact_store.write_artifact(sid, ArtifactKind.WALKTHROUGH, wt_md)
+        for art_ev in self._emit_artifacts(sid, prev_mtimes):
+            yield art_ev
+        if meta_ev is not None:
+            yield meta_ev
+        if combined or has_git:
             yield HarnessEvent("diff_changed", {"changed_files": combined})
         if not tracker.interrupted:
             yield HarnessEvent("done", {"session_id": sid})

@@ -126,6 +126,7 @@ class RunStreamTracker:
         self._seg_steps: list[dict[str, Any]] = []
         self._active_tasks: dict[str, str] = {}
         self._ns_map: dict[tuple[Any, ...], tuple[str, str | None]] = {}
+        self.last_assistant_text: str = ""
 
     def reset_clock(self) -> None:
         self._seg_start = time.perf_counter()
@@ -134,6 +135,7 @@ class RunStreamTracker:
     def rotate_segment(self) -> dict[str, Any] | None:
         summary = self.build_trace()
         self._seg_steps.clear()
+        self.last_assistant_text = ""
         self.reset_clock()
         return summary
 
@@ -198,6 +200,18 @@ class RunStreamTracker:
                 raw_tcs = getattr(msg, "tool_calls", None) or []
                 tcs = [c for c in raw_tcs if isinstance(c, Mapping)]
                 step_thk = extract_thinking(msg, self._allowance)
+                if not ns:
+                    raw_c = getattr(msg, "content", None)
+                    txt_parts = (
+                        [raw_c] if isinstance(raw_c, str)
+                        else [
+                            str(b.get("text") or "")
+                            for b in (raw_c if isinstance(raw_c, list) else ())
+                            if isinstance(b, Mapping) and b.get("type") == "text"
+                        ]
+                    )
+                    if txt := "\n".join(p for p in txt_parts if p).strip():
+                        self.last_assistant_text = self._allowance.strip_unallowed_cjk(txt).strip()
                 step_d = {
                     "step_index": self._step_idx, "duration_ms": step_ms, "subagent": sub_lbl,
                     "input_tokens": in_tok, "output_tokens": out_tok,

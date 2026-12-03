@@ -56,6 +56,13 @@ class TurnTrace(BaseModel):
     steps: list[ModelStepMetric] = []
 
 
+class CompactionMetadata(BaseModel):
+    before_tokens: int = 0
+    after_tokens: int = 0
+    compacted_messages: int = 0
+    focus: str | None = None
+
+
 class ChatMessage(BaseModel):
     id: str
     session_id: str
@@ -67,6 +74,7 @@ class ChatMessage(BaseModel):
     changed_files: list[str] = []
     verification_stamp: Literal["passed", "failed", "none", "not_needed"] | None = None
     trace: TurnTrace | None = None
+    compaction: CompactionMetadata | None = None
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -127,3 +135,12 @@ class SteerSessionResult(BaseModel):
     accepted: bool = True
     steer_id: str
     session_id: str
+
+
+class CompactSessionResult(BaseModel):
+    session: Session
+    summary_message: ChatMessage
+    before_tokens: int
+    after_tokens: int
+    compacted_messages: int
+    focus: str | None = None

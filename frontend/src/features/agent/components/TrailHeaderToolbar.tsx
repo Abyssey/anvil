@@ -18,7 +18,6 @@ export type TrailSubView = "pipeline" | "timeline";
 export type TurnScope = "all" | "latest";
 
 export interface TrailHeaderToolbarProps {
-  embeddedInSplit: boolean;
   isStreaming: boolean;
   hasPendingInterrupt: boolean;
   headline: string;
@@ -63,8 +62,8 @@ export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
             />
             <Text type="label" weight="semibold" maxLines={1}>{p.headline}</Text>
             <Badge label={`${p.turnCount}턴 · ${p.modelSteps}스텝`} variant="neutral" />
-            {!p.embeddedInSplit && p.totalDurationMs > 0 && <Badge label={formatDurationCompact(p.totalDurationMs)} variant="neutral" />}
-            {!p.embeddedInSplit && totalTokens > 0 && (
+            {p.totalDurationMs > 0 && <Badge label={formatDurationCompact(p.totalDurationMs)} variant="neutral" />}
+            {totalTokens > 0 && (
               <Badge label={`${p.inputTokens.toLocaleString()} in / ${p.outputTokens.toLocaleString()} out tok`} variant="info" />
             )}
             {p.subagentRuns > 0 && <Badge label={`서브에이전트 ${p.subagentRuns}`} variant="purple" />}
@@ -99,7 +98,7 @@ export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
             {p.subView === "pipeline" && (
               <HStack gap={1} vAlign="center">
                 <Button
-                  label={p.autoFollow ? (p.embeddedInSplit ? "자동 추적" : "실시간 추적 ON") : (p.embeddedInSplit ? "화면 고정" : "화면 고정됨")}
+                  label={p.autoFollow ? "실시간 추적 ON" : "화면 고정됨"}
                   tooltip={p.autoFollow ? "새 활성 노드로 자동 이동 중 (드래그·줌 시 자동 고정)" : "클릭하여 실시간 활성 노드 자동 추적 재개"}
                   variant={p.autoFollow ? "primary" : "secondary"} size="sm" onClick={p.onToggleAutoFollow}
                 />
@@ -108,10 +107,8 @@ export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
                 <Badge label={`${p.zoomPct}%`} variant="neutral" />
                 <IconButton label="Zoom in" tooltip="확대" variant="ghost" size="sm" icon={<Icon icon={MagnifyingGlassPlusIcon} size="sm" />} onClick={p.onZoomIn} />
                 <IconButton label="Fit pipeline" tooltip="전체 화면 맞춤" variant="ghost" size="sm" icon={<Icon icon={ArrowsPointingInIcon} size="sm" />} onClick={p.onFit} />
-                {!p.embeddedInSplit && (
-                  <IconButton label="Toggle minimap" tooltip={p.showMinimap ? "미니맵 숨기기" : "미니맵 보기"} variant={p.showMinimap ? "secondary" : "ghost"} size="sm" icon={<Icon icon={MapIcon} size="sm" />} onClick={p.onToggleMinimap} />
-                )}
-                <Button label={p.unfoldAll ? (p.embeddedInSplit ? "접기" : "모두 접기") : (p.embeddedInSplit ? "펼치기" : "모두 펼치기")} variant="secondary" size="sm" onClick={p.onToggleUnfoldAll} />
+                <IconButton label="Toggle minimap" tooltip={p.showMinimap ? "미니맵 숨기기" : "미니맵 보기"} variant={p.showMinimap ? "secondary" : "ghost"} size="sm" icon={<Icon icon={MapIcon} size="sm" />} onClick={p.onToggleMinimap} />
+                <Button label={p.unfoldAll ? "모두 접기" : "모두 펼치기"} variant="secondary" size="sm" onClick={p.onToggleUnfoldAll} />
               </HStack>
             )}
           </HStack>

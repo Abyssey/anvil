@@ -21,6 +21,7 @@ const mockedActions = vi.hoisted(() => ({
   setMode: vi.fn().mockResolvedValue(undefined),
   loadOlderMessages: vi.fn().mockResolvedValue(undefined),
   revertFromMessage: vi.fn().mockResolvedValue(undefined),
+  compactSession: vi.fn().mockResolvedValue(undefined),
   sendMessage: vi.fn().mockResolvedValue(undefined),
   enqueueMessage: vi.fn().mockResolvedValue(undefined),
   steerMessage: vi.fn().mockResolvedValue(undefined),
@@ -958,11 +959,50 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
     expect(mockedActions.removeProject).not.toHaveBeenCalled();
 
-    const projDialog = screen.getByRole("alertdialog");
+    const projDialog = screen.getByRole("dialog");
     expect(projDialog).toHaveTextContent(/alpha/);
     fireEvent.click(within(projDialog).getByRole("button", { name: "Remove Project" }));
     await waitFor(() => {
-      expect(mockedActions.removeProject).toHaveBeenCalledWith("proj-1");
+      expect(mockedActions.removeProject).toHaveBeenCalledWith("proj-1", false);
+    });
+  });
+
+  it("supports opt-in disk/NAS folder deletion in DeleteProjectDialog and surfaces errors", async () => {
+    seedStores({
+      projects: {
+        projects: [
+          DEFAULT_PROJECT,
+          { ...DEFAULT_PROJECT, id: "proj-2", name: "alpha", path: "/volume1/nas/alpha" },
+        ],
+        activeProjectId: "proj-2",
+      },
+    });
+    mockedActions.removeProject.mockRejectedValueOnce(
+      new Error("Refusing to delete protected directory"),
+    );
+    renderWorkspace();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
+    const dialog = screen.getByRole("dialog");
+    const checkbox = within(dialog).getByRole("checkbox", {
+      name: /실제 프로젝트 폴더도 함께 영구 삭제/,
+    });
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(checkbox);
+
+    expect(dialog).toHaveTextContent("복구할 수 없는 영구 삭제");
+    expect(dialog).toHaveTextContent("/volume1/nas/alpha");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Project & Folder" }));
+    await waitFor(() => {
+      expect(mockedActions.removeProject).toHaveBeenCalledWith("proj-2", true);
+    });
+    expect(screen.getByRole("dialog")).toHaveTextContent("Refusing to delete protected directory");
+
+    mockedActions.removeProject.mockResolvedValueOnce(undefined);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Project & Folder" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
     });
   });
 
@@ -1034,5 +1074,296 @@ describe("Workspace UI (Astryx + HITL)", () => {
     const pEl = para.closest<HTMLElement>('[role="paragraph"]');
     expect(pEl).not.toBeNull();
     expect(pEl?.style.getPropertyValue("--x-maxWidth")).toBe("100%");
+  });
+
+  it("removes Split from workspace view switcher and renders Walkthrough Chunks & other_files even before walkthrough.md exists", () => {
+    seedStores({
+      ui: { rightDrawerTab: "artifacts" },
+      artifacts: {
+        activeArtifactTab: "walkthrough",
+        artifacts: {
+          artifacts: [],
+          walkthrough_plan: {
+            git_head: "abc123",
+            chunks: [
+              {
+                id: "chunk-1",
+                title: "Updates in src",
+                explanation: "Modified auth.py (1 hunk).",
+                file_hunks: [{ path: "src/auth.py", hunks: ["+2"] }],
+              },
+            ],
+            other_files: ["src/new_helper.py"],
+          },
+        },
+      },
+    });
+    renderWorkspace();
+
+    expect(screen.getByRole("radio", { name: "Chat" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Trail" })).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Split" })).not.toBeInTheDocument();
+
+    expect(screen.getByRole("heading", { name: "Walkthrough Chunks" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "src/auth.py (+2)" }));
+    expect(mockedActions.jumpToDiffHunk).toHaveBeenCalledWith("src/auth.py", "+2");
+
+    fireEvent.click(screen.getByRole("button", { name: "src/new_helper.py" }));
+    expect(mockedActions.jumpToDiffHunk).toHaveBeenCalledWith("src/new_helper.py");
+  });
+
+  it("supports right-click file download in Files drawer (not folders) and Download button in ArtifactDrawer", async () => {
+    vi.spyOn(workspaceApi, "getWorkspaceTree").mockResolvedValue([
+      {
+        name: "src",
+        path: "src",
+        is_dir: true,
+        size: 0,
+        children: [{ name: "main.py", path: "src/main.py", is_dir: false, size: 42, children: [] }],
+      },
+    ]);
+    const dlFileSpy = vi.spyOn(workspaceApi, "downloadWorkspaceFile").mockResolvedValue(undefined);
+
+    seedStores({ ui: { rightDrawerTab: "files" } });
+    renderWorkspace();
+
+    const folderNode = await screen.findByText("src");
+    fireEvent.contextMenu(folderNode);
+    expect(screen.queryByRole("menuitem", { name: "Download" })).not.toBeInTheDocument();
+
+    const folderItem = screen.getByRole("treeitem", { name: /src/ });
+    const toggleBtn = folderItem.querySelector<HTMLButtonElement>("button[data-tree-toggle]");
+    if (!toggleBtn) throw new Error("Expected expand button on src tree item");
+    fireEvent.click(toggleBtn);
+
+    const fileNode = await screen.findByText("main.py");
+    fireEvent.contextMenu(fileNode);
+    const dlMenuItem = await screen.findByRole("menuitem", { name: "Download" });
+    fireEvent.click(dlMenuItem);
+    await waitFor(() => {
+      expect(dlFileSpy).toHaveBeenCalledWith("/repo", "src/main.py");
+    });
+
+    // Artifacts tab renders explicit Download button and downloads markdown
+    const prevCreate = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+    const prevRevoke = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+    const createUrlMock = vi.fn().mockReturnValue("blob:art-1");
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: createUrlMock,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    try {
+      const clickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => undefined);
+
+      act(() => {
+        useArtifactsStore.setState({
+          activeArtifactTab: "walkthrough",
+          artifacts: {
+            artifacts: [
+              {
+                kind: "walkthrough",
+                title: "Walkthrough",
+                content: "# Walkthrough\nAll checks passed.",
+                updated_at: "2026-12-03T00:00:00Z",
+              },
+            ],
+            walkthrough_plan: null,
+          },
+        });
+        useWorkbenchUiStore.setState({ rightDrawerTab: "artifacts" });
+      });
+
+      const artDownloadBtn = await screen.findByRole("button", { name: "Download" });
+      fireEvent.click(artDownloadBtn);
+      expect(createUrlMock).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevCreate) Object.defineProperty(URL, "createObjectURL", prevCreate);
+      else Reflect.deleteProperty(URL, "createObjectURL");
+      if (prevRevoke) Object.defineProperty(URL, "revokeObjectURL", prevRevoke);
+      else Reflect.deleteProperty(URL, "revokeObjectURL");
+    }
+  });
+
+  it("renders narrow Queued message actions (Steer, Edit, Remove) in a wrap-safe layout when composer width is 360px", async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    class NarrowResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        callbacks.push(cb);
+      }
+      observe(target: Element) {
+        this.cb(
+          [{ target, contentRect: { width: 360, height: 180 } as DOMRectReadOnly } as ResizeObserverEntry],
+          this as unknown as ResizeObserver,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", NarrowResizeObserver);
+    try {
+      seedStores({
+        sessions: {
+          isStreaming: true,
+          queuedBySession: {
+            "sess-1": [
+              {
+                id: "q-long",
+                content:
+                  "This is a very long queued follow-up prompt that must wrap without pushing Steer, Edit, or Remove buttons off-screen",
+                pinnedSkills: ["astryx"],
+                createdAt: "2026-12-03T00:00:00Z",
+              },
+            ],
+          },
+        },
+      });
+      renderWorkspace();
+
+      await waitFor(() => {
+        expect(callbacks.length).toBeGreaterThan(0);
+      });
+
+      const steerBtn = screen.getByRole("button", { name: "Steer" });
+      const editBtn = screen.getByRole("button", { name: "Edit queued message 1" });
+      const removeBtn = screen.getByRole("button", { name: "Remove queued message 1" });
+      expect(steerBtn).toBeInTheDocument();
+      expect(editBtn).toBeInTheDocument();
+      expect(removeBtn).toBeInTheDocument();
+
+      fireEvent.click(steerBtn);
+      expect(mockedActions.steerQueuedMessage).toHaveBeenCalledWith("q-long");
+      fireEvent.click(editBtn);
+      expect(mockedActions.editQueuedMessage).toHaveBeenCalledWith("q-long");
+      fireEvent.click(removeBtn);
+      expect(mockedActions.removeQueuedMessage).toHaveBeenCalledWith("q-long");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("supports slash command menu (/compact, /plan, /grill-me), context usage popover, and compaction card", async () => {
+    seedStores({
+      skills: {
+        installedSkills: [
+          {
+            name: "grill-me",
+            description: "Design interview",
+            scope: "bundled",
+            source_label: "Built-in",
+            path: "/skills/grill-me/SKILL.md",
+            deletable: false,
+          },
+          {
+            name: "verify",
+            description: "Evidence verification",
+            scope: "bundled",
+            source_label: "Built-in",
+            path: "/skills/verify/SKILL.md",
+            deletable: false,
+          },
+        ],
+      },
+      sessions: {
+        messages: [
+          {
+            id: "u-1",
+            session_id: "sess-1",
+            role: "user",
+            content: "Check auth module",
+            thinking: "",
+            tool_calls: [],
+            created_at: "2026-12-03T00:00:00Z",
+          },
+          {
+            id: "a-1",
+            session_id: "sess-1",
+            role: "assistant",
+            content: "Inspected auth module.",
+            thinking: "",
+            tool_calls: [],
+            trace: {
+              duration_ms: 500,
+              input_tokens: 64000,
+              output_tokens: 1600,
+              steps: [
+                {
+                  step_index: 1,
+                  duration_ms: 500,
+                  input_tokens: 64000,
+                  output_tokens: 1600,
+                  has_thinking: false,
+                  tool_names: [],
+                },
+              ],
+            },
+            created_at: "2026-12-03T00:00:01Z",
+          },
+          {
+            id: "c-1",
+            session_id: "sess-1",
+            role: "assistant",
+            content: "## 세션 목표 (Session Intent)\nauth 모듈 분석",
+            thinking: "",
+            tool_calls: [],
+            compaction: {
+              before_tokens: 65600,
+              after_tokens: 1400,
+              compacted_messages: 2,
+              focus: "auth",
+            },
+            created_at: "2026-12-03T00:00:02Z",
+          },
+          {
+            id: "u-2",
+            session_id: "sess-1",
+            role: "user",
+            content: "Continue refactor",
+            thinking: "",
+            tool_calls: [],
+            created_at: "2026-12-03T00:00:03Z",
+          },
+        ],
+      },
+    });
+    renderWorkspace();
+
+    // Context usage meter reflects active post-compaction usage + renders compacted boundary card
+    expect(screen.getByText("Context Compacted")).toBeInTheDocument();
+    const ctxBtn = screen.getByRole("button", { name: /Context \d+%/i });
+    expect(ctxBtn).toBeInTheDocument();
+    fireEvent.click(ctxBtn);
+    const compactBtn = await screen.findByRole("button", { name: "Compact (/compact)" });
+    fireEvent.click(compactBtn);
+    expect(mockedActions.compactSession).toHaveBeenCalledTimes(1);
+
+    // Typing "/" opens slash command menu with /compact, /plan, /grill-me, and /verify
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    input.textContent = "/";
+    fireEvent.input(input);
+    expect(await screen.findByText("/compact [focus]")).toBeInTheDocument();
+    expect(screen.getByText("/plan [요청]")).toBeInTheDocument();
+    expect(screen.getByText("/grill-me [주제]")).toBeInTheDocument();
+    expect(screen.getByText("/verify")).toBeInTheDocument();
+
+    // Clicking /plan switches mode via setMode
+    fireEvent.click(screen.getByText("/plan [요청]"));
+    expect(mockedActions.setMode).toHaveBeenCalledWith("plan");
+
+    // Submitting /grill-me directly triggers sendMessage with grill-me skill pin
+    input.textContent = "/grill-me 로그인 구조 정리해줘";
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    expect(mockedActions.sendMessage).toHaveBeenCalledWith("로그인 구조 정리해줘", ["grill-me"]);
   });
 });

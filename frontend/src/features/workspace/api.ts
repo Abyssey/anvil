@@ -1,3 +1,4 @@
+import { downloadFromUrl } from "@/shared/download";
 import { buildQuery, enc, fetchJson, postJson } from "@/shared/http";
 import type {
   DirectoryBrowseResponse,
@@ -19,6 +20,13 @@ export const workspaceApi = {
     fetchJson(`/api/workspace/tree${buildQuery({ path, rel_path: relPath, max_depth: maxDepth })}`),
   getWorkspaceFile: (path: string, relPath: string): Promise<FilePreview> =>
     fetchJson(`/api/workspace/file${buildQuery({ path, rel_path: relPath })}`),
+  getWorkspaceDownloadUrl: (path: string, relPath: string): string =>
+    `/api/workspace/download${buildQuery({ path, rel_path: relPath })}`,
+  downloadWorkspaceFile: (path: string, relPath: string): Promise<void> =>
+    downloadFromUrl(
+      workspaceApi.getWorkspaceDownloadUrl(path, relPath),
+      relPath.split(/[\\/]/).filter(Boolean).pop() || "download",
+    ),
   getWorkspaceDiff: (path: string): Promise<WorkspaceDiff> =>
     fetchJson(`/api/workspace/diff?path=${enc(path)}`),
   revertWorkspaceDiff: (path: string, files?: string[]): Promise<WorkspaceDiff> =>

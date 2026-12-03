@@ -113,9 +113,10 @@ class SQLiteSessionRepository:
     async def append_message(self, m: e.ChatMessage) -> e.ChatMessage:
         tools = json.dumps([tc.model_dump(mode="json") for tc in m.tool_calls])
         tr = m.trace.model_dump(mode="json") if m.trace else None
+        cp = m.compaction.model_dump(mode="json") if m.compaction else None
         pairs = (
             ("checkpoint_id", m.checkpoint_id), ("changed_files", list(m.changed_files) or None),
-            ("verification_stamp", m.verification_stamp), ("trace", tr),
+            ("verification_stamp", m.verification_stamp), ("trace", tr), ("compaction", cp),
         )
         meta = json.dumps({k: v for k, v in pairs if v is not None}, ensure_ascii=False)
         ts = m.created_at.isoformat()
@@ -165,10 +166,13 @@ class SQLiteSessionRepository:
         meta: dict[str, object] = {}
         with contextlib.suppress(IndexError, TypeError, ValueError):
             meta = p if isinstance(p := json.loads(row["metadata_json"] or "{}"), dict) else {}
-        rcf, tr = meta.get("changed_files"), None
+        rcf, tr, cmp_meta = meta.get("changed_files"), None, None
         if isinstance(rt := meta.get("trace"), dict):
             with contextlib.suppress(ValueError):
                 tr = e.TurnTrace.model_validate(rt)
+        if isinstance(rc := meta.get("compaction"), dict):
+            with contextlib.suppress(ValueError):
+                cmp_meta = e.CompactionMetadata.model_validate(rc)
         cf = [str(p) for p in rcf if isinstance(p, str)] if isinstance(rcf, list) else []
         return e.ChatMessage(
             id=row["id"], session_id=row["session_id"], role=row["role"], content=row["content"],
@@ -176,7 +180,7 @@ class SQLiteSessionRepository:
             checkpoint_id=v if isinstance(v := meta.get("checkpoint_id"), str) and v else None,
             changed_files=cf,
             verification_stamp=s if (s := meta.get("verification_stamp")) in _STAMPS else None,  # type: ignore[arg-type]
-            trace=tr, created_at=row["created_at"],
+            trace=tr, compaction=cmp_meta, created_at=row["created_at"],
         )
 
     @staticmethod

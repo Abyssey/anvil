@@ -1,9 +1,13 @@
+import { ApiError } from "@/shared/http";
+import { isLLMConfigured } from "@/shared/settings";
 import { errMsg } from "@/shared/ui";
+import { useAgentStore } from "@/features/agent";
 import { artifactsApi, useArtifactsStore } from "@/features/artifacts";
 import { type Project, useProjectsStore } from "@/features/projects";
 import { mergeMessagePage, type RunMode, type Session, sessionsApi, useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
+import { useWorkbenchUiStore } from "@/app/stores/workbenchUiStore";
 import { abortActiveStream } from "./streamCoordinator";
 
 let loadSeq = 0;
@@ -202,5 +206,37 @@ export async function revertFromMessage(messageId: string): Promise<void> {
   } catch (err) {
     useSessionsStore.getState().setStreamError(errMsg(err, "Failed to revert turn"));
     throw err;
+  }
+}
+
+export async function compactSession(focus?: string): Promise<void> {
+  const sess = useSessionsStore.getState();
+  const session = sess.activeSession;
+  if (!session || sess.isStreaming || sess.isCompacting) return;
+  if (session.pending_interrupt) {
+    sess.setStreamError("승인 또는 질문 응답을 먼저 완료한 뒤 /compact를 실행해주세요.");
+    return;
+  }
+  const settings = useAgentStore.getState().settings;
+  if (!isLLMConfigured(settings)) {
+    useWorkbenchUiStore.getState().openSettings();
+    sess.setStreamError("Configure Endpoint URL, Model ID, and API Key in Settings.");
+    return;
+  }
+  sess.setStreamError(null);
+  sess.setIsCompacting(true);
+  try {
+    const res = await sessionsApi.compactSession(session.id, focus, settings);
+    if (useSessionsStore.getState().activeSession?.id !== session.id) return;
+    const latest = useSessionsStore.getState();
+    latest.applyActiveSession(res.session);
+    latest.appendMessages([res.summary_message]);
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "LLM_SETTINGS_REQUIRED") {
+      useWorkbenchUiStore.getState().openSettings();
+    }
+    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to compact conversation"));
+  } finally {
+    useSessionsStore.getState().setIsCompacting(false);
   }
 }

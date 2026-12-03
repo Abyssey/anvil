@@ -48,13 +48,13 @@ flowchart TB
   LLM["LLM API\nPOST /v1/chat/completions\n(messages + tools schema → content / tool_calls)"]
 
   subgraph EXECUTION["Tool Execution & Isolation"]
-    VFS["DynamicRunBackend (Virtual FS Router)\n/ (workspace) · /artifacts/ · /memories/project/ · /skills/"]
-    SHELL["DynamicGuardedShellBackend + ShellGuard\ngrep · pytest 실행 / 위험 명령 승인 게이트"]
+    VFS["SandboxMounts (VirtualWorkspaceRouter)\n/ (workspace) · /artifacts/ · /memories/project/ · /skills/"]
+    SHELL["GuardedLocalShellSandbox + ShellGuard\ngrep · pytest 실행 / 위험 명령 승인 게이트"]
     SUB["Read-Only Subagents (Explorer · Code Reviewer)\n독립 sub_messages 루프 실행 → 요약만 반환"]
   end
 
   subgraph STORAGE["Persistence & Rollback Stores"]
-    DB["SQLiteSessionRepository\n(세션 · 메시지 · 도구 기록)"]
+    DB["SQLiteSessionRepository\n(세션 · 메시지 · 도구 · compaction 이력)"]
     CKPT["AsyncSqliteSaver (LangGraph Checkpointer)\n노드별 그래프 상태 스냅샷"]
     SNAP["TurnCheckpointStore\n턴 전후 SHA-256 블롭 & 변경 매니페스트"]
   end
@@ -109,11 +109,11 @@ flowchart LR
 
 | 영역 | `LangGraph` / `LangChain` / `deepagents` 제공 | 직접 구현 (Custom) |
 | :--- | :--- | :--- |
-| **모델 호출** | `ChatOpenAI` 기본 클라이언트 | `ReasoningChatOpenAI` (`reasoning_content` 파싱 · 미지원 옵션 폴백), `ModelFactory` (공용 `httpx` 풀 관리) |
-| **파일 · 셸 도구** | `ls`, `glob`, `grep`, `read_file`, `write_file`, `edit_file`, `execute` 도구 스키마 및 정적 `CompositeBackend` · `LocalShellBackend` | 요청별 `ContextVar`로 경로를 동적 바인딩하는 `DynamicRunBackend` · `DynamicGuardedShellBackend`, 위험 명령 판정기 `ShellGuard`, 멀티 스코프 스킬 병합기 `SkillFiles` |
-| **컨텍스트 · 메모리** | `AgentMiddleware` 훅 인터페이스, `TodoListMiddleware`, 기본 `MemoryMiddleware` | `RunPromptMiddleware` (Prefix Cache 순서 조립), `DynamicMemoryMiddleware` (매 턴 디스크 재로드 확장), `SubdirAgentsReadMiddleware` (하위 폴더 규칙 지연 주입), 내장 `SKILL.md` 및 `skills.sh` 설치기 |
-| **서브에이전트** | `task` 도구 실행 메커니즘 | `explorer` · `reviewer` 프롬프트/스펙 정의, `ReadOnlyToolGuardMiddleware` (쓰기 원천 차단), `lc_subagent_tool_call_id` 부모-자식 스트림 매핑 |
-| **제어 · 복구** | `StateGraph`, `AsyncSqliteSaver` 체크포인터, `interrupt()` / `Command(resume=...)` 프리미티브 | `ask_user` 질문 도구, `VerificationLoopMiddleware` (3-Strike · 스탬프 관리), `ArtifactWorkflowMiddleware` (`Plan` 승인 · 검증 규칙 파일 보호), `TurnCheckpointStore` (SHA-256 파일 스냅샷) 및 파일·DB·기억 동기화 `Revert` |
+| **모델 호출** | `ChatOpenAI` 기본 클라이언트 | `ReasoningChatOpenAI` (`reasoning_content` 파싱 · 미지원 옵션 폴백 · `profile["max_input_tokens"]`), `ModelFactory` (공용 `httpx` 풀 관리) |
+| **파일 · 셸 도구** | `ls`, `glob`, `grep`, `read_file`, `write_file`, `edit_file`, `execute` 도구 스키마 및 `CompositeBackend` · `LocalShellBackend` | 요청별 `ContextVar`로 경로를 동적 바인딩하는 `VirtualWorkspaceRouter` · `GuardedLocalShellSandbox` (`sandbox_mounts.py`), 위험 명령 판정기 `ShellGuard`, `SkillMount` (`skill_mount.py`) |
+| **컨텍스트 · 메모리 · 압축** | `AgentMiddleware`, `TodoListMiddleware`, `MemoryMiddleware`, `create_summarization_middleware` (85% 자동 요약·오프로드), `PromptCachingMiddleware` | `RunPromptMiddleware` (Prefix Cache 순서), `DynamicMemoryMiddleware`, `SubdirAgentsReadMiddleware`, `compaction.py` + `POST /api/sessions/{id}/compact` (`/compact [focus]`), `contextUsage.ts` 미터, `/grill-me` 내장 스킬 |
+| **서브에이전트** | `task` 도구 실행 메커니즘 | `explorer` · `reviewer` 프롬프트/스펙 정의, `ReadOnlyToolGuardMiddleware`, `lc_subagent_tool_call_id` 부모-자식 스트림 매핑 |
+| **제어 · 복구** | `StateGraph`, `AsyncSqliteSaver` 체크포인터, `interrupt()` / `Command(resume=...)` | `ask_user` 질문 도구, `VerificationLoopMiddleware` (3-Strike), `ArtifactWorkflowMiddleware`, `LanguageGuardMiddleware`, `TurnCheckpointStore` 및 파일·DB·기억 동기화 `Revert` |
 
 ---
 
@@ -315,21 +315,21 @@ flowchart LR
 
 모델이 최신 파일을 읽지 않은 채 기억에 의존해 `old_string`을 넘기면 원문 매칭에 실패해 즉시 에러가 반환됩니다. 덕분에 파일을 먼저 읽고 정확히 일치하는 구간만 수정하도록 자연스럽게 강제됩니다.
 
-### 2-3. Virtual Filesystem 라우팅 (`DynamicRunBackend` 직접 구현)
+### 2-3. Virtual Filesystem 라우팅 (`sandbox_mounts.py` 직접 구현)
 
 에이전트는 소스 코드 외에도 계획서(`implementation_plan.md`), 할 일 목록(`task.md`), 프로젝트 메모(`AGENTS.md`), 스킬 문서를 읽고 씁니다. 이 파일들을 사용자의 실제 Git 저장소에 직접 쓰면 작업 트리가 오염됩니다.
 
-`deepagents`는 경로 접두사별로 백엔드를 나누는 `CompositeBackend` 베이스 클래스를 제공하지만, 생성 시점에 단일 경로가 고정되어 여러 세션이 공유하는 웹 서버에서는 그대로 쓸 수 없습니다. 이를 상속해 실행 중인 세션의 `RunContext`(`ContextVar`¹)에 맞춰 물리 폴더를 실시간 연결하는 `DynamicRunBackend`(`domains/agent/run_backends.py`)를 직접 구현했습니다.
+`deepagents`는 경로 접두사별로 백엔드를 나누는 `CompositeBackend` 베이스 클래스를 제공하지만, 생성 시점에 단일 경로가 고정되어 여러 세션이 공유하는 웹 서버에서는 그대로 쓸 수 없습니다. 이를 확장해 실행 중인 세션의 `RunContext`(`ContextVar`¹)에 맞춰 물리 폴더를 실시간 연결하는 `VirtualWorkspaceRouter` · `GuardedLocalShellSandbox`(`domains/agent/sandbox_mounts.py`)를 직접 구현했습니다.
 
 > ¹ **ContextVar (`contextvars.ContextVar`)**: 단일 서버 프로세스가 여러 비동기 요청을 동시에 처리할 때, 함수 인자로 일일이 넘기지 않고도 각 비동기 태스크마다 값이 섞이지 않는 독립 저장 공간을 제공하는 Python 표준 라이브러리 기능입니다.
 
 ```mermaid
 flowchart LR
-  AGENT["Tool Call\n(read_file / write_file / grep)"] --> COMP["DynamicRunBackend\n(직접 구현)"]
-  COMP -->|"/ (기본 경로)"| WS["사용자 Git 워크스페이스\n(FilesystemBackend / LocalShellBackend)"]
+  AGENT["Tool Call\n(read_file / write_file / grep)"] --> COMP["VirtualWorkspaceRouter /\nGuardedLocalShellSandbox"]
+  COMP -->|"/ (기본 경로)"| WS["사용자 Git 워크스페이스\n(Read-Only / Guarded Shell)"]
   COMP -->|"/artifacts/*"| ART[".data/artifacts/{session_id}/\nimplementation_plan · task · walkthrough"]
   COMP -->|"/memories/project/*"| MEM[".data/memories/projects/{project_id}/\n프로젝트 전용 AGENTS.md"]
-  COMP -->|"/skills/*"| SKILL["SkillFiles (직접 구현)\nbuiltin/ + .data/skills/ + .agents/skills/"]
+  COMP -->|"/skills/*"| SKILL["SkillMount (skill_mount.py)\nbuiltin/ + .data/skills/ + .agents/skills/"]
 ```
 
 ---
@@ -392,9 +392,33 @@ LLM 서버는 요청 프롬프트의 **앞부분(Prefix)이 직전 호출과 완
 
 기능이 늘어날 때마다 전용 Tool을 계속 추가하면 매 턴 수십 개의 JSON 스키마가 전송되어 토큰이 낭비되고 도구 선택 정확도가 떨어집니다.
 
-이를 막기 위해 코어 도구는 9개(`deepagents` 기본 8종 + 직접 구현한 `ask_user` 1종)로 고정하고, 코드베이스 온보딩(`codebase-onboarding`)·검증 절차(`verify`)·외부 `skills.sh` 패키지는 `/skills/<name>/SKILL.md` 문서로 분리했습니다.
-- 평소 프롬프트에는 스킬 이름과 1줄 요약 목차만 노출됩니다(`deepagents` 스킬 로더 + 직접 구현한 `SkillFiles` 가상 병합 백엔드).
-- 해당 작업이 필요할 때만 에이전트가 `read_file("/skills/verify/SKILL.md")`로 본문을 읽어 절차를 수행합니다.
+이를 막기 위해 코어 도구는 9개(`deepagents` 기본 8종 + 직접 구현한 `ask_user` 1종)로 고정하고, 코드베이스 온보딩(`codebase-onboarding`)·검증 절차(`verify`)·설계 인터뷰(`grill-me`)·외부 `skills.sh` 패키지는 `/skills/<name>/SKILL.md` 문서로 분리했습니다.
+- 평소 프롬프트에는 스킬 이름과 1줄 요약 목차만 노출됩니다(`deepagents` 스킬 로더 + 직접 구현한 `SkillMount` 가상 병합 백엔드).
+- 해당 작업이 필요할 때만 에이전트가 `read_file("/skills/verify/SKILL.md")` 또는 채팅 입력창 `/` 명령(`/grill-me` 등)을 통해 본문을 읽어 절차를 수행합니다.
+
+### 3-4. 방대한 턴 컨텍스트의 5단계 방어 및 압축 아키텍처 (Auto + `/compact`)
+
+LLM API는 상태가 없는(stateless) HTTP 요청이므로, 코딩 에이전트가 매 스텝 `read_file`·`grep`·테스트 로그를 호출할 때마다 `messages` 배열 전체가 누적 재전송됩니다. 방대한 컨텍스트가 비용과 지연을 폭증시키고 모델의 집중력(`Context Rot`)을 흐리지 않도록 Anvil과 `deepagents`는 **5단계 방어선 + 목표 정렬 루프**로 움직입니다.
+
+```mermaid
+flowchart TD
+  IN["매 스텝 누적되는 방대한 Context\n(System + AGENTS.md + 과거 Tool I/O + 대화)"] --> L1["1단계: 사전 비대화 억제\nProgressive Disclosure · read_file 구간 읽기 · Subagent 격리"]
+  L1 --> L2["2단계: 대형 도구 출력 오프로드\nFilesystemMiddleware가 수만 자 출력을 파일로 저장하고 일부만 반환"]
+  L2 --> L3["3단계: 선행 인자 절삭 & 85% 자동 요약\nSummarizationMiddleware(profile max_input_tokens 기준)\n오래된 write/edit 인자 절삭 → 85% 시 요약 + /conversation_history 저장"]
+  L3 --> L4["4단계: 사용자 주도 수동 압축 (/compact [focus])\n구조화 4섹션 요약 영속화 + LangGraph 스레드 초기화 + 활성 슬라이스 절삭"]
+  L4 --> L5["5단계: 목표 정렬 및 자기교정 루프\nPrefix Cache + Todo/Plan/Walkthrough + VerificationLoop + SteeringQueue"]
+```
+
+1. **1단계 — 사전 비대화 억제 (아예 넣지 않기)**: 코어 도구를 9개로 묶고, 하위 폴더 `AGENTS.md`와 `SKILL.md`는 접근 시점에만 지연 주입하며, 대량 코드 탐색(`explorer`)·코드 리뷰(`reviewer`)는 부모 `messages`와 단절된 `sub_messages`로 격리해 요약 1건만 돌려받습니다.
+2. **2단계 — 대형 도구 출력 파일 오프로드**: `deepagents`의 `FilesystemMiddleware`는 수천 줄짜리 파일이나 긴 검색 결과가 한꺼번에 프롬프트로 쏟아지는 것을 막기 위해 지정 상한을 넘는 도구 출력을 가상 파일로 내보내고 경로·미리보기만 `ToolMessage`에 남깁니다.
+3. **3단계 — 선행 인자 절삭 및 85% 자동 요약 (`create_summarization_middleware`)**:
+   - `ModelFactory.build()`가 모델별 `profile={"max_input_tokens": creds.effective_context_window}`(설정 `X-LLM-Context-Window` 또는 모델명 자동 추론)를 주입합니다.
+   - 컨텍스트가 한도의 **85%**(`("fraction", 0.85)`)에 다가서면 먼저 오래된 메시지의 거대한 `write_file`/`edit_file` 코드 본문 인자를 잘라 토큰을 회수하고, 그래도 넘치면 `SummarizationMiddleware`가 **원본 이력을 `/conversation_history/{session_id}.md`에 백업 오프로드**한 뒤 최근 10% 이력만 남기고 나머지를 `SESSION INTENT · SUMMARY · ARTIFACTS · NEXT STEPS` 요약으로 치환합니다(`state["messages"]` 원본을 훼손하지 않고 `_summarization_event` 뷰를 재구성하며, 미처 예측 못 한 `ContextOverflowError` 발생 시에도 즉각 요약 후 재시도).
+4. **4단계 — 사용자 주도 수동 압축 (`POST /api/sessions/{id}/compact`, `/compact [focus]`)**:
+   - UI 컴포저 하단의 **컨텍스트 점유율 미터(`ContextUsageMeter`)**는 마지막 **루트 에이전트 스텝**(서브에이전트 호출 제외)의 `input_tokens + output_tokens` 실측값을 기반으로 현재 컨텍스트 사용량을 실시간 표시합니다.
+   - 작업 방향이 전환되거나 컨텍스트를 깔끔히 비우고 싶을 때 `/compact [focus]`를 실행하면 `compaction.py`가 지정된 관점(`focus`)·파일 경로·검증 상태를 우선 보존하는 구조화 한국어 요약을 생성해 SQLite `CompactionMetadata`에 저장하고, `DeepAgentHarness.reset_thread()`로 LangGraph 체크포인터를 비웁니다. 이후 턴부터 `SessionService`는 `_active_context_messages()`를 통해 직전 압축 요약본 이후의 메시지만 모델에 재주입합니다.
+5. **5단계 — 압축 후에도 사용자의 목표를 정확히 수렴시키는 제어 장치**:
+   - 압축은 단순 축약이 아니라 **외부 기억(`/artifacts/implementation_plan.md`, `write_todos`, `/memories/project/AGENTS.md`)** + **고정 시스템 지침(Prefix Cache)** + **검증/개입 루프(`VerificationLoopMiddleware`, `ShellGuard`, `SteeringQueueMiddleware`)**와 맞물려 돌아갑니다. 따라서 오래된 `grep` 로그가 압축되더라도 에이전트는 *현재 목표, 수정된 파일, 남은 검증 과제*를 잃지 않고 실제 코드와 테스트 결과를 근거로 수렴합니다.
 
 ---
 
@@ -560,18 +584,19 @@ flowchart LR
 
 ### 6-1. Middleware 체인 조립 순서
 
-`DeepAgentHarness`(`domains/agent/harness.py`)는 `create_deep_agent`(`deepagents` 제공)를 호출할 때 기본 `TodoListMiddleware` 1종과 직접 구현한 커스텀 미들웨어 9종을 아래 순서로 연결합니다.
+`DeepAgentHarness`(`domains/agent/harness.py`)는 `create_deep_agent`(`deepagents` 제공: `FilesystemMiddleware`, `SubAgentMiddleware`, `create_summarization_middleware`, `PatchToolCallsMiddleware`, `SkillsMiddleware`, `PromptCachingMiddleware`) 위에 `TodoListMiddleware` 1종과 직접 구현한 커스텀 미들웨어 10종을 아래 순서로 연결합니다.
 
 - **`TodoListMiddleware`** *(LangChain 제공)*: `write_todos` 체크리스트 상태 관리
-- **`SteeringQueueMiddleware`** *(직접 구현)*: 실행 도중 들어온 사용자 방향 전환 메시지(`SteeringInbox`)를 다음 모델 호출 직전(`abefore_model`)에 주입
-- **`RunPromptMiddleware`** *(직접 구현)*: Prefix Cache 친화적 시스템 프롬프트 조립
-- **`DynamicMemoryMiddleware`** *(확장 구현)*: 매 턴 루트 `/AGENTS.md` 및 프로젝트 메모리 디스크 재로드
-- **`SubdirAgentsReadMiddleware`** *(직접 구현)*: 하위 디렉터리 파일 열람 시 로컬 `AGENTS.md` 지연 주입
-- **`ToolErrorMiddleware`** *(직접 구현)*: 일반 도구 오류는 모델 자가 복구용 `ToolMessage`로 변환하되, LangGraph `GraphBubbleUp`(`interrupt`)과 `CancelledError`는 삼키지 않고 즉시 전파
-- **`ModelRetryMiddleware`** *(직접 구현)*: 일시적 네트워크 오류 백오프 재시도
-- **`GitEvidenceMiddleware`** *(직접 구현)*: 턴 전 파일 스냅샷 캡처 및 변경 직후 단일 프로세스(`git status --porcelain=v2 --branch -z`)로 Git diff 추적
-- **`VerificationLoopMiddleware`** *(직접 구현)*: 수정 대비 검증 실행 추적 및 3-Strike 제어
-- **`ArtifactWorkflowMiddleware`** *(직접 구현)*: `Plan` 승인 게이트, 검증 규칙 파일 보호, HITL 인터럽트 조율
+- **`SteeringQueueMiddleware`** *(`steering_queue.py`, 직접 구현)*: 실행 도중 들어온 사용자 방향 전환 메시지(`SteeringInbox`)를 다음 모델 호출 직전(`abefore_model`)에 주입
+- **`RunPromptMiddleware`** *(`run_prompt.py`, 직접 구현)*: Prefix Cache 친화적 시스템 프롬프트 조립 및 소프트 스텝 제한 가드
+- **`DynamicMemoryMiddleware`** *(`run_prompt.py`, 확장 구현)*: 매 턴 루트 `/AGENTS.md` 및 프로젝트 메모리 디스크 재로드
+- **`SubdirAgentsReadMiddleware`** *(`subdir_agents.py`, 직접 구현)*: 하위 디렉터리 파일 열람 시 로컬 `AGENTS.md` 지연 주입
+- **`LanguageGuardMiddleware`** *(`language_guard.py`, 직접 구현)*: 비허용 CJK 한자 누출 및 잘못된 `\uXXXX` `grep`/`sed` 차단 및 이력 정화
+- **`ToolErrorMiddleware`** *(`tool_errors.py`, 직접 구현)*: 일반 도구 오류는 모델 자가 복구용 `ToolMessage`로 변환하되, LangGraph `GraphBubbleUp`(`interrupt`)과 `CancelledError`는 삼키지 않고 즉시 전파
+- **`ModelRetryMiddleware`** *(`model_retries.py`, 직접 구현)*: 일시적 네트워크 오류 백오프 재시도
+- **`GitEvidenceMiddleware`** *(`git_evidence.py`, 직접 구현)*: 턴 전 파일 스냅샷 캡처 및 변경 직후 단일 프로세스(`git status --porcelain=v2 --branch -z`)로 Git diff 추적
+- **`VerificationLoopMiddleware`** *(`verification.py`, 직접 구현)*: 수정 대비 검증 실행 추적 및 3-Strike 제어
+- **`ArtifactWorkflowMiddleware`** *(`artifact_workflow.py`, 직접 구현)*: `Plan` 승인 게이트, 검증 규칙 파일 보호, HITL 인터럽트 조율
 
 ### 6-2. Graph LRU 캐시 공유와 `ContextVar` 실행 격리 (직접 구현)
 
@@ -599,11 +624,12 @@ async with RunContext.activate(catalog):
   > ¹ **`asyncio.shield`**: 클라이언트 연결 종료 등으로 상위 비동기 작업에 취소 신호(`CancelledError`)가 전달되더라도, 보호 대상인 내부 정리 작업(DB 기록·파일 스냅샷 마감 등)만큼은 중단되지 않고 끝까지 완료되도록 감싸는 Python 비동기 제어 함수입니다.
 - **Zero-Persistence 자격증명 보안**
   - LLM URL과 API 키는 브라우저에만 두고 매 요청 `X-LLM-*` 헤더로만 전달받으며, 서버 DB나 체크포인트에는 저장하지 않습니다. 모든 로그는 `SecretRedactionFilter`를 거쳐 키 문자열을 마스킹합니다.
-- **AST 정적 검사¹로 강제하는 DDD 경계 (`tests/test_architecture_boundaries.py`)**
-  - 백엔드를 `sessions`, `agent`, `artifacts`, `skills` 도메인과 `shared`로 분리하고 파이썬 `ast` 모듈로 모든 파일의 `import` 구문을 테스트에서 검증합니다. `agent`가 `sessions`를 참조하거나 `artifacts`가 `langgraph`를 참조하면 즉시 테스트가 실패해 도메인 간 역참조를 차단합니다.
+- **AST 정적 검사¹로 강제하는 6-Domain DDD 및 Bulletproof React v2 경계 (`test_architecture_boundaries.py` · `architectureBoundaries.test.ts`)**
+  - 백엔드를 **6개 Bounded Context(`projects`, `workspace`, `sessions`, `agent`, `artifacts`, `skills`)** + `shared`로 분리하고 Python `ast`로 import 및 캡슐화 규칙을 검증합니다. `agent`가 `sessions`/`projects`를 참조하거나 `artifacts`가 `langgraph`를 참조하면 즉시 실패합니다.
   > ¹ **AST (Abstract Syntax Tree, 추상 구문 트리)**: 소스 코드를 실행하지 않고 문법 구조(`import` 대상, 클래스·함수 선언 등)만 트리 형태의 데이터로 파싱한 결과물입니다.
-- **프론트엔드 연결 원칙 요약**
-  - 프론트엔드는 원본 SSE 이벤트와 메시지 배열을 변형 없이 보존하고, 렌더링 직전 순수 셀렉터 함수로만 연속 탐색 그룹과 서브에이전트 카드를 계산합니다. UI는 커스텀 CSS 없이 `@astryxdesign/core` 컴포넌트 조합만으로 구성했습니다.
+- **프론트엔드 연결 원칙 요약 (`Bulletproof React v2 + Zustand v5 + Astryx`)**
+  - 프론트엔드는 `shared/` → `features/{6개 도메인}/` → `app/` 단방향 레이어링, cross-feature barrel import, 비테스트 모듈 `< 400` LOC 상한을 TypeScript AST 테스트로 강제합니다.
+  - 원본 SSE 이벤트와 메시지 배열은 불변으로 보존하고, 렌더링 직전 순수 셀렉터로만 탐색 그룹, 서브에이전트 카드, `AgentTrail` DAG, 컨텍스트 점유율(`contextUsage.ts`)을 계산합니다. UI는 커스텀 CSS 없이 `@astryxdesign/core` 컴포넌트 조합만으로 구성했습니다.
 
 ### 6-4. 실행 중 Queue 적재와 실시간 작업 방향 전환 (`Mid-Run Steering`, 직접 구현)
 
@@ -642,14 +668,9 @@ async with RunContext.activate(catalog):
 
 ## 한계점 및 후속 과제
 
-이번 구현 이후 다음 단계로 확장해 볼 수 있는 아키텍처 과제입니다.
+이전 과제였던 **초장기 세션 문맥 압축(`Context Compaction`)**은 모델 `profile["max_input_tokens"]` 기반 85% 자동 요약·오프로드(`deepagents` `SummarizationMiddleware`)와 수동 `/compact [focus]` 요약 압축·컨텍스트 점유율 미터(`ContextUsageMeter`)로 구현을 마쳤습니다. 남은 확장 과제는 아래와 같습니다.
 
-### 1. 초장기 세션을 위한 자동 문맥 압축 (`Context Compaction`)
-
-- 서브에이전트 격리와 `SKILL.md` 지연 로딩으로 탐색 토큰 소모를 줄였지만, 한 세션에서 수십 턴 이상 연속으로 코드를 수정하면 메인 `messages` 배열 자체가 모델의 최대 컨텍스트 길이에 가까워집니다.
-- 누적 토큰 수가 임계치에 도달했을 때 오래된 도구 입출력 원문을 구조화된 요약 메시지로 치환하되, 최근 N턴과 핵심 결정 사항은 원문 그대로 유지하는 요약 압축 미들웨어를 후속 과제로 남겨두었습니다.
-
-### 2. Git Worktree 기반 병렬 에이전트 세션 격리
+### 1. Git Worktree 기반 병렬 에이전트 세션 격리
 
 - 현재는 같은 로컬 저장소에 연결된 두 세션을 동시에 수정 모드로 돌리면 워킹 트리 파일이 서로 덮어쓰일 수 있어 세션별 순차 실행을 기본으로 합니다.
 - 세션마다 독립된 `git worktree` 브랜치를 자동 마운트해 여러 기능을 병렬로 구현·검증한 뒤 메인 브랜치로 병합하는 구조를 다음 확장 방향으로 구상하고 있습니다.
