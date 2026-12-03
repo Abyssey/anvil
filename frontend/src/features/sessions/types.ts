@@ -1,0 +1,136 @@
+export type RunMode = "ask" | "plan" | "auto";
+export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
+export type VerificationStamp = "passed" | "failed" | "none" | "not_needed";
+export type ResumeDecision = "approve" | "deny" | "revise" | "answer" | "skip";
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  output: string;
+  status: string;
+  subagent?: string | null;
+  parent_id?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface ModelStepMetric {
+  step_index: number;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  has_thinking: boolean;
+  thinking?: string;
+  tool_names: string[];
+  tool_call_ids?: string[];
+  subagent?: string | null;
+}
+
+export interface TurnTrace {
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  steps: ModelStepMetric[];
+}
+
+export interface ChatMessage {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  thinking: string;
+  tool_calls: ToolCallRecord[];
+  checkpoint_id?: string | null;
+  changed_files?: string[];
+  verification_stamp?: VerificationStamp | null;
+  trace?: TurnTrace | null;
+  created_at: string;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string | null;
+  recommended?: boolean;
+}
+
+export interface UserQuestionItem {
+  question: string;
+  options: QuestionOption[];
+}
+
+export interface QuestionAnswer {
+  question: string;
+  selected_option?: string | null;
+  custom_text?: string | null;
+  skipped?: boolean;
+}
+
+export interface PendingInterrupt {
+  kind: "plan_review" | "shell_approval" | "user_question";
+  summary: string;
+  artifact_kind?: string | null;
+  command?: string | null;
+  workspace?: string | null;
+  reason?: string | null;
+  questions?: UserQuestionItem[];
+}
+
+export interface Session {
+  id: string;
+  project_id?: string | null;
+  title: string;
+  workspace_path: string;
+  mode: RunMode;
+  status: SessionStatus;
+  pending_interrupt: PendingInterrupt | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionDetail {
+  session: Session;
+  messages: ChatMessage[];
+  has_more_messages?: boolean;
+}
+
+export interface RevertSessionResponse {
+  session: Session;
+  messages: ChatMessage[];
+  has_more_messages: boolean;
+  reverted_files: string[];
+  rewound_user_prompt: string | null;
+}
+
+export interface MessagePageResponse {
+  messages: ChatMessage[];
+  has_more: boolean;
+}
+
+export interface StreamEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+export interface QueuedPrompt {
+  id: string;
+  content: string;
+  pinnedSkills: string[];
+  createdAt: string;
+}
+
+export interface SteerSessionResponse {
+  accepted: boolean;
+  steer_id: string;
+  session_id: string;
+}
+
+export interface StreamingAssistantDraft {
+  content: string;
+  thinking: string;
+  toolCalls: ToolCallRecord[];
+  steps?: ModelStepMetric[];
+  stepThinkingCursor?: number;
+  startedAtMs?: number;
+  textSplitAfterIndices?: number[];
+  hasTrailingAssistantText?: boolean;
+}

@@ -1,0 +1,67 @@
+import { buildQuery, del, enc, fetchJson, postJson, sendJson, streamSSE, type LLMSettings } from "@/shared/http";
+import type {
+  MessagePageResponse,
+  QuestionAnswer,
+  ResumeDecision,
+  RevertSessionResponse,
+  RunMode,
+  Session,
+  SessionDetail,
+  SteerSessionResponse,
+  StreamEvent,
+} from "./types";
+
+export const sessionsApi = {
+  listSessions: (): Promise<Session[]> => fetchJson("/api/sessions"),
+  createSession: (
+    workspacePath?: string,
+    mode: RunMode = "ask",
+    projectId?: string,
+  ): Promise<Session> =>
+    postJson("/api/sessions", {
+      project_id: projectId ?? null,
+      workspace_path: workspacePath ?? null,
+      mode,
+    }),
+  getSession: (sessionId: string, limit = 20): Promise<SessionDetail> =>
+    fetchJson(`/api/sessions/${enc(sessionId)}${buildQuery({ limit })}`),
+  listMessagesPage: (
+    sessionId: string,
+    beforeId?: string,
+    limit = 20,
+  ): Promise<MessagePageResponse> =>
+    fetchJson(
+      `/api/sessions/${enc(sessionId)}/messages${buildQuery({ limit, before_id: beforeId || undefined })}`,
+    ),
+  updateSession: (
+    sessionId: string,
+    patch: { title?: string; workspace_path?: string; mode?: RunMode },
+  ): Promise<Session> => sendJson("PATCH", `/api/sessions/${enc(sessionId)}`, patch),
+  deleteSession: (sessionId: string): Promise<void> => del(`/api/sessions/${enc(sessionId)}`),
+  revertSessionTurn: (sessionId: string, messageId: string): Promise<RevertSessionResponse> =>
+    postJson(`/api/sessions/${enc(sessionId)}/revert`, { message_id: messageId }),
+  steerSession: (
+    sessionId: string,
+    body: { content: string; pinned_skills?: string[] },
+  ): Promise<SteerSessionResponse> =>
+    postJson(`/api/sessions/${enc(sessionId)}/steer`, {
+      content: body.content,
+      pinned_skills: body.pinned_skills ?? [],
+    }),
+  streamMessage: (
+    sessionId: string,
+    body: { content: string; mode: RunMode; pinned_skills: string[] },
+    settings: LLMSettings,
+    signal: AbortSignal,
+    onEvent: (event: StreamEvent) => void,
+  ): Promise<void> =>
+    streamSSE(`/api/sessions/${enc(sessionId)}/messages/stream`, body, settings, signal, onEvent),
+  streamResume: (
+    sessionId: string,
+    body: { decision: ResumeDecision; feedback: string | null; answers?: QuestionAnswer[] },
+    settings: LLMSettings,
+    signal: AbortSignal,
+    onEvent: (event: StreamEvent) => void,
+  ): Promise<void> =>
+    streamSSE(`/api/sessions/${enc(sessionId)}/resume`, body, settings, signal, onEvent),
+};

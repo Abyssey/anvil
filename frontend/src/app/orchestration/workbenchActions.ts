@@ -1,0 +1,152 @@
+import { errMsg } from "@/shared/ui";
+import { useAgentStore } from "@/features/agent";
+import { artifactsApi, type ArtifactKind, useArtifactsStore } from "@/features/artifacts";
+import { projectsApi, useProjectsStore } from "@/features/projects";
+import { sessionsApi, useSessionsStore } from "@/features/sessions";
+import { useSkillsStore } from "@/features/skills";
+import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
+import { useWorkbenchUiStore } from "@/app/stores/workbenchUiStore";
+import {
+  ensureProjectSession,
+  loadSessionDetail,
+  projectForSession,
+  resetActiveSessionView,
+  resetLifecycleCounters,
+  sessionMatchesProject,
+} from "./sessionLifecycle";
+import { abortActiveStream } from "./streamCoordinator";
+
+export * from "./queueActions";
+export * from "./sessionLifecycle";
+export { abortActiveStream, dispatchTurnForSession, resumeInterrupt, sendMessage, stopStream } from "./streamCoordinator";
+
+export async function bootstrapWorkbench(isMounted: () => boolean = () => true): Promise<void> {
+  useAgentStore.getState().hydrateSettings();
+  try {
+    const [projList, sessionList] = await Promise.all([projectsApi.listProjects(), sessionsApi.listSessions()]);
+    if (!isMounted()) return;
+    useProjectsStore.getState().setProjects(projList);
+    if (sessionList.length > 0) {
+      useSessionsStore.getState().setSessions(sessionList);
+      const matched = projectForSession(projList, sessionList[0]) ?? projList[0];
+      if (matched) useProjectsStore.getState().setActiveProjectId(matched.id);
+      await loadSessionDetail(sessionList[0].id, projList);
+    } else if (projList.length > 0) {
+      useProjectsStore.getState().setActiveProjectId(projList[0].id);
+      const created = await sessionsApi.createSession(projList[0].path, "ask", projList[0].id);
+      if (!isMounted()) return;
+      useSessionsStore.getState().setSessions([created]);
+      await loadSessionDetail(created.id, projList);
+    } else {
+      const defaultWs = await workspaceApi.getDefaultWorkspace();
+      if (!isMounted()) return;
+      const createdProj = await projectsApi.createProject(defaultWs.path);
+      const createdSess = await sessionsApi.createSession(createdProj.path, "ask", createdProj.id);
+      if (!isMounted()) return;
+      useProjectsStore.getState().setProjects([createdProj]);
+      useProjectsStore.getState().setActiveProjectId(createdProj.id);
+      useSessionsStore.getState().setSessions([createdSess]);
+      await loadSessionDetail(createdSess.id, [createdProj]);
+    }
+  } catch (err) {
+    if (isMounted()) useSessionsStore.getState().setStreamError(errMsg(err, "Failed to initialize workspace"));
+  }
+}
+
+export async function selectProject(projectId: string): Promise<void> {
+  const projs = useProjectsStore.getState().projects;
+  const pid = useProjectsStore.getState().activeProjectId;
+  const cur = useSessionsStore.getState().activeSession;
+  const targetProj = projs.find((p) => p.id === projectId);
+  if (!targetProj || (targetProj.id === pid && cur && sessionMatchesProject(cur, targetProj))) return;
+  resetActiveSessionView();
+  useWorkbenchUiStore.getState().setRightDrawerTab("files");
+  useWorkspaceStore.getState().bumpTreeRevision();
+  await ensureProjectSession(targetProj, useSessionsStore.getState().sessions);
+}
+
+export async function addProject(path: string): Promise<void> {
+  useWorkspaceStore.getState().setWorkspaceError(null);
+  resetActiveSessionView();
+  const createdProj = await projectsApi.createProject(path);
+  const nextProjects = [createdProj, ...useProjectsStore.getState().projects.filter((p) => p.id !== createdProj.id)];
+  useProjectsStore.getState().setProjects(nextProjects);
+  useWorkbenchUiStore.getState().setRightDrawerTab("files");
+  useWorkspaceStore.getState().bumpTreeRevision();
+  await ensureProjectSession(createdProj, useSessionsStore.getState().sessions, nextProjects);
+}
+
+export async function removeProject(projectId: string): Promise<void> {
+  const projs = useProjectsStore.getState().projects;
+  const pid = useProjectsStore.getState().activeProjectId;
+  const ss = useSessionsStore.getState().sessions;
+  const targetProj = projs.find((p) => p.id === projectId);
+  const cur = useSessionsStore.getState().activeSession;
+  const isRemovingActive = pid === projectId || Boolean(cur && (cur.project_id === projectId || (targetProj && sessionMatchesProject(cur, targetProj))));
+
+  try { await projectsApi.deleteProject(projectId); }
+  catch (err) { useSessionsStore.getState().setStreamError(errMsg(err, "Failed to remove project")); throw err; }
+  if (isRemovingActive) resetActiveSessionView();
+  const remProj = projs.filter((p) => p.id !== projectId);
+  const remSess = ss.filter((s) => s.project_id !== projectId && !(targetProj && !s.project_id && s.workspace_path === targetProj.path));
+  useProjectsStore.getState().setProjects(remProj);
+  useSessionsStore.getState().setSessions(remSess);
+  if (!isRemovingActive) return;
+  if (remProj[0]) {
+    await ensureProjectSession(remProj[0], remSess, remProj);
+  } else {
+    const refreshed = await projectsApi.listProjects();
+    useProjectsStore.getState().setProjects(refreshed);
+    if (refreshed[0]) await ensureProjectSession(refreshed[0], [], refreshed);
+  }
+}
+
+export async function revertDiffFiles(files?: string[]): Promise<void> {
+  const targetPath = useWorkspaceStore.getState().workspacePath;
+  if (!targetPath || useSessionsStore.getState().isStreaming) return;
+  useSessionsStore.getState().setStreamError(null);
+  try {
+    const diffData = await workspaceApi.revertWorkspaceDiff(targetPath, files);
+    if (useWorkspaceStore.getState().workspacePath === targetPath) {
+      useWorkspaceStore.getState().setDiff(diffData);
+      useWorkspaceStore.getState().bumpTreeRevision();
+    }
+    const session = useSessionsStore.getState().activeSession;
+    if (session) {
+      const artBundle = await artifactsApi.listArtifacts(session.id).catch(() => null);
+      if (artBundle && useSessionsStore.getState().activeSession?.id === session.id) {
+        useArtifactsStore.getState().setArtifacts(artBundle);
+      }
+    }
+  } catch (err) {
+    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to revert workspace diff"));
+    throw err;
+  }
+}
+
+export async function jumpToDiffHunk(path: string, hunkName?: string): Promise<void> {
+  useWorkspaceStore.getState().setDiffFocus({ path, hunkName });
+  useWorkbenchUiStore.getState().setRightDrawerTab("diff");
+  await useWorkspaceStore.getState().refreshDiff();
+}
+
+export async function saveArtifactToWorkspace(kind: ArtifactKind, relativePath: string): Promise<string> {
+  const session = useSessionsStore.getState().activeSession;
+  if (!session) throw new Error("No active session");
+  const res = await artifactsApi.saveArtifactToWorkspace(session.id, kind, useWorkspaceStore.getState().workspacePath, relativePath);
+  useWorkspaceStore.getState().bumpTreeRevision();
+  await useWorkspaceStore.getState().refreshDiff();
+  return res.saved_path;
+}
+
+export function resetAllStores(): void {
+  abortActiveStream();
+  resetLifecycleCounters();
+  useProjectsStore.getState().reset();
+  useWorkspaceStore.getState().reset();
+  useSessionsStore.getState().reset();
+  useAgentStore.getState().reset();
+  useArtifactsStore.getState().reset();
+  useSkillsStore.getState().reset();
+  useWorkbenchUiStore.getState().reset();
+}

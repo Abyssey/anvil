@@ -19,7 +19,8 @@
     "eventsource-parser": "^3.1.1",
     "pele": "^1.13.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@astryxdesign/cli": "^0.7.17",

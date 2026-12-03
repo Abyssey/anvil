@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from backend.app.domains.artifacts import entities as e
 from backend.app.domains.artifacts.walkthrough_diff import build_default_walkthrough_plan
 from backend.app.shared import errors as err
+from backend.app.shared import fs
 
 _KIND_META: dict[e.ArtifactKind, tuple[str, str]] = {
     e.ArtifactKind.IMPLEMENTATION_PLAN: ("implementation_plan.md", "Implementation Plan"),
@@ -41,7 +42,7 @@ class ArtifactStore:
         self._root = artifacts_root.resolve()
         self._root.mkdir(parents=True, exist_ok=True)
     def _sdir(self, session_id: str, *, create: bool) -> Path:
-        target = err.safe_child_dir(self._root, session_id)
+        target = fs.safe_child_dir(self._root, session_id)
         if create:
             target.mkdir(parents=True, exist_ok=True)
         return target
@@ -50,7 +51,7 @@ class ArtifactStore:
     def write_artifact(self, session_id: str, kind: e.ArtifactKind, content: str) -> e.ArtifactDoc:
         fn, title = _KIND_META[kind]
         path = self._sdir(session_id, create=True) / fn
-        err.atomic_write(path, content)
+        fs.atomic_write(path, content)
         ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
         return e.ArtifactDoc(kind=kind, title=title, content=content, updated_at=ts)
     def get_artifact(self, session_id: str, kind: e.ArtifactKind) -> e.ArtifactDoc:
@@ -72,7 +73,7 @@ class ArtifactStore:
         return out
     def save_walkthrough_plan(self, session_id: str, plan: e.WalkthroughPlan) -> None:
         path = self._sdir(session_id, create=True) / "walkthrough_plan.json"
-        err.atomic_write(path, plan.model_dump_json(indent=2))
+        fs.atomic_write(path, plan.model_dump_json(indent=2))
     def get_walkthrough_plan(self, session_id: str) -> e.WalkthroughPlan | None:
         path = self._sdir(session_id, create=False) / "walkthrough_plan.json"
         with contextlib.suppress(FileNotFoundError, IsADirectoryError, ValidationError, ValueError):
@@ -120,7 +121,7 @@ class ArtifactStore:
             raise err.DomainError("Export path must be Markdown.", 400, "INVALID_ARTIFACT_PATH")
         if not rel_posix.lower().endswith(".md") or _is_protected(rel_posix):
             raise err.DomainError("Protected path.", 403, "GOVERNANCE_PATH_PROTECTED")
-        err.atomic_write(target, doc.content)
+        fs.atomic_write(target, doc.content)
         return target
     @staticmethod
     def render_todos_markdown(todos: list[dict[str, object]]) -> str:

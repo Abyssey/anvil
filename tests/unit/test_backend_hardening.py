@@ -26,14 +26,18 @@ from backend.app.domains.agent.harness import DeepAgentHarness, open_checkpointe
 from backend.app.domains.agent.middleware import git_evidence as git_evidence_mod
 from backend.app.domains.agent.middleware.git_evidence import GitEvidenceTracker
 from backend.app.domains.agent.model_adapter import ModelFactory, ReasoningChatOpenAI
-from backend.app.domains.agent.workspace import WorkspaceInspector
 from backend.app.domains.artifacts.store import ArtifactStore
+from backend.app.domains.projects.memory_store import ProjectMemoryStore
+from backend.app.domains.projects.repository import SQLiteProjectRepository
+from backend.app.domains.projects.service import ProjectService, WorkspaceGitMeta
 from backend.app.domains.sessions.entities import RunMode, SessionStatus
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.domains.sessions.service import SessionService
+from backend.app.domains.workspace.inspector import WorkspaceInspector
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
+from backend.app.shared.sqlite import SQLiteDatabase
 from tests.fakes.fake_chat_model import ScriptedReasoningChatModel, ScriptedTurn
 
 
@@ -232,8 +236,24 @@ async def test_stream_message_skips_list_messages_when_langgraph_checkpoint_exis
             return model
 
     async with open_checkpointer(cfg.sqlite_path) as checkpointer:
-        repo = SQLiteSessionRepository(cfg.sqlite_path)
-        await repo.initialize()
+        db = SQLiteDatabase(cfg.sqlite_path)
+        await db.initialize()
+        repo = SQLiteSessionRepository(db)
+        project_repo = SQLiteProjectRepository(db)
+        inspector = WorkspaceInspector()
+
+        async def _val_ws(p: str) -> WorkspaceGitMeta:
+            info = await inspector.validate_workspace(p)
+            return WorkspaceGitMeta(
+                path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
+            )
+
+        projects = ProjectService(
+            default_workspace_path=cfg.default_workspace_path,
+            repo=project_repo,
+            memory_store=ProjectMemoryStore(cfg.memories_root),
+            validate_workspace=_val_ws,
+        )
         artifacts = ArtifactStore(cfg.artifacts_root)
         harness = DeepAgentHarness(
             config=cfg,
@@ -245,9 +265,11 @@ async def test_stream_message_skips_list_messages_when_langgraph_checkpoint_exis
             config=cfg,
             repo=repo,
             artifact_store=artifacts,
-            workspace_inspector=WorkspaceInspector(),
+            workspace_inspector=inspector,
             harness=harness,
-            memories_root=cfg.memories_root,
+            resolve_project=lambda pid, ws: projects.resolve_or_create_project(
+                project_id=pid, workspace_path=ws
+            ),
             on_delete_session_thread=harness.delete_thread,
         )
         sess = await service.create_session(workspace_path=str(workspace), mode=RunMode.ASK)
@@ -351,8 +373,9 @@ async def test_concurrent_same_session_stream_returns_http_409_and_startup_recov
     cfg.ensure_directories()
 
     # Pre-seed a crashed session stuck in RUNNING status before app startup
-    pre_repo = SQLiteSessionRepository(cfg.sqlite_path)
-    await pre_repo.initialize()
+    pre_db = SQLiteDatabase(cfg.sqlite_path)
+    await pre_db.initialize()
+    pre_repo = SQLiteSessionRepository(pre_db)
     from datetime import UTC, datetime
 
     from backend.app.domains.sessions.entities import Session
@@ -458,8 +481,24 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
             return model
 
     async with open_checkpointer(cfg.sqlite_path) as checkpointer:
-        repo = SQLiteSessionRepository(cfg.sqlite_path)
-        await repo.initialize()
+        db = SQLiteDatabase(cfg.sqlite_path)
+        await db.initialize()
+        repo = SQLiteSessionRepository(db)
+        project_repo = SQLiteProjectRepository(db)
+        inspector = WorkspaceInspector()
+
+        async def _val_ws(p: str) -> WorkspaceGitMeta:
+            info = await inspector.validate_workspace(p)
+            return WorkspaceGitMeta(
+                path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
+            )
+
+        projects = ProjectService(
+            default_workspace_path=cfg.default_workspace_path,
+            repo=project_repo,
+            memory_store=ProjectMemoryStore(cfg.memories_root),
+            validate_workspace=_val_ws,
+        )
         artifacts = ArtifactStore(cfg.artifacts_root)
         harness = DeepAgentHarness(
             config=cfg,
@@ -471,9 +510,11 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
             config=cfg,
             repo=repo,
             artifact_store=artifacts,
-            workspace_inspector=WorkspaceInspector(),
+            workspace_inspector=inspector,
             harness=harness,
-            memories_root=cfg.memories_root,
+            resolve_project=lambda pid, ws: projects.resolve_or_create_project(
+                project_id=pid, workspace_path=ws
+            ),
             on_delete_session_thread=harness.delete_thread,
         )
         sess = await service.create_session(workspace_path=str(workspace), mode=RunMode.AUTO)

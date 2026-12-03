@@ -5,9 +5,9 @@ from __future__ import annotations
 from backend.app.domains.artifacts.walkthrough_diff import (
     ParsedWalkthroughChunk,
     build_default_walkthrough_plan,
-    parse_unified_diff,
     validate_walkthrough_chunks,
 )
+from backend.app.shared.diff_parser import parse_unified_diff
 
 SAMPLE_DIFF = """diff --git a/backend/app/main.py b/backend/app/main.py
 index 1111111..2222222 100644

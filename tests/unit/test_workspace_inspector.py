@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.app.domains.agent.workspace import WorkspaceInspector
+from backend.app.domains.workspace.inspector import WorkspaceInspector
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
 
 

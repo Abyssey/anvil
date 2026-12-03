@@ -17,14 +17,12 @@ from langchain_core.messages import ToolMessage
 from backend.app.domains.agent.checkpoints import TurnCheckpointStore
 from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
 from backend.app.domains.agent.model_adapter import ReasoningChatOpenAI
-from backend.app.domains.agent.run_backends import DynamicRunBackend
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
+from backend.app.domains.agent.sandbox_mounts import VirtualWorkspaceRouter
 from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
-from backend.app.domains.agent.skill_backend import SkillFiles
-from backend.app.domains.agent.workspace import WorkspaceInspector
+from backend.app.domains.agent.skill_mount import ReadOnlySkillMount
 from backend.app.domains.artifacts.entities import ArtifactKind
 from backend.app.domains.artifacts.store import ArtifactStore
-from backend.app.domains.artifacts.walkthrough_diff import parse_unified_diff
 from backend.app.domains.sessions.entities import ChatMessage, RunMode, Session, SessionStatus
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.domains.skills.frontmatter import parse_skill_frontmatter
@@ -33,9 +31,12 @@ from backend.app.domains.skills.registry_client import (
     _StreamChunkReader,
     extract_skill_from_tar_stream,
 )
+from backend.app.domains.workspace.inspector import WorkspaceInspector
+from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import DomainError, LLMSettingsRequiredError
 from backend.app.shared.llm_credentials import LLMCredentials
 from backend.app.shared.logging import SecretRedactionFilter, configure_logging, redact_text
+from backend.app.shared.sqlite import SQLiteDatabase
 
 
 def test_shell_guard_blocks_ast_subshells_wrappers_and_paths() -> None:
@@ -97,7 +98,7 @@ async def test_dynamic_run_backend_normalizes_double_slash_artifacts_in_ask_mode
     bundled = tmp_path / "bundled"
     bundled.mkdir()
 
-    ro_backend = DynamicRunBackend(bundled, read_only_workspace=True)
+    ro_backend = VirtualWorkspaceRouter(bundled, read_only_workspace=True)
     ask_cat = RunCatalog(
         session_id="sess1",
         workspace_path=ws,
@@ -111,7 +112,7 @@ async def test_dynamic_run_backend_normalizes_double_slash_artifacts_in_ask_mode
         assert "read-only in Ask mode" in blocked_art.error
         assert not (art_dir / "walkthrough.md").exists()
 
-    rw_backend = DynamicRunBackend(bundled, read_only_workspace=False)
+    rw_backend = VirtualWorkspaceRouter(bundled, read_only_workspace=False)
     auto_cat = RunCatalog(
         session_id="sess1",
         workspace_path=ws,
@@ -165,7 +166,7 @@ def test_skill_files_and_subdir_agents_ignore_external_symlinks(tmp_path: Path) 
 
     bundled = tmp_path / "bundled"
     bundled.mkdir()
-    sf = SkillFiles(bundled)
+    sf = ReadOnlySkillMount(bundled)
     catalog = RunCatalog(
         session_id="s1",
         workspace_path=ws,
@@ -224,9 +225,7 @@ async def test_workspace_revert_diff_preserves_symlink_target_and_blocks_git_rep
     await inspector.revert_diff(str(ws))
     assert not (ws / "untracked_link.py").exists()
     assert tracked.is_file() and tracked.read_text(encoding="utf-8") == "KEEP = True\n"
-
-    with pytest.raises(DomainError):
-        await inspector.save_trace_report(str(ws), ".git/evil.md", "# Evil")
+    assert not hasattr(inspector, "save_trace_report")
 
 
 def test_logging_redacts_basic_auth_escaped_json_and_uvicorn_filter() -> None:
@@ -382,8 +381,9 @@ async def test_sqlite_repository_indexes_and_rowid_ordering_under_clock_skew(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "sessions.db"
-    repo = SQLiteSessionRepository(db_path)
-    await repo.initialize()
+    db = SQLiteDatabase(db_path)
+    await db.initialize()
+    repo = SQLiteSessionRepository(db)
 
     import aiosqlite
 
@@ -662,7 +662,7 @@ def test_extract_thinking_and_model_step_metric_fields() -> None:
     from langchain_core.messages import AIMessage
 
     from backend.app.domains.agent.cjk_guard import CjkAllowance
-    from backend.app.domains.agent.harness import _extract_thinking
+    from backend.app.domains.agent.stream_events import extract_thinking
     from backend.app.domains.sessions.entities import ModelStepMetric
 
     alw = CjkAllowance()
@@ -671,7 +671,7 @@ def test_extract_thinking_and_model_step_metric_fields() -> None:
         content=[{"type": "thinking", "thinking": "Step 1 분석 중 配置文件"}],
         additional_kwargs={"reasoning_content": "초기 컨텍스트 확인"},
     )
-    extracted = _extract_thinking(msg, alw)
+    extracted = extract_thinking(msg, alw)
     assert "초기 컨텍스트 확인" in extracted
     assert "Step 1 분석 중" in extracted
     assert "配置文件" not in extracted

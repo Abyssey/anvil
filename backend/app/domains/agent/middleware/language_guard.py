@@ -15,6 +15,7 @@ from langgraph.types import Command
 
 from backend.app.domains.agent import cjk_guard as cg
 from backend.app.domains.agent import run_context as rc
+from backend.app.shared import fs
 from backend.app.shared.errors import PathEscapeError
 
 logger = logging.getLogger(__name__)
@@ -68,17 +69,17 @@ def _sanitize_ai(msg: AIMessage, alw: cg.CjkAllowance) -> AIMessage:
 
 def _existing_cjk(cat: rc.RunCatalog, raw_vpath: str) -> set[str]:
     clean = "/" + raw_vpath.strip().lstrip("/")
-    if rc.has_virtual_prefix(clean, "skills"):
+    if fs.has_virtual_prefix(clean, "skills"):
         return set()
-    if rc.has_virtual_prefix(clean, "artifacts"):
+    if fs.has_virtual_prefix(clean, "artifacts"):
         base, rel = cat.artifacts_dir, clean.removeprefix("/artifacts")
-    elif rc.has_virtual_prefix(clean, "memories/project"):
+    elif fs.has_virtual_prefix(clean, "memories/project"):
         base, rel = cat.project_memory_dir, clean.removeprefix("/memories/project")
     else:
         base, rel = cat.workspace_path, clean
     with suppress(OSError, PathEscapeError):
         if (
-            base and (t := rc.resolve_confined(base.resolve(), rel, reject_root=True)).is_file()
+            base and (t := fs.resolve_confined(base.resolve(), rel, reject_root=True)).is_file()
             and b"\x00" not in (raw := t.read_bytes()[:512_000])
         ):
             return cg.extract_cjk_han_chars(raw.decode("utf-8", errors="ignore"))

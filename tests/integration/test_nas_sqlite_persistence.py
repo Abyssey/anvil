@@ -17,9 +17,10 @@ from langgraph.checkpoint.base import empty_checkpoint
 
 from backend.app.domains.agent.harness import open_checkpointer
 from backend.app.domains.agent.model_adapter import ModelFactory
+from backend.app.domains.projects.entities import Project
+from backend.app.domains.projects.repository import SQLiteProjectRepository
 from backend.app.domains.sessions.entities import (
     ChatMessage,
-    Project,
     RunMode,
     Session,
     SessionStatus,
@@ -28,6 +29,7 @@ from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
+from backend.app.shared.sqlite import SQLiteDatabase
 from tests.fakes.fake_chat_model import ScriptedReasoningChatModel, ScriptedTurn
 
 
@@ -265,10 +267,12 @@ async def test_single_pod_single_process_delete_mode_concurrent_locks_and_recove
     now = datetime.now(UTC)
 
     async with open_checkpointer(nas_db, journal_mode="DELETE", busy_timeout_ms=15_000) as saver:
-        repo = SQLiteSessionRepository(nas_db, journal_mode="DELETE", busy_timeout_ms=15_000)
-        await repo.initialize()
+        db = SQLiteDatabase(nas_db, journal_mode="DELETE", busy_timeout_ms=15_000)
+        await db.initialize()
+        project_repo = SQLiteProjectRepository(db)
+        repo = SQLiteSessionRepository(db)
 
-        project = await repo.create_project(
+        project = await project_repo.create_project(
             Project(
                 id="proj-nas",
                 name="nas-repo",
@@ -326,8 +330,9 @@ async def test_single_pod_single_process_delete_mode_concurrent_locks_and_recove
 
     # Reopen after simulated process restart and verify zero lost writes or corrupted checkpoints
     async with open_checkpointer(nas_db, journal_mode="DELETE") as saver2:
-        repo2 = SQLiteSessionRepository(nas_db, journal_mode="DELETE")
-        await repo2.initialize()
+        db2 = SQLiteDatabase(nas_db, journal_mode="DELETE")
+        await db2.initialize()
+        repo2 = SQLiteSessionRepository(db2)
         recovered_msgs = await repo2.list_messages("sess-nas")
         assert len(recovered_msgs) == 12
         recovered_tuple = await saver2.aget_tuple(
@@ -374,11 +379,11 @@ def test_startup_aborts_immediately_on_invalid_journal_mode_or_inaccessible_data
 
 def test_no_web_ui_settings_exposed_for_data_dir_or_sqlite_journal_mode() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    settings_ts = (repo_root / "frontend" / "src" / "state" / "settings.ts").read_text(
+    settings_ts = (repo_root / "frontend" / "src" / "shared" / "settings.ts").read_text(
         encoding="utf-8"
     )
     settings_dialog = (
-        repo_root / "frontend" / "src" / "components" / "settings" / "SettingsDialog.tsx"
+        repo_root / "frontend" / "src" / "features" / "agent" / "components" / "SettingsDialog.tsx"
     ).read_text(encoding="utf-8")
     for forbidden in ("DATA_DIR", "SQLITE_JOURNAL_MODE", "journalMode", "sqliteJournalMode"):
         assert forbidden not in settings_ts

@@ -11,6 +11,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
 from backend.app.domains.agent import run_context as rc
+from backend.app.shared import fs
 from backend.app.shared.errors import PathEscapeError
 
 _MAX_BYTES = 16 * 1024
@@ -62,12 +63,12 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
         if (
             cat is None or not isinstance(res, ToolMessage) or not isinstance(res.content, str)
             or request.tool_call.get("name") != "read_file"
-            or not isinstance(raw_p, str) or rc.is_non_workspace_virtual_path(raw_p)
+            or not isinstance(raw_p, str) or fs.is_non_workspace_virtual_path(raw_p)
         ):
             return res
         ws = cat.workspace_path.resolve()
         try:
-            start = ws / rc.resolve_confined(ws, raw_p).relative_to(ws).parent
+            start = ws / fs.resolve_confined(ws, raw_p).relative_to(ws).parent
         except PathEscapeError:
             return res
         mem = request.state.get("memory_contents") if isinstance(request.state, Mapping) else None

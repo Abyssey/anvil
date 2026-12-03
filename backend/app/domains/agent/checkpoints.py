@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.app.domains.agent import run_context as rc
+from backend.app.shared import fs
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ class CheckpointCapture:
         clean = virtual_or_rel_path.strip().lstrip("/")
         known = self._scan[0] if self._scan else {}
         if (
-            clean and not rc.is_non_workspace_virtual_path(clean)
+            clean and not fs.is_non_workspace_virtual_path(clean)
             and clean not in known and clean not in self._extra
         ):
             entry = await asyncio.to_thread(
@@ -88,7 +89,7 @@ class TurnCheckpointStore:
     def __init__(self, checkpoints_root: Path) -> None:
         self._root = checkpoints_root.resolve()
     def session_dir(self, session_id: str) -> Path:
-        return rc.resolve_confined(self._root, rc.validate_safe_id(session_id), reject_root=True)
+        return fs.resolve_confined(self._root, fs.validate_safe_id(session_id), reject_root=True)
     def delete_session_checkpoints(self, session_id: str) -> None:
         if (sdir := self.session_dir(session_id)).exists():
             shutil.rmtree(sdir, ignore_errors=True)
@@ -97,7 +98,7 @@ class TurnCheckpointStore:
     def _write_blob(self, blobs_dir: Path, raw: bytes) -> str:
         digest = hashlib.sha256(raw).hexdigest()
         if not (blob_path := blobs_dir / digest).exists():
-            rc.atomic_write(blob_path, raw)
+            fs.atomic_write(blob_path, raw)
         return digest
 
     def snapshot_single_file(
@@ -105,7 +106,7 @@ class TurnCheckpointStore:
     ) -> dict[str, Any] | None:
         root = workspace_path.resolve()
         with suppress(PathEscapeError, OSError):
-            target = rc.resolve_confined(root, rel_path, reject_root=True)
+            target = fs.resolve_confined(root, rel_path, reject_root=True)
             if any(p in rc.CP_IGNORED for p in target.relative_to(root).parts):
                 return None
             if not target.exists():
@@ -207,7 +208,7 @@ class TurnCheckpointStore:
             "created_at": datetime.now(UTC).isoformat(),
             "changed_files": changed, "baseline_files": baseline,
         }, ensure_ascii=False, indent=2).encode("utf-8")
-        rc.atomic_write(self.session_dir(cap.session_id) / "turns" / f"{cid}.json", raw)
+        fs.atomic_write(self.session_dir(cap.session_id) / "turns" / f"{cid}.json", raw)
         return cid, changed
 
     async def revert_checkpoints(
@@ -223,15 +224,15 @@ class TurnCheckpointStore:
         sdir = self.session_dir(session_id)
         turns_dir, blobs_dir, manifests, ops = sdir / "turns", sdir / "blobs", [], []
         for cid in checkpoint_ids:
-            if not (mpath := turns_dir / f"{rc.validate_safe_id(cid)}.json").is_file():
+            if not (mpath := turns_dir / f"{fs.validate_safe_id(cid)}.json").is_file():
                 continue
             raw_files = json.loads(mpath.read_text(encoding="utf-8")).get("baseline_files") or {}
             for rel_path, entry in raw_files.items():
                 if isinstance(rel_path, str) and isinstance(entry, dict):
-                    target, _ = rc.resolve_lexical_confined(root, rel_path)
+                    target, _ = fs.resolve_lexical_confined(root, rel_path)
                     blob: Path | None = None
                     if entry.get("existed"):
-                        blob = blobs_dir / rc.validate_safe_id(str(entry.get("sha256") or ""))
+                        blob = blobs_dir / fs.validate_safe_id(str(entry.get("sha256") or ""))
                         if not blob.is_file():
                             msg = f"Checkpoint blob missing for '{rel_path}'."
                             raise DomainError(msg, status_code=409, code="CHECKPOINT_BLOB_MISSING")
@@ -245,7 +246,7 @@ class TurnCheckpointStore:
             elif target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
             if blob is not None:
-                rc.atomic_write(target, blob.read_bytes(), mode=mode)
+                fs.atomic_write(target, blob.read_bytes(), mode=mode)
             else:
                 cur = target.parent
                 while cur != root and cur.is_relative_to(root):

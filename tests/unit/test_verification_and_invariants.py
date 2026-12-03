@@ -20,11 +20,12 @@ from backend.app.domains.agent.middleware.verification import (
 )
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
 from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
-from backend.app.domains.artifacts.walkthrough_diff import parse_unified_diff
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.domains.skills.store import SkillStore
 from backend.app.shared.config import AppConfig
+from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import PathEscapeError
+from backend.app.shared.sqlite import SQLiteDatabase
 
 
 def _read_workspace_tree(root: Path) -> dict[str, bytes]:
@@ -368,8 +369,9 @@ async def test_legacy_sqlite_transcript_migration_and_diff_parser_invariants(
             """
         )
 
-    repo = SQLiteSessionRepository(db_path)
-    await repo.initialize()
+    db = SQLiteDatabase(db_path)
+    await db.initialize()
+    repo = SQLiteSessionRepository(db)
     loaded = await repo.list_messages("legacy-s1")
     assert [m.id for m in loaded] == ["m-old-1", "m-old-2"]
     assert loaded[1].content == "Legacy reply"

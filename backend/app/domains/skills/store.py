@@ -108,7 +108,21 @@ class SkillStore:
         self, *, bundled_dir: Path, global_dir: Path, registry_client: rc.SkillsRegistryProtocol
     ) -> None:
         self._bundled_dir, self._global_dir = bundled_dir.resolve(), global_dir.resolve()
-        self.registry = registry_client
+        self._registry = registry_client
+
+    async def browse_catalog(
+        self, *, tab: e.CatalogTab = "all-time", page: int = 0
+    ) -> e.SkillCatalogPage:
+        return await self._registry.browse(tab=tab, page=page)
+
+    async def search_catalog(self, *, query: str, limit: int = 20) -> list[e.RemoteSkillSummary]:
+        return await self._registry.search(query=query, limit=limit)
+
+    async def preview_remote(
+        self, *, source: str, skill_id: str | None = None
+    ) -> e.SkillPreview:
+        src, sid = rc.normalize_skill_source_input(source, skill_id)
+        return await self._registry.preview_remote_skill(source=src, skill_id=sid)
     def _managed_root(
         self, scope: Literal["global", "workspace"], ws_path: str | None
     ) -> tuple[Path, str]:
@@ -160,7 +174,7 @@ class SkillStore:
         raise DomainError(f"Skill '{sname}' not found in '{scope}'.", 404, "SKILL_NOT_FOUND")
     async def install(self, req: e.SkillInstallRequest) -> e.InstalledSkill:
         root, lbl = self._managed_root(req.scope, req.workspace_path)
-        pkg = await self.registry.fetch_skill_archive(
+        pkg = await self._registry.fetch_skill_archive(
             *rc.normalize_skill_source_input(req.source, req.skill_id)
         )
         inst = await asyncio.to_thread(_write_pkg, root, pkg, scope=req.scope, label=lbl)

@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
 from backend.app.domains.agent.shell_guard import ShellGuard
-from backend.app.domains.agent.skill_backend import SkillFiles
+from backend.app.domains.agent.skill_mount import ReadOnlySkillMount
 from backend.app.domains.skills.entities import SkillInstallRequest
 from backend.app.domains.skills.frontmatter import (
     MAX_SKILL_FILE_SIZE,
@@ -536,7 +536,7 @@ async def test_skill_files_precedence_bundled_lt_global_lt_workspace(tmp_path: P
     _write_local_skill(global_dir, "shared-skill", "from-global")
     _write_local_skill(global_dir, "only-global", "only-global")
 
-    sf = SkillFiles(bundled, global_skills_dir=global_dir)
+    sf = ReadOnlySkillMount(bundled, global_skills_dir=global_dir)
     catalog = RunCatalog(
         session_id="s-1",
         workspace_path=workspace,

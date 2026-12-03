@@ -14,6 +14,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from backend.app.domains.agent import run_context as rc
+from backend.app.shared import fs
 
 logger = logging.getLogger(__name__)
 VerificationStamp = Literal["passed", "failed", "none", "not_needed"]
@@ -74,7 +75,7 @@ class VerificationLoopMiddleware(AgentMiddleware):
         is_err = isinstance(res, ToolMessage) and getattr(res, "status", None) == "error"
         if tname in rc.WS_MUTATING_TOOLS:
             fp = str(args.get("file_path") or "")
-            if not is_err and not rc.is_non_workspace_virtual_path(fp):
+            if not is_err and not fs.is_non_workspace_virtual_path(fp):
                 tr.record_workspace_mutation()
         elif tname == "execute" and isinstance(res, ToolMessage):
             cmd, txt = str(args.get("command") or ""), str(res.content)

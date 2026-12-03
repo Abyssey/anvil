@@ -114,7 +114,7 @@ def test_real_openai_wire_sse_onboarding_and_plan_hitl(tmp_path: Path) -> None:
         app = create_app(config=cfg)
 
         with TestClient(app) as client:
-            ping = client.post("/api/workspace/llm-ping", headers=headers)
+            ping = client.post("/api/agent/llm-ping", headers=headers)
             assert ping.status_code == 200
             assert ping.json()["ok"] is True
             assert ping.json()["base_url"] == base_url

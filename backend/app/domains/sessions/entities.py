@@ -1,3 +1,5 @@
+"""Session domain entities (conversations, messages, trace metrics, HITL)."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -10,15 +12,20 @@ from pydantic import BaseModel, Field
 def _now() -> datetime:
     return datetime.now(UTC)
 
+
 class RunMode(StrEnum):
     ASK = "ask"
     PLAN = "plan"
     AUTO = "auto"
+
+
 class SessionStatus(StrEnum):
     IDLE = "idle"
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
     ERROR = "error"
+
+
 class ToolCallRecord(BaseModel):
     id: str = ""
     name: str
@@ -28,6 +35,8 @@ class ToolCallRecord(BaseModel):
     subagent: str | None = None
     parent_id: str | None = None
     duration_ms: int | None = None
+
+
 class ModelStepMetric(BaseModel):
     step_index: int
     duration_ms: int = 0
@@ -38,11 +47,15 @@ class ModelStepMetric(BaseModel):
     tool_names: list[str] = []
     tool_call_ids: list[str] = []
     subagent: str | None = None
+
+
 class TurnTrace(BaseModel):
     duration_ms: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     steps: list[ModelStepMetric] = []
+
+
 class ChatMessage(BaseModel):
     id: str
     session_id: str
@@ -55,18 +68,26 @@ class ChatMessage(BaseModel):
     verification_stamp: Literal["passed", "failed", "none", "not_needed"] | None = None
     trace: TurnTrace | None = None
     created_at: datetime = Field(default_factory=_now)
+
+
 class QuestionOption(BaseModel):
     label: str
     description: str | None = None
     recommended: bool = False
+
+
 class UserQuestionItem(BaseModel):
     question: str
     options: list[QuestionOption] = []
+
+
 class QuestionAnswer(BaseModel):
     question: str
     selected_option: str | None = None
     custom_text: str | None = None
     skipped: bool = False
+
+
 class PendingInterrupt(BaseModel):
     kind: Literal["plan_review", "shell_approval", "user_question"]
     summary: str
@@ -75,20 +96,8 @@ class PendingInterrupt(BaseModel):
     workspace: str | None = None
     reason: str | None = None
     questions: list[UserQuestionItem] = []
-class Project(BaseModel):
-    id: str
-    name: str
-    path: str
-    is_git_repo: bool = False
-    branch: str = ""
-    created_at: datetime = Field(default_factory=_now)
-    updated_at: datetime = Field(default_factory=_now)
-class ProjectMemory(BaseModel):
-    project_id: str
-    content: str = ""
-    updated_at: datetime | None = None
-    has_repo_agents_md: bool = False
-    max_bytes: int = 32 * 1024
+
+
 class Session(BaseModel):
     id: str
     project_id: str | None = None
@@ -99,15 +108,21 @@ class Session(BaseModel):
     pending_interrupt: PendingInterrupt | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
+
+
 class StreamEvent(BaseModel):
     event: str
     data: dict[str, object] = {}
+
+
 class RevertSessionResult(BaseModel):
     session: Session
     messages: list[ChatMessage]
     has_more_messages: bool = False
     reverted_files: list[str] = []
     rewound_user_prompt: str | None = None
+
+
 class SteerSessionResult(BaseModel):
     accepted: bool = True
     steer_id: str

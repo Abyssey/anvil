@@ -15,8 +15,11 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import SystemMessage
 
 from backend.app.domains.agent.model_adapter import ModelFactory
-from backend.app.domains.agent.run_backends import DynamicGuardedShellBackend, DynamicRunBackend
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
+from backend.app.domains.agent.sandbox_mounts import (
+    GuardedLocalShellSandbox,
+    VirtualWorkspaceRouter,
+)
 from backend.app.domains.agent.shell_guard import ShellGuard
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
@@ -496,8 +499,8 @@ async def test_dynamic_run_backend_offload_routes_under_artifacts_not_repo(
     skills_dir = tmp_path / "bundled_skills"
     skills_dir.mkdir(parents=True)
 
-    ask_backend = DynamicRunBackend(skills_dir, read_only_workspace=True)
-    shell_backend = DynamicGuardedShellBackend(skills_dir)
+    ask_backend = VirtualWorkspaceRouter(skills_dir, read_only_workspace=True)
+    shell_backend = GuardedLocalShellSandbox(skills_dir)
 
     for backend in (ask_backend, shell_backend):
         assert isinstance(backend, CompositeBackend)
@@ -669,7 +672,7 @@ def test_project_memory_store_rejects_path_traversal_and_subdir_clear_session(
     tmp_path: Path,
 ) -> None:
     from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
-    from backend.app.domains.sessions.memory_store import ProjectMemoryStore
+    from backend.app.domains.projects.memory_store import ProjectMemoryStore
     from backend.app.shared.errors import PathEscapeError
 
     store = ProjectMemoryStore(tmp_path / "memories")

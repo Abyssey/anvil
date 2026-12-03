@@ -3,8 +3,8 @@ import "@astryxdesign/core/astryx.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { App } from "./App";
-import { ColorModeProvider } from "./state/colorMode";
+import { App } from "@/app/App";
+import { ColorModeProvider } from "@/shared/colorMode";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

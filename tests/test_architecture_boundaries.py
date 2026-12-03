@@ -1,4 +1,4 @@
-"""AST boundary tests enforcing DDD Bounded Context invariants."""
+"""AST boundary tests enforcing the 6-domain Modular Monolith & encapsulation invariants."""
 
 from __future__ import annotations
 
@@ -43,17 +43,27 @@ def _assert_stdlib_only(py_file: Path, *, extra: frozenset[str] = frozenset()) -
     assert not non_stdlib, f"{py_file} must import allowed modules only; found: {non_stdlib}"
 
 
-def _assert_stdlib_or_pydantic(py_file: Path) -> None:
-    if not py_file.exists():
-        return
-    allowed = STDLIB_MODULES | {"pydantic"}
+def _assert_allowed_prefixes(
+    py_file: Path,
+    *,
+    allowed_top: frozenset[str],
+    allowed_exact_modules: frozenset[str] = frozenset(),
+) -> None:
     imports = _extract_imports(py_file)
-    disallowed = sorted(m for m in imports if _top_level(m) not in allowed)
-    assert not disallowed, f"{py_file} must import stdlib/pydantic only; found: {disallowed}"
+    disallowed = sorted(
+        m
+        for m in imports
+        if _top_level(m) not in allowed_top and m not in allowed_exact_modules
+    )
+    assert not disallowed, f"{py_file} imports disallowed modules: {disallowed}"
 
 
 def _has_prefix(module_name: str, prefixes: tuple[str, ...]) -> bool:
     return any(module_name == prefix or module_name.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _domain_prefixes(name: str) -> tuple[str, str]:
+    return (f"backend.app.domains.{name}", f"domains.{name}")
 
 
 def test_pure_stdlib_domain_modules() -> None:
@@ -63,58 +73,125 @@ def test_pure_stdlib_domain_modules() -> None:
         extra=frozenset({"tree_sitter", "tree_sitter_bash"}),
     )
     _assert_stdlib_only(
-        BACKEND_APP / "domains" / "artifacts" / "walkthrough_diff.py",
+        BACKEND_APP / "shared" / "diff_parser.py",
         extra=frozenset({"unidiff"}),
     )
+    _assert_stdlib_only(BACKEND_APP / "domains" / "artifacts" / "walkthrough_diff.py")
     _assert_stdlib_only(BACKEND_APP / "shared" / "logging.py")
 
 
-def test_pure_shared_modules_zero_fastapi() -> None:
-    forbidden = ("fastapi", "starlette")
-    for rel in ("errors.py", "llm_credentials.py", "config.py", "logging.py"):
+def test_pure_shared_modules_and_errors_purity() -> None:
+    forbidden_http = ("fastapi", "starlette")
+    for rel in (
+        "errors.py",
+        "fs.py",
+        "diff_types.py",
+        "diff_parser.py",
+        "sqlite.py",
+        "llm_credentials.py",
+        "config.py",
+        "logging.py",
+    ):
         py_file = BACKEND_APP / "shared" / rel
         assert py_file.exists(), f"Expected shared module missing: {py_file}"
-        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
+        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden_http))
         assert not bad, f"{py_file} must not import FastAPI/Starlette: {bad}"
+
+    errors_imports = _extract_imports(BACKEND_APP / "shared" / "errors.py")
+    bad_io = sorted(
+        m for m in errors_imports if _has_prefix(m, ("os", "pathlib", "shutil", "uuid"))
+    )
+    assert not bad_io, f"shared/errors.py must be pure error models without file I/O: {bad_io}"
 
 
 def test_pure_domain_entities_stdlib_and_pydantic_only() -> None:
-    _assert_stdlib_or_pydantic(BACKEND_APP / "domains" / "sessions" / "entities.py")
-    _assert_stdlib_or_pydantic(BACKEND_APP / "domains" / "artifacts" / "entities.py")
-    _assert_stdlib_or_pydantic(BACKEND_APP / "domains" / "skills" / "entities.py")
+    for dom in ("projects", "sessions", "skills"):
+        _assert_allowed_prefixes(
+            BACKEND_APP / "domains" / dom / "entities.py",
+            allowed_top=STDLIB_MODULES | {"pydantic"},
+        )
+    for dom in ("workspace", "artifacts"):
+        _assert_allowed_prefixes(
+            BACKEND_APP / "domains" / dom / "entities.py",
+            allowed_top=STDLIB_MODULES | {"pydantic"},
+            allowed_exact_modules=frozenset({"backend.app.shared.diff_types"}),
+        )
 
 
-def test_agent_middleware_isolation() -> None:
-    middleware_dir = BACKEND_APP / "domains" / "agent" / "middleware"
-    if not middleware_dir.exists():
-        return
-    forbidden = ("backend.app.domains.sessions", "domains.sessions", "fastapi", "starlette")
-    for py_file in middleware_dir.rglob("*.py"):
-        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates agent middleware isolation: {bad}"
-
-
-def test_agent_domain_isolation() -> None:
-    agent_dir = BACKEND_APP / "domains" / "agent"
-    if not agent_dir.exists():
-        return
-    forbidden = ("backend.app.domains.sessions", "domains.sessions", "fastapi", "starlette")
-    for py_file in agent_dir.rglob("*.py"):
+def test_projects_domain_isolation() -> None:
+    projects_dir = BACKEND_APP / "domains" / "projects"
+    forbidden = (
+        *_domain_prefixes("sessions"),
+        *_domain_prefixes("workspace"),
+        *_domain_prefixes("agent"),
+        *_domain_prefixes("artifacts"),
+        *_domain_prefixes("skills"),
+        "fastapi",
+        "starlette",
+    )
+    for py_file in projects_dir.rglob("*.py"):
         if py_file.name == "router.py":
             continue
         bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates agent domain isolation: {bad}"
+        assert not bad, f"{py_file} violates projects domain isolation: {bad}"
+
+
+def test_workspace_domain_isolation() -> None:
+    ws_dir = BACKEND_APP / "domains" / "workspace"
+    forbidden = (
+        *_domain_prefixes("projects"),
+        *_domain_prefixes("sessions"),
+        *_domain_prefixes("agent"),
+        *_domain_prefixes("artifacts"),
+        *_domain_prefixes("skills"),
+        "fastapi",
+        "starlette",
+        "langchain",
+        "langchain_core",
+        "langchain_openai",
+        "langgraph",
+        "deepagents",
+    )
+    for py_file in ws_dir.rglob("*.py"):
+        if py_file.name == "router.py":
+            continue
+        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
+        assert not bad, f"{py_file} violates workspace domain isolation: {bad}"
+
+
+def test_agent_middleware_and_domain_isolation() -> None:
+    agent_dir = BACKEND_APP / "domains" / "agent"
+    forbidden = (
+        *_domain_prefixes("projects"),
+        *_domain_prefixes("sessions"),
+        "fastapi",
+        "starlette",
+    )
+    for py_file in agent_dir.rglob("*.py"):
+        if py_file.name != "router.py":
+            bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
+            assert not bad, f"{py_file} violates agent domain isolation: {bad}"
+        # Middleware placement invariant: every *Middleware class must live inside middleware/
+        if "middleware" not in py_file.relative_to(agent_dir).parts:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            misplaced = [
+                n.name
+                for n in tree.body
+                if isinstance(n, ast.ClassDef) and n.name.endswith("Middleware")
+            ]
+            assert not misplaced, (
+                f"{py_file} defines Middleware outside domains/agent/middleware/: {misplaced}"
+            )
 
 
 def test_artifacts_domain_isolation() -> None:
     artifacts_dir = BACKEND_APP / "domains" / "artifacts"
-    if not artifacts_dir.exists():
-        return
     forbidden = (
-        "backend.app.domains.sessions",
-        "domains.sessions",
-        "backend.app.domains.agent",
-        "domains.agent",
+        *_domain_prefixes("projects"),
+        *_domain_prefixes("sessions"),
+        *_domain_prefixes("workspace"),
+        *_domain_prefixes("agent"),
+        *_domain_prefixes("skills"),
         "fastapi",
         "starlette",
         "langchain",
@@ -132,15 +209,12 @@ def test_artifacts_domain_isolation() -> None:
 
 def test_skills_domain_isolation() -> None:
     skills_dir = BACKEND_APP / "domains" / "skills"
-    if not skills_dir.exists():
-        return
     forbidden = (
-        "backend.app.domains.sessions",
-        "domains.sessions",
-        "backend.app.domains.agent",
-        "domains.agent",
-        "backend.app.domains.artifacts",
-        "domains.artifacts",
+        *_domain_prefixes("projects"),
+        *_domain_prefixes("sessions"),
+        *_domain_prefixes("workspace"),
+        *_domain_prefixes("agent"),
+        *_domain_prefixes("artifacts"),
         "fastapi",
         "starlette",
     )
@@ -151,14 +225,22 @@ def test_skills_domain_isolation() -> None:
         assert not bad, f"{py_file} violates skills domain isolation: {bad}"
 
 
-def test_routers_are_thin_http_adapters() -> None:
+def test_routers_are_thin_encapsulated_http_adapters() -> None:
     domains_dir = BACKEND_APP / "domains"
-    if not domains_dir.exists():
-        return
-    forbidden = ("sqlite3", "aiosqlite", "deepagents", "langgraph", "subprocess")
+    forbidden_imports = ("sqlite3", "aiosqlite", "deepagents", "langgraph", "subprocess")
+    forbidden_internal_attrs = frozenset({"repo", "memory_store", "registry"})
     for py_file in domains_dir.rglob("router.py"):
-        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
+        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden_imports))
         assert not bad, f"{py_file} must be a thin HTTP adapter; forbidden imports: {bad}"
+        src = py_file.read_text(encoding="utf-8")
+        assert "/trace-report" not in src, f"Dead endpoint /trace-report resurfaced in {py_file}"
+        tree = ast.parse(src, filename=str(py_file))
+        leaks = sorted({
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr in forbidden_internal_attrs
+        })
+        assert not leaks, f"{py_file} bypasses service/store encapsulation via .{leaks}"
 
 
 def test_no_test_doubles_inside_backend_app() -> None:

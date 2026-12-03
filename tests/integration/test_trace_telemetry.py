@@ -131,47 +131,19 @@ def test_wire_sse_emits_model_steps_persists_turn_trace_and_exports_ll_markdown(
             assert trace["output_tokens"] == 65 + 80 + 45
             assert len(trace["steps"]) == 3
 
-            # 3. Export L&L Markdown report safely inside workspace (scrubs secrets & blocks escape)
-            export_ok = client.post(
+            # 3. Legacy /api/workspace/trace-report dead endpoint must be gone (404)
+            removed_resp = client.post(
                 "/api/workspace/trace-report",
                 json={
                     "workspace_path": str(workspace),
                     "rel_path": "docs/AGENT_TRACE_LL.md",
-                    "content": (
-                        "# Agent Trace L&L\nToken sample: Bearer sk-trace-secret-token-999\n"
-                    ),
+                    "content": "# Agent Trace L&L",
                 },
             )
-            assert export_ok.status_code == 200
-            saved_file = workspace / "docs" / "AGENT_TRACE_LL.md"
-            assert saved_file.is_file()
-            saved_text = saved_file.read_text(encoding="utf-8")
-            assert "sk-trace-secret-token-999" not in saved_text
-            assert "[REDACTED]" in saved_text
-
-            # Reject path traversal and governance check file overwrite
-            escape_resp = client.post(
-                "/api/workspace/trace-report",
-                json={
-                    "workspace_path": str(workspace),
-                    "rel_path": "../escape.md",
-                    "content": "# Escape",
-                },
-            )
-            assert escape_resp.status_code == 403
-
-            gov_resp = client.post(
-                "/api/workspace/trace-report",
-                json={
-                    "workspace_path": str(workspace),
-                    "rel_path": "AGENTS.md",
-                    "content": "# Overwrite rules",
-                },
-            )
-            assert gov_resp.status_code == 403
+            assert removed_resp.status_code == 404
 
 
-def test_workspace_prompt_preview_returns_mode_memory_and_subagent_prompts(
+def test_agent_prompt_preview_returns_mode_memory_and_subagent_prompts(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "repo-prompt"
@@ -185,7 +157,7 @@ def test_workspace_prompt_preview_returns_mode_memory_and_subagent_prompts(
     app = create_app(config=cfg)
     with TestClient(app) as client:
         auto_resp = client.get(
-            "/api/workspace/prompt-preview",
+            "/api/agent/prompt-preview",
             params={"path": str(workspace), "mode": "auto"},
         )
         assert auto_resp.status_code == 200
@@ -198,7 +170,7 @@ def test_workspace_prompt_preview_returns_mode_memory_and_subagent_prompts(
         assert sorted(auto_data["subagent_prompts"].keys()) == ["explorer", "reviewer"]
 
         ask_resp = client.get(
-            "/api/workspace/prompt-preview",
+            "/api/agent/prompt-preview",
             params={"path": str(workspace), "mode": "ask"},
         )
         assert ask_resp.status_code == 200

@@ -410,22 +410,42 @@ async def test_stream_cancellation_recovers_session_status_and_saves_partial_mes
 
     import pytest
 
-    from backend.app.domains.agent.harness import DeepAgentHarness, HarnessEvent
-    from backend.app.domains.agent.workspace import WorkspaceInspector
+    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.domains.agent.stream_events import HarnessEvent
     from backend.app.domains.artifacts.store import ArtifactStore
+    from backend.app.domains.projects.memory_store import ProjectMemoryStore
+    from backend.app.domains.projects.repository import SQLiteProjectRepository
+    from backend.app.domains.projects.service import ProjectService, WorkspaceGitMeta
     from backend.app.domains.sessions.entities import RunMode, SessionStatus
     from backend.app.domains.sessions.repository import SQLiteSessionRepository
     from backend.app.domains.sessions.service import SessionService
+    from backend.app.domains.workspace.inspector import WorkspaceInspector
+    from backend.app.shared.sqlite import SQLiteDatabase
 
     workspace = tmp_path / "repo"
     _init_workspace(workspace)
     cfg = AppConfig.for_data_dir(tmp_path / ".data", default_workspace_path=workspace)
     cfg.ensure_directories()
 
-    repo = SQLiteSessionRepository(cfg.sqlite_path)
-    await repo.initialize()
+    db = SQLiteDatabase(cfg.sqlite_path)
+    await db.initialize()
+    repo = SQLiteSessionRepository(db)
+    project_repo = SQLiteProjectRepository(db)
     store = ArtifactStore(cfg.artifacts_root)
     inspector = WorkspaceInspector()
+
+    async def _val_ws(p: str) -> WorkspaceGitMeta:
+        info = await inspector.validate_workspace(p)
+        return WorkspaceGitMeta(
+            path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
+        )
+
+    projects = ProjectService(
+        default_workspace_path=cfg.default_workspace_path,
+        repo=project_repo,
+        memory_store=ProjectMemoryStore(cfg.memories_root),
+        validate_workspace=_val_ws,
+    )
 
     class _CancellingHarness(DeepAgentHarness):
         async def stream_run(  # type: ignore[override]
@@ -453,6 +473,9 @@ async def test_stream_cancellation_recovers_session_status_and_saves_partial_mes
         artifact_store=store,
         workspace_inspector=inspector,
         harness=_CancellingHarness(config=cfg, artifact_store=store),
+        resolve_project=lambda pid, ws: projects.resolve_or_create_project(
+            project_id=pid, workspace_path=ws
+        ),
     )
     created = await service.create_session(workspace_path=str(workspace), mode=RunMode.ASK)
     creds = LLMCredentials(
@@ -472,7 +495,7 @@ async def test_stream_cancellation_recovers_session_status_and_saves_partial_mes
             received.append(ev.event)
 
     assert received == ["thinking", "tool_start", "token"]
-    reloaded, messages = await service.get_session_detail(created.id)
+    reloaded, messages, _ = await service.get_session_detail(created.id)
     assert reloaded.status == SessionStatus.IDLE
     assert reloaded.pending_interrupt is None
     assert len(messages) == 2
