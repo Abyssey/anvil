@@ -24,10 +24,23 @@ if TYPE_CHECKING:
 
 WS_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete"})
 ALL_MUTATING_TOOLS = WS_MUTATING_TOOLS | {"execute"}
+ASK_BLOCKED_TOOLS = ALL_MUTATING_TOOLS | {"write_todos"}
+PLAN_PREAPPROVAL_BLOCKED_TOOLS = frozenset({"delete", "execute", "write_todos"})
 WS_IGNORED = frozenset({
     ".git", "node_modules", ".venv", "__pycache__", "dist", ".data", ".pytest_cache"
 })
 CP_IGNORED = WS_IGNORED | {".mypy_cache", ".ruff_cache"}
+
+
+def tool_name(t: object) -> str:
+    if not isinstance(t, dict):
+        return str(getattr(t, "name", ""))
+    fn = t.get("function")
+    return (
+        fn["name"]
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str)
+        else str(t.get("name") or "")
+    )
 
 
 def validate_safe_id(raw_id: str) -> str:

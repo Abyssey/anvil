@@ -49,10 +49,7 @@ from backend.app.shared.errors import PathEscapeError
 from backend.app.shared.llm_credentials import LLMCredentials
 
 logger = logging.getLogger(__name__)
-_ASK_PERMS = [
-    FilesystemPermission(operations=["write"], paths=["/artifacts/**"], mode="allow"),
-    FilesystemPermission(operations=["write"], paths=["/**"], mode="deny"),
-]
+_ASK_PERMS = [FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")]
 _REC_RE = re.compile(r"^\s*\(recommended\)\s*", re.IGNORECASE)
 _SKIPPED = "(skipped — use recommended default)"
 _ASK_DESC = (
@@ -147,21 +144,45 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
         if (cat := rc.RunContext.current_or_none()) is None:
             return await handler(request)
         tname, args = str(request.tool_call.get("name") or ""), request.tool_call.get("args") or {}
+        approved = bool(request.state.get("plan_approved"))
+        if cat.mode == "ask" and tname in rc.ASK_BLOCKED_TOOLS:
+            return rc.tool_err(
+                request,
+                f"Tool '{tname}' is disabled in Ask mode (strictly read-only). "
+                "Switch to Plan or Auto mode to create or modify files.",
+            )
+        if tname == "task":
+            sub_t = str(args.get("subagent_type") or "").strip()
+            allowed_subs = (
+                {"explorer", "reviewer"}
+                if cat.mode == "auto" or (cat.mode == "plan" and approved)
+                else {"explorer"}
+            )
+            if sub_t not in allowed_subs:
+                opts = ", ".join(f"'{s}'" for s in sorted(allowed_subs))
+                return rc.tool_err(
+                    request, f"Subagent '{sub_t}' is unavailable in this mode (allowed: {opts})."
+                )
         if tname == "write_todos":
+            if cat.mode == "plan" and not approved:
+                return rc.tool_err(
+                    request,
+                    "Plan approval required before tracking todos. "
+                    "Write /artifacts/implementation_plan.md first.",
+                )
             res = await handler(request)
             if isinstance(todos := args.get("todos"), list):
                 md = self._store.render_todos_markdown([t for t in todos if isinstance(t, Mapping)])
                 self._store.write_artifact(cat.session_id, ArtifactKind.TASK, md)
             return res
-        approved = bool(request.state.get("plan_approved"))
         if tname in rc.WS_MUTATING_TOOLS:
             raw_fp = str(args.get("file_path") or "")
             norm = rc.normalize_virtual_path(raw_fp)
             is_art = rc.has_virtual_prefix(norm, "artifacts")
             is_mem = rc.has_virtual_prefix(norm, "memories/project")
-            if cat.mode == "ask" and is_mem:
-                return rc.tool_err(request, "Project memory is read-only in Ask mode.")
-            if cat.mode == "plan" and not is_art and not approved:
+            if cat.mode == "plan" and not approved and (
+                tname == "delete" or norm != "/artifacts/implementation_plan.md"
+            ):
                 lbl = "updating project memory" if is_mem else "editing workspace files"
                 hint = "Write /artifacts/implementation_plan.md first."
                 return rc.tool_err(request, f"Plan approval required before {lbl}. {hint}")
@@ -215,11 +236,6 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                 "Update /artifacts/implementation_plan.md in Korean (한국어)."
             )
             return {"plan_approved": approved, "messages": [HumanMessage(msg)], "jump_to": "model"}
-        if (
-            cat.mode == "ask" and not (cat.artifacts_dir / "walkthrough.md").is_file()
-            and (txt := _last_ai_text(state, cat.cjk_allowance))
-        ):
-            self._store.write_artifact(cat.session_id, ArtifactKind.WALKTHROUGH, txt)
         return None
 
 
@@ -438,10 +454,12 @@ class DeepAgentHarness:
                 permissions=_ASK_PERMS if is_ask else None, skills=["/skills/"],
                 subagents=build_subagents(mode=mode, model=model), checkpointer=self._checkpointer,
                 middleware=[
-                    TodoListMiddleware(), SteeringQueueMiddleware(),
+                    *(() if is_ask else (TodoListMiddleware(),)),
+                    SteeringQueueMiddleware(),
                     run_prompt.RunPromptMiddleware(mode), mem_mw, self._subdir_mw,
                     language_guard.LanguageGuardMiddleware(), tool_errors.ToolErrorMiddleware(),
-                    model_retries.ModelRetryMiddleware(), verification.VerificationLoopMiddleware(),
+                    model_retries.ModelRetryMiddleware(),
+                    *(() if is_ask else (verification.VerificationLoopMiddleware(),)),
                     ArtifactWorkflowMiddleware(artifact_store=self._artifact_store),
                 ],
             )
@@ -462,14 +480,15 @@ class DeepAgentHarness:
         for txt in cjk_texts:
             if txt and txt.strip():
                 alw.absorb_user_text(txt)
+        is_coding = mode in {"plan", "auto"}
         catalog = rc.RunCatalog(
             session_id=sid, project_id=project_id or "", workspace_path=ws, mode=mode,
             artifacts_dir=self._artifact_store.session_dir(sid), project_memory_dir=mem_dir,
             shell_guard=self._shell_guard, secret_values=(creds.api_key,),
-            git_tracker=git_evidence.GitEvidenceTracker(workspace_path=ws),
-            checkpoint_capture=self._checkpoint_store.new_capture(sid, ws),
-            verification_tracker=verification.VerificationTracker(), steering_inbox=[],
-            cjk_allowance=alw, soft_step_limit=self._config.soft_step_limit,
+            git_tracker=git_evidence.GitEvidenceTracker(workspace_path=ws) if is_coding else None,
+            checkpoint_capture=self._checkpoint_store.new_capture(sid, ws) if is_coding else None,
+            verification_tracker=verification.VerificationTracker() if is_coding else None,
+            steering_inbox=[], cjk_allowance=alw, soft_step_limit=self._config.soft_step_limit,
         )
         cfg = {
             "configurable": {"thread_id": sid}, "recursion_limit": self._config.max_recursion_limit
@@ -567,11 +586,14 @@ class DeepAgentHarness:
                     in_tok, out_tok = _token_usage(msg)
                     raw_tcs = getattr(msg, "tool_calls", None) or []
                     tcs = [c for c in raw_tcs if isinstance(c, Mapping)]
+                    step_thk = _extract_thinking(msg, alw)
                     step_d = {
                         "step_index": step_idx, "duration_ms": step_ms, "subagent": sub_lbl,
                         "input_tokens": in_tok, "output_tokens": out_tok,
-                        "has_thinking": _has_thinking(msg),
+                        "has_thinking": bool(step_thk) or _has_thinking(msg),
+                        "thinking": step_thk,
                         "tool_names": [str(tc["name"]) for tc in tcs if tc.get("name")],
+                        "tool_call_ids": [str(tc["id"]) for tc in tcs if tc.get("id")],
                     }
                     seg_steps.append(step_d)
                     evs.append(HarnessEvent("model_step", step_d))
@@ -711,6 +733,23 @@ def _token_usage(msg: object) -> tuple[int, int]:
         int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0),
         int(tu.get("completion_tokens") or tu.get("output_tokens") or 0),
     )
+
+def _extract_thinking(msg: object, alw: CjkAllowance | None) -> str:
+    ak, c = getattr(msg, "additional_kwargs", None), getattr(msg, "content", None)
+    parts: list[str] = []
+    if isinstance(ak, Mapping) and isinstance(rt := ak.get("reasoning_content"), str) and rt:
+        parts.append(rt)
+    if isinstance(c, list):
+        for b in c:
+            if (
+                isinstance(b, Mapping)
+                and b.get("type") in {"thinking", "reasoning"}
+                and isinstance(bt := (b.get("thinking") or b.get("text")), str)
+                and bt
+            ):
+                parts.append(bt)
+    raw = "\n".join(parts).strip()
+    return (alw.strip_unallowed_cjk(raw).strip() if alw else raw)[:4000] if raw else ""
 
 def _has_thinking(msg: object) -> bool:
     ak, c = getattr(msg, "additional_kwargs", None), getattr(msg, "content", None)

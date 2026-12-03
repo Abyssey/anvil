@@ -114,13 +114,13 @@ def test_ask_mode_onboarding_stream_and_save_to_workspace(tmp_path: Path) -> Non
                 tool_calls=[{"name": "read_file", "args": {"file_path": "/app.py"}}],
             ),
             ScriptedTurn(
-                reasoning="Synthesizing onboarding doc.",
+                reasoning="Verify rogue write_file in Ask mode is rejected.",
                 tool_calls=[
                     {
                         "name": "write_file",
                         "args": {
                             "file_path": "/artifacts/walkthrough.md",
-                            "content": "# Code Onboarding\n- Entrypoint: `app.py` (`greet`)",
+                            "content": "# Blocked in Ask",
                         },
                     }
                 ],
@@ -154,8 +154,14 @@ def test_ask_mode_onboarding_stream_and_save_to_workspace(tmp_path: Path) -> Non
         assert "tool_start" in event_names
         assert "tool_end" in event_names
         assert "token" in event_names
-        assert "artifact_updated" in event_names
+        assert "artifact_updated" not in event_names
         assert "done" in event_names
+
+        tool_ends = [data for name, data in events if name == "tool_end"]
+        write_ends = [d for d in tool_ends if d.get("name") == "write_file"]
+        assert len(write_ends) == 1
+        assert write_ends[0]["status"] == "error"
+        assert "disabled in Ask mode" in str(write_ends[0]["output"])
 
         # Check DynamicMemoryMiddleware injected root AGENTS.md into the system prompt on turn 1
         system_messages = [
@@ -168,10 +174,16 @@ def test_ask_mode_onboarding_stream_and_save_to_workspace(tmp_path: Path) -> Non
             "Repo convention: keep modules focused." in str(m.content) for m in system_messages
         )
 
-        artifacts = client.get(f"/api/sessions/{sid}/artifacts").json()["artifacts"]
-        by_kind = {a["kind"]: a for a in artifacts}
-        assert "walkthrough" in by_kind
-        assert "app.py" in by_kind["walkthrough"]["content"]
+        # Ask mode must leave session artifacts completely untouched
+        assert client.get(f"/api/sessions/{sid}/artifacts").json()["artifacts"] == []
+
+        # Seed a walkthrough via ArtifactStore to verify save-to-workspace path confinement
+        from backend.app.domains.artifacts.entities import ArtifactKind
+        from backend.app.domains.artifacts.store import ArtifactStore
+
+        ArtifactStore(cfg.artifacts_root).write_artifact(
+            sid, ArtifactKind.WALKTHROUGH, "# Code Onboarding\n- Entrypoint: `app.py` (`greet`)"
+        )
 
         saved = client.post(
             f"/api/sessions/{sid}/artifacts/walkthrough/save",

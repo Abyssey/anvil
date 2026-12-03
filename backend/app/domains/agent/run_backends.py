@@ -62,11 +62,12 @@ class DynamicRunBackend(CompositeBackend):
         is_mem = rc.has_virtual_prefix(norm, "memories/project")
         if rc.has_dotdot(norm):
             return norm, "Path traversal '..' is not allowed.", is_mem
-        if self._read_only_workspace and not rc.has_virtual_prefix(norm, "artifacts"):
+        cat = rc.RunContext.current_or_none()
+        if self._read_only_workspace or (cat is not None and cat.mode == "ask"):
             lbl = "Project memory" if is_mem else "Workspace"
             return norm, f"{lbl} is read-only in Ask mode.", is_mem
         if is_mem:
-            if rc.RunContext.current().project_memory_dir is None:
+            if (cat or rc.RunContext.current()).project_memory_dir is None:
                 return norm, "Project memory is not configured for this run.", is_mem
             if len(payload.encode("utf-8")) > _MAX_MEM_BYTES:
                 return norm, f"Project memory exceeds maximum size of {_MAX_MEM_BYTES} bytes.", True

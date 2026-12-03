@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
   ArtifactBundle, ArtifactDoc, ArtifactKind, ChatMessage, InstalledSkill, ModelStepMetric,
@@ -8,12 +8,17 @@ import type {
 import { clearLLMSettings, isLLMConfigured, loadLLMSettings, saveLLMSettings, type LLMSettings } from "./settings";
 
 export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
-export type WorkspaceView = "chat" | "trail";
+export type WorkspaceView = "chat" | "split" | "trail";
 export type ResumeDecision = "approve" | "revise" | "deny" | "answer" | "skip";
+
+export interface TrailCameraState {
+  zoom: number; panX: number; panY: number; userAdjusted: boolean; autoFollow: boolean;
+}
 
 export interface StreamingAssistantDraft {
   content: string; thinking: string; toolCalls: ToolCallRecord[]; steps?: ModelStepMetric[];
   startedAtMs: number; textSplitAfterIndices?: number[]; hasTrailingAssistantText?: boolean;
+  stepThinkingCursor?: number;
 }
 
 export interface WorkspaceState {
@@ -25,7 +30,9 @@ export interface WorkspaceState {
   workspaceError: string | null; artifacts: ArtifactBundle; diff: WorkspaceDiff | null;
   diffFocus: { path: string; hunkName?: string } | null; workspaceView?: WorkspaceView; rightDrawerTab: RightDrawerTab;
   activeArtifactTab: ArtifactKind; streamError: string | null; treeRevision: number;
-  rewoundDraft?: { text: string; seq: number } | null; queuedMessages?: QueuedPrompt[]; isQueuePaused?: boolean;
+  composerDraft?: string; rewoundDraft?: { text: string; seq: number } | null;
+  queuedMessages?: QueuedPrompt[]; isQueuePaused?: boolean;
+  trailFocusNode?: { nodeId: string; seq: number } | null;
 }
 
 export interface WorkspaceActions {
@@ -49,6 +56,11 @@ export interface WorkspaceActions {
   revertDiffFiles: (files?: string[]) => Promise<void>;
   saveArtifactToWorkspace: (kind: ArtifactKind, relativePath: string) => Promise<string>;
   saveTraceReport?: (relativePath: string, content: string) => Promise<string>;
+  setComposerDraft?: (draft: string) => void;
+  dismissStreamError?: () => void;
+  getTrailCamera?: (sessionId: string) => TrailCameraState | null;
+  saveTrailCamera?: (sessionId: string, camera: TrailCameraState) => void;
+  focusTrailNode?: (nodeId: string) => void;
 }
 
 export interface WorkspaceMeta { configured: boolean }
@@ -143,9 +155,12 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   const [activeArtifactTab, setActiveArtifactTab] = useState<ArtifactKind>("walkthrough");
   const [streamError, setStreamError] = useState<string | null>(null);
   const [treeRevision, setTreeRevision] = useState(0);
+  const [composerDraft, setComposerDraft] = useState("");
   const [rewoundDraft, setRewoundDraft] = useState<{ text: string; seq: number } | null>(null);
+  const [trailFocusNode, setTrailFocusNode] = useState<{ nodeId: string; seq: number } | null>(null);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedPrompt[]>>({});
   const [queuePausedBySession, setQueuePausedBySession] = useState<Record<string, boolean>>({});
+  const trailCamerasRef = useRef<Record<string, TrailCameraState>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const manualStopRef = useRef(false);
@@ -213,7 +228,9 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
     setHasMoreMessages(false);
     setIsLoadingOlderMessages(false);
     setPinnedSkills([]);
+    setComposerDraft("");
     setRewoundDraft(null);
+    setTrailFocusNode(null);
   }, []);
 
   const refreshInstalledSkills = useCallback(async () => {
@@ -411,13 +428,20 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
   }, [addProject]);
 
   const setMode = useCallback(async (nextMode: RunMode) => {
-    setModeState(nextMode);
+    const prevMode = snapRef.current.mode;
     const cur = activeSessionRef.current;
-    if (!cur) return;
-    const updated = await apiClient.updateSession(cur.id, { mode: nextMode });
-    if (activeSessionRef.current?.id === updated.id) setActiveSession(updated);
-    setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-  }, []);
+    if (!cur) { setModeState(nextMode); return; }
+    if (isStreamingRef.current || cur.pending_interrupt) return;
+    setModeState(nextMode);
+    try {
+      const updated = await apiClient.updateSession(cur.id, { mode: nextMode });
+      if (activeSessionRef.current?.id === updated.id) applyActiveSession(updated);
+      else setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      if (activeSessionRef.current?.id === cur.id) setModeState(cur.mode ?? prevMode);
+      setStreamError(errMsg(err, "Failed to update execution mode"));
+    }
+  }, [applyActiveSession]);
 
   const runSSEStream = useCallback(async (url: string, body: Record<string, unknown>, targetSessionId: string, wsPath: string) => {
     abortRef.current?.abort();
@@ -441,18 +465,27 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
             setStreamingAssistant((p) => (p ? { ...p, thinking: p.thinking + String(d.text ?? "") } : p));
             break;
           case "model_step":
-            setStreamingAssistant((p) => p ? {
-              ...p,
-              steps: [...(p.steps ?? []), {
-                step_index: typeof d.step_index === "number" ? d.step_index : 1,
-                duration_ms: typeof d.duration_ms === "number" ? d.duration_ms : 0,
-                input_tokens: typeof d.input_tokens === "number" ? d.input_tokens : 0,
-                output_tokens: typeof d.output_tokens === "number" ? d.output_tokens : 0,
-                has_thinking: Boolean(d.has_thinking),
-                tool_names: Array.isArray(d.tool_names) ? d.tool_names.map(String) : [],
-                subagent: typeof d.subagent === "string" ? d.subagent : null,
-              }],
-            } : p);
+            setStreamingAssistant((p) => {
+              if (!p) return p;
+              const serverThk = typeof d.thinking === "string" ? d.thinking : "";
+              const slicedThk = p.thinking.slice(p.stepThinkingCursor ?? 0).trim();
+              const stepThk = serverThk || slicedThk;
+              return {
+                ...p,
+                stepThinkingCursor: p.thinking.length,
+                steps: [...(p.steps ?? []), {
+                  step_index: typeof d.step_index === "number" ? d.step_index : 1,
+                  duration_ms: typeof d.duration_ms === "number" ? d.duration_ms : 0,
+                  input_tokens: typeof d.input_tokens === "number" ? d.input_tokens : 0,
+                  output_tokens: typeof d.output_tokens === "number" ? d.output_tokens : 0,
+                  has_thinking: Boolean(d.has_thinking) || stepThk.length > 0,
+                  thinking: stepThk || undefined,
+                  tool_names: Array.isArray(d.tool_names) ? d.tool_names.map(String) : [],
+                  tool_call_ids: Array.isArray(d.tool_call_ids) ? d.tool_call_ids.map(String) : [],
+                  subagent: typeof d.subagent === "string" ? d.subagent : null,
+                }],
+              };
+            });
             break;
           case "token": {
             const delta = String(d.text ?? "");
@@ -513,7 +546,6 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
             const doc = d as unknown as ArtifactDoc;
             setArtifacts((p) => upsertArtifactDoc(p, doc));
             setActiveArtifactTab(doc.kind);
-            setRightDrawerTab("artifacts");
             break;
           }
           case "interrupt": {
@@ -689,6 +721,7 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
     const popped = popQueuedItem(queueId);
     if (!popped) return;
     if (popped.item.pinnedSkills.length > 0) setPinnedSkills((p) => Array.from(new Set([...p, ...popped.item.pinnedSkills])));
+    setComposerDraft(popped.item.content);
     setRewoundDraft({ text: popped.item.content, seq: Date.now() });
   }, [popQueuedItem]);
 
@@ -760,7 +793,10 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       messagesRef.current = res.messages;
       setMessages(res.messages);
       setHasMoreMessages(res.has_more_messages);
-      if (res.rewound_user_prompt) setRewoundDraft({ text: res.rewound_user_prompt, seq: Date.now() });
+      if (res.rewound_user_prompt) {
+        setComposerDraft(res.rewound_user_prompt);
+        setRewoundDraft({ text: res.rewound_user_prompt, seq: Date.now() });
+      }
       setTreeRevision((n) => n + 1);
       const [artBundle, diffData] = await Promise.all([
         apiClient.listArtifacts(session.id).catch(() => null),
@@ -820,6 +856,53 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
     return res.saved_path;
   }, [refreshDiff]);
 
+  const openSettings = useCallback(() => setModal("settings", true), [setModal]);
+  const closeSettings = useCallback(() => setModal("settings", false), [setModal]);
+  const openAddProject = useCallback(() => setModal("addProject", true), [setModal]);
+  const closeAddProject = useCallback(() => setModal("addProject", false), [setModal]);
+  const openSkills = useCallback(() => setModal("skills", true), [setModal]);
+  const closeSkills = useCallback(() => setModal("skills", false), [setModal]);
+  const openMemory = useCallback(() => setModal("memory", true), [setModal]);
+  const closeMemory = useCallback(() => setModal("memory", false), [setModal]);
+  const pinSkill = useCallback((name: string) => {
+    const t = name.trim();
+    if (t) setPinnedSkills((p) => (p.includes(t) ? p : [...p, t]));
+  }, []);
+  const unpinSkill = useCallback((name: string) => setPinnedSkills((p) => p.filter((s) => s !== name)), []);
+  const clearPinnedSkills = useCallback(() => setPinnedSkills([]), []);
+  const updateSettings = useCallback((next: LLMSettings) => { setSettings(saveLLMSettings(next)); setStreamError(null); }, []);
+  const clearSettings = useCallback(() => setSettings(clearLLMSettings()), []);
+  const dismissStreamError = useCallback(() => setStreamError(null), []);
+  const getTrailCamera = useCallback((sessionId: string) => trailCamerasRef.current[sessionId] ?? null, []);
+  const saveTrailCamera = useCallback((sessionId: string, camera: TrailCameraState) => {
+    trailCamerasRef.current[sessionId] = camera;
+  }, []);
+  const focusTrailNode = useCallback((nodeId: string) => {
+    setWorkspaceView((prev) => (prev === "chat" ? "split" : prev));
+    setTrailFocusNode({ nodeId, seq: Date.now() });
+  }, []);
+
+  const actions = useMemo<WorkspaceActions>(() => ({
+    openSettings, closeSettings, openAddProject, closeAddProject, openSkills, closeSkills, openMemory, closeMemory,
+    refreshInstalledSkills, pinSkill, unpinSkill, clearPinnedSkills, updateSettings, clearSettings,
+    addProject, selectProject, removeProject, createNewSession, selectSession, removeSession,
+    setWorkspacePath, setMode, sendMessage, enqueueMessage, steerMessage,
+    steerQueuedMessage, sendQueuedMessageNow, editQueuedMessage, removeQueuedMessage,
+    loadOlderMessages, stopStream, resumeInterrupt,
+    openRightDrawer: setRightDrawerTab, setWorkspaceView, setActiveArtifactTab,
+    jumpToDiffHunk, refreshDiff, revertFromMessage, revertDiffFiles, saveArtifactToWorkspace, saveTraceReport,
+    setComposerDraft, dismissStreamError, getTrailCamera, saveTrailCamera, focusTrailNode,
+  }), [
+    openSettings, closeSettings, openAddProject, closeAddProject, openSkills, closeSkills, openMemory, closeMemory,
+    refreshInstalledSkills, pinSkill, unpinSkill, clearPinnedSkills, updateSettings, clearSettings,
+    addProject, selectProject, removeProject, createNewSession, selectSession, removeSession,
+    setWorkspacePath, setMode, sendMessage, enqueueMessage, steerMessage,
+    steerQueuedMessage, sendQueuedMessageNow, editQueuedMessage, removeQueuedMessage,
+    loadOlderMessages, stopStream, resumeInterrupt,
+    jumpToDiffHunk, refreshDiff, revertFromMessage, revertDiffFiles, saveArtifactToWorkspace, saveTraceReport,
+    dismissStreamError, getTrailCamera, saveTrailCamera, focusTrailNode,
+  ]);
+
   const value: WorkspaceContextValue = {
     state: {
       settings, settingsOpen: modals.settings, addProjectOpen: modals.addProject, skillsOpen: modals.skills, memoryOpen: modals.memory,
@@ -827,28 +910,11 @@ function LiveWorkspaceProvider({ children }: { children: ReactNode }) {
       messages, turnDurationsMs, hasMoreMessages, isLoadingOlderMessages,
       streamingAssistant, isStreaming, mode, workspacePath, workspaceInfo, workspaceError,
       artifacts, diff, diffFocus, workspaceView, rightDrawerTab, activeArtifactTab,
-      streamError, treeRevision, rewoundDraft,
+      streamError, treeRevision, composerDraft, rewoundDraft, trailFocusNode,
       queuedMessages: activeSession ? (queuedBySession[activeSession.id] ?? []) : [],
       isQueuePaused: activeSession ? Boolean(queuePausedBySession[activeSession.id]) : false,
     },
-    actions: {
-      openSettings: () => setModal("settings", true), closeSettings: () => setModal("settings", false),
-      openAddProject: () => setModal("addProject", true), closeAddProject: () => setModal("addProject", false),
-      openSkills: () => setModal("skills", true), closeSkills: () => setModal("skills", false),
-      openMemory: () => setModal("memory", true), closeMemory: () => setModal("memory", false),
-      refreshInstalledSkills,
-      pinSkill: (name) => { const t = name.trim(); if (t) setPinnedSkills((p) => (p.includes(t) ? p : [...p, t])); },
-      unpinSkill: (name) => setPinnedSkills((p) => p.filter((s) => s !== name)),
-      clearPinnedSkills: () => setPinnedSkills([]),
-      updateSettings: (next) => { setSettings(saveLLMSettings(next)); setStreamError(null); },
-      clearSettings: () => setSettings(clearLLMSettings()),
-      addProject, selectProject, removeProject, createNewSession, selectSession, removeSession,
-      setWorkspacePath, setMode, sendMessage, enqueueMessage, steerMessage,
-      steerQueuedMessage, sendQueuedMessageNow, editQueuedMessage, removeQueuedMessage,
-      loadOlderMessages, stopStream, resumeInterrupt,
-      openRightDrawer: setRightDrawerTab, setWorkspaceView, setActiveArtifactTab,
-      jumpToDiffHunk, refreshDiff, revertFromMessage, revertDiffFiles, saveArtifactToWorkspace, saveTraceReport,
-    },
+    actions,
     meta: { configured: isLLMConfigured(settings) },
   };
 

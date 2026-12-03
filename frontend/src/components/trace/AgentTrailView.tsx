@@ -16,18 +16,20 @@ import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import {
   ArrowsPointingInIcon, DocumentTextIcon, ExclamationTriangleIcon,
-  MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, SparklesIcon,
+  MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, MapIcon, SparklesIcon, ViewfinderCircleIcon,
 } from "@heroicons/react/24/outline";
 import { useWorkspace } from "../../state/workspaceContext";
-import { isNodeUnfolded, type TrailInspectPayload, type TrailTaskItem, type TrailUiState } from "../../utils/agenttrailGraph";
-import { mountAgentTrailStage, type AgentTrailController } from "../../utils/agentTrailRenderer";
+import {
+  isNodeUnfolded, type TrailComponentNode, type TrailInspectPayload, type TrailTaskItem, type TrailUiState,
+} from "../../utils/agenttrailGraph";
+import { mountAgentTrailStage, type AgentTrailCallbacks, type AgentTrailController } from "../../utils/agentTrailRenderer";
 import {
   buildAgentTrailBoard, collectTrailIssues, deriveSessionTrace, formatDurationCompact,
   summarizeToolTarget, toGuardrailInspectPayload, toReasoningInspectPayload,
   toSubagentInspectPayload, toToolInspectPayload,
 } from "../../utils/sessionTrace";
 import { Composer } from "../chat/Composer";
-import { ShellApprovalCard } from "../chat/ShellApprovalCard";
+import { PlanReviewBanner, ShellApprovalCard } from "../chat/ShellApprovalCard";
 import { TrailInspectorPanel, type TrailInspectorSelection } from "./TrailInspectorPanel";
 
 type TrailSubView = "pipeline" | "timeline";
@@ -37,7 +39,6 @@ const STATUS_BADGE: Record<string, "success" | "warning" | "error" | "info" | "n
   success: "success", error: "error", running: "info", cancelled: "warning",
 };
 const emptyUiState = (): TrailUiState => ({ openNodes: new Set(), closedNodes: new Set(), unfoldAll: false });
-const plural = (n: number, w: string): string => `${n} ${n === 1 ? w : `${w}s`}`;
 
 function ToolBadges({ durationMs, status }: { durationMs?: number | null; status: string }) {
   return (
@@ -48,34 +49,67 @@ function ToolBadges({ durationMs, status }: { durationMs?: number | null; status
   );
 }
 
-export function AgentTrailView() {
+export interface AgentTrailViewProps {
+  embeddedInSplit?: boolean;
+}
+
+export function AgentTrailView({ embeddedInSplit = false }: AgentTrailViewProps) {
   const { state, actions } = useWorkspace();
+  const sessionId = state.activeSession?.id ?? "empty";
+  const savedCamera = actions.getTrailCamera?.(sessionId) ?? null;
+
   const [subView, setSubView] = useState<TrailSubView>("pipeline");
   const [turnScope, setTurnScope] = useState<TurnScope>("all");
   const [uiState, setUiState] = useState<TrailUiState>(emptyUiState);
   const [inspectorSelection, setInspectorSelection] = useState<TrailInspectorSelection | null>(null);
-  const [zoomPct, setZoomPct] = useState(100);
+  const [zoomPct, setZoomPct] = useState(() => (savedCamera ? Math.round(savedCamera.zoom * 100) : 100));
+  const [autoFollow, setAutoFollow] = useState(() => savedCamera?.autoFollow ?? true);
+  const [showMinimap, setShowMinimap] = useState(true);
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+
   const stageHostRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<AgentTrailController | null>(null);
+  const lastFocusSeqRef = useRef<number | null>(null);
+  const autoFollowRef = useRef(autoFollow);
+  autoFollowRef.current = autoFollow;
 
-  const sessionId = state.activeSession?.id ?? "empty";
-  useEffect(() => { setUiState(emptyUiState()); setInspectorSelection(null); }, [sessionId]);
-  useEffect(() => { if (state.rightDrawerTab !== null) setInspectorSelection(null); }, [state.rightDrawerTab]);
+  useEffect(() => {
+    const cam = actions.getTrailCamera?.(sessionId) ?? null;
+    setUiState(emptyUiState());
+    setInspectorSelection(null);
+    setAutoFollow(cam?.autoFollow ?? true);
+    if (cam) setZoomPct(Math.round(cam.zoom * 100));
+  }, [actions, sessionId]);
 
-  const streamingTools = state.streamingAssistant?.toolCalls;
-  const streamingSteps = state.streamingAssistant?.steps;
-  const streamingStart = state.streamingAssistant?.startedAtMs;
-  const hasStreamingContent = Boolean(state.streamingAssistant?.content.trim().length);
+  useEffect(() => {
+    if (state.rightDrawerTab !== null) setInspectorSelection(null);
+  }, [state.rightDrawerTab]);
+
+  useEffect(() => {
+    if (!state.isStreaming) return;
+    setLiveNowMs(Date.now());
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [state.isStreaming]);
+
+  const draft = state.streamingAssistant;
+  const hasStreamingContent = Boolean(draft?.content.trim().length);
 
   const liveDraft = useMemo(
-    () => streamingTools !== undefined && streamingStart !== undefined
-      ? { thinking: "", content: "", tool_calls: streamingTools, steps: streamingSteps ?? [], startedAtMs: streamingStart }
+    () => draft
+      ? {
+          thinking: draft.thinking,
+          content: draft.content,
+          tool_calls: draft.toolCalls,
+          steps: draft.steps ?? [],
+          startedAtMs: draft.startedAtMs,
+        }
       : null,
-    [streamingTools, streamingSteps, streamingStart],
+    [draft],
   );
   const summary = useMemo(
-    () => deriveSessionTrace(state.messages, liveDraft, state.workspacePath, state.turnDurationsMs),
-    [state.messages, liveDraft, state.workspacePath, state.turnDurationsMs],
+    () => deriveSessionTrace(state.messages, liveDraft, state.workspacePath, state.turnDurationsMs, liveNowMs),
+    [state.messages, liveDraft, state.workspacePath, state.turnDurationsMs, liveNowMs],
   );
   const issues = useMemo(
     () => collectTrailIssues(summary, state.streamError, state.mode, state.workspacePath),
@@ -85,21 +119,35 @@ export function AgentTrailView() {
   const effectiveScope: TurnScope = summary.turns.length > 1 ? turnScope : "all";
   const board = useMemo(
     () => buildAgentTrailBoard(summary, state.activeSession, state.workspaceInfo, state.mode, effectiveScope, {
-      hasStreamingContent, streamError: state.streamError,
+      hasStreamingContent, streamError: state.streamError, nowMs: liveNowMs,
     }),
-    [summary, state.activeSession, state.workspaceInfo, state.mode, effectiveScope, hasStreamingContent, state.streamError],
+    [summary, state.activeSession, state.workspaceInfo, state.mode, effectiveScope, hasStreamingContent, state.streamError, liveNowMs],
   );
+
+  const selectedNodeId = inspectorSelection?.mode === "task" && inspectorSelection.taskId.startsWith("node:")
+    ? inspectorSelection.taskId.slice(5)
+    : null;
   const effectiveUiState = useMemo<TrailUiState>(
-    () => ({ ...uiState, selectedTaskId: inspectorSelection?.mode === "task" ? inspectorSelection.taskId : null }),
-    [uiState, inspectorSelection],
+    () => ({
+      ...uiState,
+      selectedTaskId: inspectorSelection?.mode === "task" ? inspectorSelection.taskId : null,
+      selectedNodeId,
+    }),
+    [uiState, inspectorSelection, selectedNodeId],
   );
 
   const boardRef = useRef(board);
   boardRef.current = board;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const rightDrawerRef = useRef(state.rightDrawerTab);
+  rightDrawerRef.current = state.rightDrawerTab;
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
 
   const ensureRightDrawerClosed = useCallback(() => {
-    if (state.rightDrawerTab !== null) actions.openRightDrawer(null);
-  }, [actions, state.rightDrawerTab]);
+    if (rightDrawerRef.current !== null) actionsRef.current.openRightDrawer(null);
+  }, []);
 
   const handleToggleNode = useCallback((nodeId: string) => {
     setUiState((prev) => {
@@ -114,17 +162,88 @@ export function AgentTrailView() {
 
   const handleJumpToDiff = useCallback((filePath: string) => {
     setInspectorSelection(null);
-    void actions.jumpToDiffHunk(filePath);
-  }, [actions]);
+    void actionsRef.current.jumpToDiffHunk(filePath);
+  }, []);
 
   const handleInspectPayload = useCallback((taskId: string, payload: TrailInspectPayload) => {
     ensureRightDrawerClosed();
     setInspectorSelection({ mode: "task", taskId, payload });
   }, [ensureRightDrawerClosed]);
 
+  const handleSelectNode = useCallback((node: TrailComponentNode) => {
+    if (node.inspect) handleInspectPayload(`node:${node.id}`, node.inspect);
+  }, [handleInspectPayload]);
+
   const handleSelectTask = useCallback((task: TrailTaskItem) => {
     if (task.inspect) handleInspectPayload(task.id, task.inspect);
   }, [handleInspectPayload]);
+
+  const handleUserCameraAdjust = useCallback(() => {
+    setAutoFollow(false);
+    const cur = actionsRef.current.getTrailCamera?.(sessionIdRef.current);
+    if (cur) actionsRef.current.saveTrailCamera?.(sessionIdRef.current, { ...cur, userAdjusted: true, autoFollow: false });
+  }, []);
+
+  const handleCameraChange = useCallback((cam: { zoom: number; panX: number; panY: number; userAdjusted: boolean }) => {
+    actionsRef.current.saveTrailCamera?.(sessionIdRef.current, { ...cam, autoFollow: autoFollowRef.current });
+  }, []);
+
+  const callbacksRef = useRef<AgentTrailCallbacks>({
+    onToggleNode: handleToggleNode,
+    onSelectNode: handleSelectNode,
+    onJumpToDiff: handleJumpToDiff,
+    onSelectTask: handleSelectTask,
+    onZoomChange: setZoomPct,
+    onUserCameraAdjust: handleUserCameraAdjust,
+    onCameraChange: handleCameraChange,
+  });
+  callbacksRef.current = {
+    onToggleNode: handleToggleNode,
+    onSelectNode: handleSelectNode,
+    onJumpToDiff: handleJumpToDiff,
+    onSelectTask: handleSelectTask,
+    onZoomChange: setZoomPct,
+    onUserCameraAdjust: handleUserCameraAdjust,
+    onCameraChange: handleCameraChange,
+  };
+
+  useLayoutEffect(() => {
+    if (subView !== "pipeline") {
+      controllerRef.current?.destroy();
+      controllerRef.current = null;
+      return;
+    }
+    const host = stageHostRef.current;
+    if (!host) return;
+    const initCam = actionsRef.current.getTrailCamera?.(sessionId) ?? null;
+    const ctrl = mountAgentTrailStage(host, callbacksRef.current, initCam);
+    controllerRef.current = ctrl;
+    return () => {
+      ctrl.destroy();
+      controllerRef.current = null;
+    };
+  }, [subView, sessionId]);
+
+  useLayoutEffect(() => {
+    if (subView === "pipeline") {
+      controllerRef.current?.update(board, effectiveUiState, callbacksRef.current, {
+        autoFollow,
+        showMinimap: showMinimap && !embeddedInSplit,
+      });
+    }
+  }, [subView, board, effectiveUiState, autoFollow, showMinimap, embeddedInSplit]);
+
+  useEffect(() => {
+    const f = state.trailFocusNode;
+    if (!f || f.seq === lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = f.seq;
+    const targetId = f.nodeId || boardRef.current.activeNodeId;
+    if (!targetId) return;
+    setSubView("pipeline");
+    controllerRef.current?.focusNode(targetId);
+    const node = boardRef.current.components.find((c) => c.id === targetId);
+    if (node?.inspect) handleInspectPayload(`node:${node.id}`, node.inspect);
+  }, [state.trailFocusNode, handleInspectPayload]);
 
   const toggleInspectorMode = useCallback((mode: "prompt" | "issues") => {
     setInspectorSelection((prev) => {
@@ -134,38 +253,19 @@ export function AgentTrailView() {
     });
   }, [ensureRightDrawerClosed]);
 
-  const stageCallbacks = useMemo(() => ({
-    onToggleNode: handleToggleNode, onJumpToDiff: handleJumpToDiff, onSelectTask: handleSelectTask, onZoomChange: setZoomPct,
-  }), [handleToggleNode, handleJumpToDiff, handleSelectTask]);
-
-  useLayoutEffect(() => {
-    if (subView !== "pipeline") { controllerRef.current?.destroy(); controllerRef.current = null; return; }
-    const host = stageHostRef.current;
-    if (!host) return;
-    const ctrl = mountAgentTrailStage(host, stageCallbacks);
-    controllerRef.current = ctrl;
-    return () => { ctrl.destroy(); controllerRef.current = null; };
-  }, [subView, stageCallbacks]);
-
-  useLayoutEffect(() => {
-    if (subView === "pipeline") controllerRef.current?.update(board, effectiveUiState, stageCallbacks);
-  }, [subView, board, effectiveUiState, stageCallbacks]);
+  const handleToggleAutoFollow = () => {
+    const next = !autoFollow;
+    setAutoFollow(next);
+    const cur = actions.getTrailCamera?.(sessionId);
+    if (cur) actions.saveTrailCamera?.(sessionId, { ...cur, autoFollow: next });
+    if (next && board.activeNodeId) controllerRef.current?.focusNode(board.activeNodeId);
+  };
 
   const { totals } = summary;
   const totalTokens = totals.inputTokens + totals.outputTokens;
   const pending = state.activeSession?.pending_interrupt;
-  const showInlinePlanReview = pending?.kind === "plan_review" && state.rightDrawerTab !== "artifacts";
+  const showInlinePlanReview = !embeddedInSplit && pending?.kind === "plan_review" && state.rightDrawerTab !== "artifacts";
   const isTaskSelected = (id: string): boolean => inspectorSelection?.mode === "task" && inspectorSelection.taskId === id;
-
-  const streamErrorBanner = state.streamError?.trim() ? (
-    <Banner
-      status="error"
-      collapsible={false}
-      title="Execution error"
-      description={state.streamError}
-      endContent={<Button label="Inspect Error" variant="secondary" size="sm" onClick={() => toggleInspectorMode("issues")} />}
-    />
-  ) : null;
 
   return (
     <Layout
@@ -177,27 +277,26 @@ export function AgentTrailView() {
             <StackItem size="fill">
               <HStack gap={1.5} wrap="wrap" vAlign="center">
                 <StatusDot
-                  variant={summary.isStreaming ? "accent" : "neutral"}
-                  label={summary.isStreaming ? "Agent running" : "Idle"}
+                  variant={summary.isStreaming ? "accent" : pending ? "warning" : "neutral"}
+                  label={summary.isStreaming ? "실행 중" : pending ? "승인 대기" : "대기"}
                   isPulsing={summary.isStreaming}
                 />
-                <Badge label={`${plural(totals.turnCount, "turn")} · ${plural(totals.modelSteps, "step")}`} variant="neutral" />
-                <Badge label={formatDurationCompact(totals.totalDurationMs)} variant="neutral" />
-                {totalTokens > 0 && (
+                <Text type="label" weight="semibold" maxLines={1}>{board.hud.headline}</Text>
+                <Badge label={`${totals.turnCount}턴 · ${totals.modelSteps}스텝`} variant="neutral" />
+                {!embeddedInSplit && totals.totalDurationMs > 0 && <Badge label={formatDurationCompact(totals.totalDurationMs)} variant="neutral" />}
+                {!embeddedInSplit && totalTokens > 0 && (
                   <Badge label={`${totals.inputTokens.toLocaleString()} in / ${totals.outputTokens.toLocaleString()} out tok`} variant="info" />
                 )}
-                <Badge label={`${totals.filesRead} read · ${totals.filesEdited} edited`} variant={totals.filesEdited > 0 ? "success" : "neutral"} />
-                {totals.subagentRuns > 0 && <Badge label={`${totals.subagentRuns} subagent`} variant="purple" />}
-                {totals.guardrailBlocks > 0 && <Badge label={`${totals.guardrailBlocks} guardrail`} variant="warning" />}
-                {state.streamError?.trim() && <Badge label="stream error" variant="error" />}
+                {totals.subagentRuns > 0 && <Badge label={`서브에이전트 ${totals.subagentRuns}`} variant="purple" />}
+                {totals.guardrailBlocks > 0 && <Badge label={`가드 차단 ${totals.guardrailBlocks}`} variant="warning" />}
               </HStack>
             </StackItem>
             <StackItem size="static">
-              <HStack gap={1.5} vAlign="center">
+              <HStack gap={1.5} vAlign="center" wrap="wrap">
                 {summary.turns.length > 1 && (
                   <SegmentedControl label="Turn scope" size="sm" value={effectiveScope} onChange={(v) => setTurnScope(v as TurnScope)}>
-                    <SegmentedControlItem value="all" label="All" />
-                    <SegmentedControlItem value="latest" label="Latest" />
+                    <SegmentedControlItem value="all" label="전체" />
+                    <SegmentedControlItem value="latest" label="최근 턴" />
                   </SegmentedControl>
                 )}
                 <Button
@@ -223,18 +322,37 @@ export function AgentTrailView() {
                 </SegmentedControl>
                 {subView === "pipeline" && (
                   <HStack gap={1} vAlign="center">
-                    {([
-                      ["Zoom out", MagnifyingGlassMinusIcon, () => controllerRef.current?.zoomBy(0.85)],
-                      ["Zoom in", MagnifyingGlassPlusIcon, () => controllerRef.current?.zoomBy(1.18)],
-                      ["Fit pipeline", ArrowsPointingInIcon, () => controllerRef.current?.fit()],
-                    ] as const).map(([lbl, Ic, fn], i) => (
-                      <Fragment key={lbl}>
-                        {i === 1 && <Badge label={`${zoomPct}%`} variant="neutral" />}
-                        <IconButton label={lbl} tooltip={lbl} variant="ghost" size="sm" icon={<Icon icon={Ic} size="sm" />} onClick={fn} />
-                      </Fragment>
-                    ))}
                     <Button
-                      label={uiState.unfoldAll ? "Collapse All" : "Unfold All"}
+                      label={autoFollow ? (embeddedInSplit ? "자동 추적" : "실시간 추적 ON") : (embeddedInSplit ? "화면 고정" : "화면 고정됨")}
+                      tooltip={autoFollow ? "새 활성 노드로 자동 이동 중 (드래그·줌 시 자동 고정)" : "클릭하여 실시간 활성 노드 자동 추적 재개"}
+                      variant={autoFollow ? "primary" : "secondary"}
+                      size="sm"
+                      onClick={handleToggleAutoFollow}
+                    />
+                    <IconButton
+                      label="Focus active step"
+                      tooltip="현재 실행/최신 노드로 이동"
+                      variant="ghost"
+                      size="sm"
+                      icon={<Icon icon={ViewfinderCircleIcon} size="sm" />}
+                      onClick={() => controllerRef.current?.focusNode(board.activeNodeId)}
+                    />
+                    <IconButton label="Zoom out" tooltip="축소" variant="ghost" size="sm" icon={<Icon icon={MagnifyingGlassMinusIcon} size="sm" />} onClick={() => controllerRef.current?.zoomBy(0.85)} />
+                    <Badge label={`${zoomPct}%`} variant="neutral" />
+                    <IconButton label="Zoom in" tooltip="확대" variant="ghost" size="sm" icon={<Icon icon={MagnifyingGlassPlusIcon} size="sm" />} onClick={() => controllerRef.current?.zoomBy(1.18)} />
+                    <IconButton label="Fit pipeline" tooltip="전체 화면 맞춤" variant="ghost" size="sm" icon={<Icon icon={ArrowsPointingInIcon} size="sm" />} onClick={() => controllerRef.current?.fit()} />
+                    {!embeddedInSplit && (
+                      <IconButton
+                        label="Toggle minimap"
+                        tooltip={showMinimap ? "미니맵 숨기기" : "미니맵 보기"}
+                        variant={showMinimap ? "secondary" : "ghost"}
+                        size="sm"
+                        icon={<Icon icon={MapIcon} size="sm" />}
+                        onClick={() => setShowMinimap((p) => !p)}
+                      />
+                    )}
+                    <Button
+                      label={uiState.unfoldAll ? (embeddedInSplit ? "접기" : "모두 접기") : (embeddedInSplit ? "펼치기" : "모두 펼치기")}
                       variant="secondary"
                       size="sm"
                       onClick={() => setUiState((p) => ({ openNodes: new Set(), closedNodes: new Set(), unfoldAll: !p.unfoldAll }))}
@@ -249,29 +367,25 @@ export function AgentTrailView() {
       content={
         subView === "pipeline" ? (
           <LayoutContent padding={2} isScrollable={false} label="Pipeline visualization stage">
-            <VStack height="100%" minHeight={0} width="100%" gap={2}>
-              {streamErrorBanner}
-              <ScrollableArea ref={stageHostRef} axis="both" overscroll="contain" height="100%" width="100%" label="AgentTrail pipeline canvas" />
-            </VStack>
+            <ScrollableArea ref={stageHostRef} axis="both" overscroll="contain" height="100%" width="100%" label="AgentTrail pipeline canvas" />
           </LayoutContent>
         ) : (
           <LayoutContent padding={3} isScrollable label="Execution timeline">
-            {summary.turns.length === 0 && !state.streamError?.trim() ? (
+            {summary.turns.length === 0 ? (
               <EmptyState
                 isCompact
                 icon={<Icon icon={SparklesIcon} size="md" color="secondary" />}
-                title="No execution timeline yet"
-                description="Send a prompt below in Ask, Plan, or Auto mode to trace live model inference steps, tool calls, and guardrail interventions."
+                title="아직 실행 기록이 없습니다"
+                description="메시지를 입력하면 각 턴의 추론 스텝, 도구 입출력, 안전 가드 내역이 시간순으로 기록됩니다."
               />
             ) : (
-              <VStack gap={3}>
-                {streamErrorBanner}
+              <VStack gap={3} width="100%">
                 {summary.turns.map((turn) => (
                   <Section key={turn.assistantMessageId} variant="section" padding={3}>
-                    <VStack gap={2}>
+                    <VStack gap={2} width="100%">
                       <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
                         <HStack gap={1.5} vAlign="center">
-                          {turn.isStreaming && <StatusDot variant="accent" label="Streaming turn" isPulsing />}
+                          {turn.isStreaming && <StatusDot variant="accent" label="실행 중" isPulsing />}
                           <Heading level={4}>{`Turn ${turn.turnIndex}`}</Heading>
                           <Badge label={formatDurationCompact(turn.durationMs)} variant="neutral" />
                         </HStack>
@@ -279,7 +393,7 @@ export function AgentTrailView() {
                           {turn.inputTokens + turn.outputTokens > 0 && <Badge label={`${turn.inputTokens.toLocaleString()} in / ${turn.outputTokens.toLocaleString()} out`} variant="info" />}
                           {turn.verificationStamp === "passed" && <Badge label="Verified" variant="success" />}
                           {turn.verificationStamp === "failed" && <Badge label="Checks failed" variant="error" />}
-                          <Button label="Prompt" variant="ghost" size="sm" onClick={() => { ensureRightDrawerClosed(); setInspectorSelection({ mode: "prompt", focusTurnIndex: turn.turnIndex }); }} />
+                          <Button label="프롬프트 보기" variant="ghost" size="sm" onClick={() => { ensureRightDrawerClosed(); setInspectorSelection({ mode: "prompt", focusTurnIndex: turn.turnIndex }); }} />
                         </HStack>
                       </HStack>
 
@@ -292,12 +406,12 @@ export function AgentTrailView() {
                           collapsible={false}
                           title={`${g.kind} intercepted ${g.toolName}`}
                           description={g.reason}
-                          endContent={<Button label="Inspect" variant="ghost" size="sm" onClick={() => handleInspectPayload(`tl-guard-${turn.turnIndex}-${idx}`, toGuardrailInspectPayload(g, turn.turnIndex))} />}
+                          endContent={<Button label="상세 보기" variant="ghost" size="sm" onClick={() => handleInspectPayload(`tl-guard-${turn.turnIndex}-${idx}`, toGuardrailInspectPayload(g, turn.turnIndex, state.workspacePath))} />}
                         />
                       ))}
 
                       {turn.steps.length > 0 && (
-                        <VStack gap={1}>
+                        <VStack gap={1} width="100%">
                           <Text type="label" weight="semibold">Model Inference Steps</Text>
                           <List density="compact" hasDividers={false}>
                             {turn.steps.map((step) => {
@@ -308,7 +422,7 @@ export function AgentTrailView() {
                                   label={`${step.subagent ? `[${step.subagent}] ` : ""}Step ${step.step_index} → ${step.tool_names.length > 0 ? step.tool_names.join(", ") : "final response"}`}
                                   description={step.input_tokens + step.output_tokens > 0 ? `${step.input_tokens} in / ${step.output_tokens} out tok` : undefined}
                                   isSelected={isTaskSelected(stepId)}
-                                  onClick={() => handleInspectPayload(stepId, toReasoningInspectPayload(turn, step))}
+                                  onClick={() => handleInspectPayload(stepId, toReasoningInspectPayload(turn, step, [], state.workspacePath))}
                                   endContent={
                                     <HStack gap={1} vAlign="center">
                                       {step.has_thinking && <Badge label="think" variant="purple" />}
@@ -323,7 +437,7 @@ export function AgentTrailView() {
                       )}
 
                       {turn.rootTools.length > 0 && (
-                        <VStack gap={1}>
+                        <VStack gap={1} width="100%">
                           <Text type="label" weight="semibold">Tool & Subagent Execution</Text>
                           <List density="compact" hasDividers={false}>
                             {turn.rootTools.map((node, rIdx) => {
@@ -377,25 +491,25 @@ export function AgentTrailView() {
           onJumpToDiff={handleJumpToDiff}
         />
       ) : undefined}
-      footer={
+      footer={embeddedInSplit ? undefined : (
         <LayoutFooter padding={0} hasDivider>
           <Section variant="transparent" paddingInline={3} paddingBlock={2}>
             <VStack gap={2} width="100%">
               {showInlinePlanReview && pending && (
-                <Banner status="info" collapsible={false} title="Plan ready for review" description={pending.summary ?? "Open the implementation plan to review or proceed."}>
-                  <HStack gap={2} hAlign="end">
-                    <Button label="Open Plan" variant="secondary" size="sm" onClick={() => { actions.setActiveArtifactTab("implementation_plan"); actions.openRightDrawer("artifacts"); }} />
-                    <Button label="Cancel" variant="ghost" size="sm" isDisabled={state.isStreaming} onClick={() => void actions.resumeInterrupt("deny")} />
-                    <Button label="Proceed" variant="primary" size="sm" isDisabled={state.isStreaming} onClick={() => void actions.resumeInterrupt("approve")} />
-                  </HStack>
-                </Banner>
+                <PlanReviewBanner
+                  description={pending.summary ?? "구현 계획서를 검토한 뒤 Proceed 또는 취소(Cancel)를 선택해주세요."}
+                  startAction={
+                    <Button label="Open Plan" variant="secondary" size="sm"
+                      onClick={() => { actions.setActiveArtifactTab("implementation_plan"); actions.openRightDrawer("artifacts"); }} />
+                  }
+                />
               )}
               <ShellApprovalCard />
               <Composer />
             </VStack>
           </Section>
         </LayoutFooter>
-      }
+      )}
     />
   );
 }

@@ -1002,4 +1002,74 @@ describe("Workspace UI (Astryx + HITL)", () => {
       expect(removeProject).toHaveBeenCalledWith("proj-1");
     });
   });
+
+  it("disables the Ask/Plan/Auto mode selector while a pending interrupt is awaiting resolution", () => {
+    const setMode = vi.fn().mockResolvedValue(undefined);
+    const val = makeMockValue(
+      {
+        mode: "auto",
+        activeSession: {
+          id: "sess-int",
+          project_id: "proj-1",
+          title: "Auto run paused",
+          workspace_path: "/repo",
+          mode: "auto",
+          status: "awaiting_approval",
+          pending_interrupt: {
+            kind: "user_question",
+            summary: "Pick target",
+            questions: [
+              {
+                question: "Which module?",
+                options: [
+                  { label: "auth", recommended: true },
+                  { label: "billing", recommended: false },
+                ],
+              },
+            ],
+          },
+          created_at: "2026-11-23T00:00:00Z",
+          updated_at: "2026-11-23T00:00:00Z",
+        },
+      },
+      { setMode },
+    );
+
+    renderWorkspace(val);
+    const askRadio = screen.getByRole("radio", { name: "Ask" });
+    expect(askRadio).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(askRadio);
+    expect(setMode).not.toHaveBeenCalled();
+  });
+
+  it("renders assistant chat Markdown prose with fluid 100% contentWidth instead of a fixed 680px cap", () => {
+    const val = makeMockValue({
+      messages: [
+        {
+          id: "m-wide-u",
+          session_id: "sess-1",
+          role: "user",
+          content: "Explain the layout width behavior",
+          thinking: "",
+          tool_calls: [],
+          created_at: "2026-11-23T00:00:00Z",
+        },
+        {
+          id: "m-wide-a",
+          session_id: "sess-1",
+          role: "assistant",
+          content: "Fluid chat prose expands cleanly across the full center pane width.",
+          thinking: "Checking prose width variable.",
+          tool_calls: [],
+          created_at: "2026-11-23T00:00:02Z",
+        },
+      ],
+    });
+
+    renderWorkspace(val);
+    const para = screen.getByText("Fluid chat prose expands cleanly across the full center pane width.");
+    const pEl = para.closest<HTMLElement>('[role="paragraph"]');
+    expect(pEl).not.toBeNull();
+    expect(pEl?.style.getPropertyValue("--x-maxWidth")).toBe("100%");
+  });
 });

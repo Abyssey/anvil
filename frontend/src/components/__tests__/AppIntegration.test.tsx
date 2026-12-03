@@ -205,8 +205,11 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       fireEvent.click(sampleBtn);
     });
 
-    // 4. Verify assistant message, collapsed ExplorationGroup, Worked for duration, auto-opened Walkthrough drawer, and settled stream state
+    // 4. Verify assistant message, collapsed ExplorationGroup, Worked for duration, non-hijacking Files drawer + Artifacts badge, and settled stream state
     await screen.findByText("온보딩 문서를 생성했습니다.");
+    // Files drawer stays open undisturbed ("README.md" remains visible); clicking Artifacts opens Walkthrough
+    expect(screen.getByText("README.md")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Artifacts/ }));
     await screen.findByText("DDD bounded contexts verified.");
     expect(screen.getByRole("button", { name: "폴더 1개 탐색" })).toHaveAttribute(
       "aria-expanded",
@@ -944,19 +947,38 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       </Theme>,
     );
 
-    const trailRadio = await screen.findByRole("radio", { name: "Trail" });
-    fireEvent.click(trailRadio);
+    const chatRadio = await screen.findByRole("radio", { name: "Chat" });
+    const splitRadio = screen.getByRole("radio", { name: "Split" });
+    const trailRadio = screen.getByRole("radio", { name: "Trail" });
 
-    // Docked composer works directly inside AgentTrailView
+    // EMPIRICAL PROOF: Composer draft typed in Chat survives Chat -> Split -> Trail -> Chat 100% intact
+    const chatInput = screen.getByRole("textbox", { name: "Message input" });
+    chatInput.textContent = "Inspect main.py";
+    fireEvent.input(chatInput);
+
+    fireEvent.click(splitRadio);
+    // Split view renders exactly 1 shared Message input alongside live Pipeline visualization stage
+    const splitInputs = screen.getAllByRole("textbox", { name: "Message input" });
+    expect(splitInputs).toHaveLength(1);
+    expect(splitInputs[0].textContent).toBe("Inspect main.py");
+    expect(screen.getByLabelText("Pipeline visualization stage")).toBeInTheDocument();
+
+    fireEvent.click(chatRadio);
+    expect(screen.getByRole("textbox", { name: "Message input" }).textContent).toBe(
+      "Inspect main.py",
+    );
+
+    fireEvent.click(trailRadio);
+    // Docked composer inside Trail preserves the exact draft and sends directly
     const textbox = screen.getByRole("textbox", { name: "Message input" });
-    textbox.textContent = "Inspect main.py";
-    fireEvent.input(textbox);
+    expect(textbox.textContent).toBe("Inspect main.py");
     fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
 
-    // Live model_step & active file touch appear immediately in the AgentTrail stage while streaming!
+    // Live model_step & active file touch appear immediately in the sequential AgentTrail stage + header button while streaming!
     await waitFor(() => {
       expect(screen.getAllByText("310 in / 60 out tok").length).toBeGreaterThan(0);
-      expect(screen.getByText("backend/app")).toBeInTheDocument();
+      expect(screen.getByText("Step 1 · 코드 탐색 (read_file)")).toBeInTheDocument();
+      expect(screen.getAllByText(/read_file 실행 중/).length).toBeGreaterThan(0);
     });
 
     storedMessages = [
@@ -1015,7 +1037,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getAllByText(/Verified/).length).toBeGreaterThan(0);
+      expect(screen.getByText("검증 통과 · 답변 완료")).toBeInTheDocument();
     });
     expect(screen.queryByText(/L&L Export/i)).not.toBeInTheDocument();
   });

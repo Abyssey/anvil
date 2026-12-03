@@ -34,7 +34,9 @@ class ModelStepMetric(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     has_thinking: bool = False
+    thinking: str = ""
     tool_names: list[str] = []
+    tool_call_ids: list[str] = []
     subagent: str | None = None
 class TurnTrace(BaseModel):
     duration_ms: int = 0

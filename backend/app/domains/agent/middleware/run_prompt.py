@@ -11,8 +11,10 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.runtime import Runtime
 
+from backend.app.domains.agent import run_context as rc
 from backend.app.domains.agent.run_context import RunContext
 from backend.app.shared.config import APP_NAME
 
@@ -34,19 +36,29 @@ BASE_AGENT_GUIDANCE = (
 )
 MODE_PROMPTS: dict[str, str] = {
     "ask": (
-        "## Ask mode (Read-Only Exploration)\n- Writes/shell disabled; inspect via `ls`, `glob`, "
-        "`grep`, `read_file`, and `explorer`, then write `/artifacts/walkthrough.md`."
+        "## Ask mode (Strictly Read-Only Q&A & Exploration)\n"
+        "- File writes, edits, deletions, todo updates, and shell execution are strictly disabled "
+        "(`write_file`, `edit_file`, `delete`, `execute`, `write_todos` unavailable).\n"
+        "- Inspect via `ls`, `glob`, `grep`, `read_file`, and `explorer` (`task` with "
+        "`subagent_type='explorer'`), then answer directly in chat in Korean (한국어). "
+        "If code changes or commands are requested, show proposed snippets in chat and advise "
+        "switching to `Plan` or `Auto` mode."
     ),
     "plan": (
-        "## Plan mode (Clarify -> Plan -> Proceed -> Execute -> Walkthrough)\n- Clarify via "
-        "`ask_user`, write `/artifacts/implementation_plan.md`, wait for approval, track "
-        "`write_todos`, verify per `/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, "
-        "and write `/artifacts/walkthrough.md`."
+        "## Plan mode (Phase 1: Clarify & Plan -> User Proceed -> Phase 2: Execute & Verify)\n"
+        "- Before plan approval: workspace/memory edits, deletions, todos, and shell execution are "
+        "locked; inspect via read-only tools/`explorer`, clarify via `ask_user`, and write ONLY "
+        "`/artifacts/implementation_plan.md`.\n"
+        "- After user clicks Proceed: track `write_todos`, edit workspace files, verify per "
+        "`/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and write "
+        "`/artifacts/walkthrough.md`."
     ),
     "auto": (
-        "## Auto mode (Autonomous Execution)\n- Inspect, edit, track `write_todos`, verify per "
+        "## Auto mode (Autonomous Execution)\n"
+        "- Inspect, track `write_todos`, edit workspace files, verify per "
         "`/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and write "
-        "`/artifacts/walkthrough.md` (destructive commands/governance files require approval)."
+        "`/artifacts/walkthrough.md` without upfront plan-review pause (destructive commands and "
+        "governance files still require user approval)."
     ),
 }
 
@@ -73,6 +85,39 @@ def _sys_text(msg: SystemMessage | None) -> str:
     )
 
 
+def _scope_task_tool(
+    tool: BaseTool | dict[str, Any], *, allow_reviewer: bool
+) -> BaseTool | dict[str, Any]:
+    if not isinstance(tool, BaseTool) or tool.name != "task" or not tool.description:
+        return tool
+    drop = (
+        "- general-purpose:",
+        "- When only general-purpose is available",
+        *(() if allow_reviewer else ("- reviewer:",)),
+    )
+    lines = [ln for ln in tool.description.splitlines() if not ln.lstrip().startswith(drop)]
+    cleaned = "\n".join(lines)
+    return tool.model_copy(update={"description": cleaned}) if cleaned != tool.description else tool
+
+
+def _filter_mode_tools(
+    tools: Sequence[BaseTool | dict[str, Any]] | None, *, mode: str, plan_approved: bool
+) -> list[BaseTool | dict[str, Any]] | None:
+    if tools is None:
+        return None
+    blocked = (
+        rc.ASK_BLOCKED_TOOLS
+        if mode == "ask"
+        else (rc.PLAN_PREAPPROVAL_BLOCKED_TOOLS if mode == "plan" and not plan_approved else set())
+    )
+    allow_rev = mode == "auto" or (mode == "plan" and plan_approved)
+    return [
+        _scope_task_tool(t, allow_reviewer=allow_rev)
+        for t in tools
+        if rc.tool_name(t) not in blocked
+    ]
+
+
 class RunPromptMiddleware(AgentMiddleware):
     def __init__(self, mode: str) -> None:
         self._mode = mode
@@ -82,6 +127,7 @@ class RunPromptMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         cat = RunContext.current_or_none()
         mode = cat.mode if cat is not None else self._mode
+        approved = bool((request.state or {}).get("plan_approved"))
         tail = (
             [build_assembled_system_prompt(mode, cat.workspace_path, cat.session_id)]
             if cat is not None
@@ -99,8 +145,11 @@ class RunPromptMiddleware(AgentMiddleware):
             )
         merged = "\n\n".join(p for p in [_sys_text(request.system_message), *tail] if p.strip())
         overrides: dict[str, Any] = {"system_message": SystemMessage(content=merged)}
+        filtered = _filter_mode_tools(request.tools, mode=mode, plan_approved=approved)
         if over_budget:
             overrides["tools"] = []
+        elif filtered is not None:
+            overrides["tools"] = filtered
         return await handler(request.override(**overrides))
 
 

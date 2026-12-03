@@ -18,4 +18,4 @@ Use when asked to explain, map, or onboard someone onto a repository quickly.
    - Core execution/data flow and external dependencies
    - How to run tests, lint, and start the app locally
    - Cite exact observed file paths and symbol names only.
-   - Write the final onboarding summary and `/artifacts/walkthrough.md` in Korean (한국어) by default unless the user explicitly asks for another language.
+   - Write the final onboarding summary directly in chat in Korean (한국어) by default (only also write `/artifacts/walkthrough.md` when running in approved `Plan` or `Auto` mode; never call file-writing tools in `Ask` mode).

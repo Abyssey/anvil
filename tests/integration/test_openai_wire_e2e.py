@@ -56,24 +56,12 @@ def test_real_openai_wire_sse_onboarding_and_plan_hitl(tmp_path: Path) -> None:
     _init_git_workspace(workspace)
 
     turns = [
-        # Ask mode onboarding turn 1: read_file
+        # Ask mode onboarding turn 1: read_file (no write tools in Ask mode)
         WireTurn(
             reasoning="Reading service.py over real OpenAI SSE.",
             tool_calls=[{"name": "read_file", "args": {"file_path": "/service.py"}}],
         ),
-        # Ask mode onboarding turn 2: write walkthrough + summarize
-        WireTurn(
-            reasoning="Writing onboarding walkthrough.",
-            tool_calls=[
-                {
-                    "name": "write_file",
-                    "args": {
-                        "file_path": "/artifacts/walkthrough.md",
-                        "content": "# Wire Onboarding\n`service.py` exposes `version()`.",
-                    },
-                }
-            ],
-        ),
+        # Ask mode onboarding turn 2: answer directly in chat
         WireTurn(
             reasoning="Finalizing response.",
             content="온보딩 요약: `service.py`가 핵심 엔트리입니다.",
@@ -147,9 +135,15 @@ def test_real_openai_wire_sse_onboarding_and_plan_hitl(tmp_path: Path) -> None:
             assert "thinking" in ask_names
             assert "tool_start" in ask_names
             assert "tool_end" in ask_names
-            assert "artifact_updated" in ask_names
+            assert "artifact_updated" not in ask_names
             assert "token" in ask_names
             assert "done" in ask_names
+
+            # Verify Ask mode wire request stripped ALL mutating/todo tools
+            ask_wire_tools = {
+                t["function"]["name"] for t in (mock_state.requests[0].get("tools") or [])
+            }
+            assert ask_wire_tools == {"ls", "read_file", "glob", "grep", "task", "ask_user"}
 
             # Verify reasoning_content survived OpenAI SDK -> ReasoningChatOpenAI -> SQLite
             detail = client.get(f"/api/sessions/{ask_sid}").json()

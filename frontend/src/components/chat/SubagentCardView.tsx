@@ -94,7 +94,7 @@ export function SubagentGroupView({ group, openOverrides, onToggle }: SubagentGr
                           {!/^\s*#{1,6}\s+\S/.test(item.output) && (
                             <Text type="supporting" color="secondary">{item.role === "reviewer" ? "독립 코드 리뷰 결과" : "서브에이전트 리포트"}</Text>
                           )}
-                          <Markdown density="compact" headingLevelStart={4} plugins={MARKDOWN_PLUGINS}>{item.output}</Markdown>
+                          <Markdown contentWidth="100%" density="compact" headingLevelStart={4} plugins={MARKDOWN_PLUGINS}>{item.output}</Markdown>
                         </VStack>
                       )}
                     </VStack>

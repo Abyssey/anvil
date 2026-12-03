@@ -16,17 +16,6 @@ _SUB_BUDGET_NOTE = (
 )
 
 
-def _tname(t: object) -> str:
-    if not isinstance(t, dict):
-        return str(getattr(t, "name", ""))
-    fn = t.get("function")
-    return (
-        fn["name"]
-        if isinstance(fn, dict) and isinstance(fn.get("name"), str)
-        else str(t.get("name") or "")
-    )
-
-
 class ReadOnlyToolGuardMiddleware(AgentMiddleware):
     def __init__(self, *, max_calls: int = 60) -> None:
         self._max_calls = max_calls
@@ -42,13 +31,13 @@ class ReadOnlyToolGuardMiddleware(AgentMiddleware):
             return await handler(
                 request.override(tools=[], system_message=SystemMessage(content=sys_txt.strip()))
             )
-        tools = [t for t in request.tools if _tname(t) not in rc.ALL_MUTATING_TOOLS]
+        tools = [t for t in request.tools if rc.tool_name(t) not in rc.ASK_BLOCKED_TOOLS]
         return await handler(request.override(tools=tools))
 
     async def awrap_tool_call(
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        if (name := str(request.tool_call.get("name") or "")) in rc.ALL_MUTATING_TOOLS:
+        if (name := str(request.tool_call.get("name") or "")) in rc.ASK_BLOCKED_TOOLS:
             return rc.tool_err(request, f"Error: Tool '{name}' is disabled in read-only subagent.")
         return await handler(request)

@@ -1,5 +1,11 @@
-import type { ChatMessage, ModelStepMetric, RunMode, Session, ToolCallRecord, VerificationStamp, WorkspaceInfo } from "../api/types";
-import type { TrailBoard, TrailComponentNode, TrailInspectPayload, TrailRecentFile, TrailStatus, TrailTaskItem } from "./agenttrailGraph";
+import type {
+  ChatMessage, ModelStepMetric, PendingInterrupt, RunMode, Session, ToolCallRecord, VerificationStamp, WorkspaceInfo,
+} from "../api/types";
+import type {
+  TrailBoard, TrailCalledToolSummary, TrailComponentNode, TrailInspectPayload,
+  TrailKeyValue, TrailRecentFile, TrailStatus, TrailTaskItem,
+} from "./agenttrailGraph";
+import { inferCodeLanguage } from "./codeLanguage";
 
 export interface LiveStreamingTraceDraft {
   thinking: string; content: string; tool_calls: ToolCallRecord[]; steps?: ModelStepMetric[]; startedAtMs?: number | null;
@@ -29,7 +35,11 @@ export interface SessionTraceTotals {
 export interface SessionTraceSummary {
   isStreaming: boolean; totals: SessionTraceTotals; modules: ModuleActivityCluster[]; turns: TurnTraceItem[];
 }
-export interface AgentTrailBoardOptions { hasStreamingContent?: boolean; streamError?: string | null }
+export interface AgentTrailBoardOptions {
+  hasStreamingContent?: boolean;
+  streamError?: string | null;
+  nowMs?: number;
+}
 
 const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(Bearer\s+)[A-Za-z0-9._-]{6,}/gi, "$1[REDACTED]"],
@@ -42,7 +52,6 @@ const EXPLORATION_TOOLS = new Set(["ls", "list_files", "glob", "find_files", "gr
 const MUTATING_TOOLS = new Set(["write_file", "edit_file", "delete"]);
 const VERIFY_CMD_RE = /\b(pytest|vitest|jest|ruff|eslint|tsc|typecheck|npm\s+test|npm\s+run\s+(?:build|test|typecheck|lint)|astryx\s+doctor|cargo\s+test|go\s+test|unittest|playwright)\b/i;
 
-const plural = (n: number, word: string): string => `${n} ${n === 1 ? word : `${word}s`}`;
 const isInFlight = (tc: ToolCallRecord): boolean => tc.status === "running" || tc.status === "pending";
 const toolStatus = (tc: ToolCallRecord): TrailStatus =>
   isInFlight(tc) ? "active" : tc.status === "error" || tc.status === "cancelled" ? "blocked" : "done";
@@ -82,7 +91,7 @@ export function summarizeToolTarget(tc: ToolCallRecord, workspacePath: string): 
   const filePath = str("file_path"), dirPath = str("path"), pattern = str("pattern");
   if (filePath) return normalizeWorkspaceRelPath(filePath, workspacePath) || filePath;
   if (tc.name === "grep" && pattern) {
-    const scope = dirPath ? ` in ${normalizeWorkspaceRelPath(dirPath, workspacePath) || "/"}` : "";
+    const scope = dirPath ? ` (${normalizeWorkspaceRelPath(dirPath, workspacePath) || "/"})` : "";
     return scrubTraceText(`"${pattern.slice(0, 48)}"${scope}`);
   }
   if ((tc.name === "ls" || tc.name === "glob") && (pattern || dirPath)) {
@@ -94,8 +103,64 @@ export function summarizeToolTarget(tc: ToolCallRecord, workspacePath: string): 
     const sub = str("subagent_type") || "subagent";
     return str("description") ? `${sub}: ${scrubTraceText(str("description").slice(0, 56))}` : sub;
   }
-  if (tc.name === "write_todos") return `${Array.isArray(a.todos) ? a.todos.length : 0} task item(s)`;
+  if (tc.name === "write_todos") return `할 일 ${Array.isArray(a.todos) ? a.todos.length : 0}건`;
+  if (tc.name === "ask_user") return `질문 ${Array.isArray(a.questions) ? a.questions.length : 1}개`;
   return tc.name;
+}
+
+export function buildEditToolDiffPreview(filePath: string, oldStr: string, newStr: string): string {
+  const oldLines = oldStr.split("\n");
+  const newLines = newStr.split("\n");
+  return [
+    `--- a/${filePath}`,
+    `+++ b/${filePath}`,
+    `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+    ...oldLines.map((l) => `-${scrubTraceText(l)}`),
+    ...newLines.map((l) => `+${scrubTraceText(l)}`),
+  ].join("\n");
+}
+
+export function extractToolInputItems(tc: ToolCallRecord, workspacePath: string): TrailKeyValue[] {
+  const a = tc.args ?? {};
+  const str = (k: string): string => (typeof a[k] === "string" ? scrubTraceText(a[k]) : "");
+  const num = (k: string): number | null => (typeof a[k] === "number" ? a[k] : null);
+  const items: TrailKeyValue[] = [];
+  const rawFp = str("file_path");
+  const normFp = rawFp ? normalizeWorkspaceRelPath(rawFp, workspacePath) || rawFp : "";
+
+  if (tc.name === "read_file" && normFp) {
+    items.push({ label: "대상 파일", value: normFp, code: true });
+    const off = num("offset"), lim = num("limit");
+    if (off !== null || lim !== null) items.push({ label: "읽기 범위", value: `offset ${off ?? 0}, limit ${lim ?? 2000}` });
+  } else if (tc.name === "edit_file" && normFp) {
+    items.push({ label: "수정 파일", value: normFp, code: true });
+    if (a.replace_all === true) items.push({ label: "치환 범위", value: "전체 일치 치환 (replace_all)" });
+  } else if (tc.name === "write_file" && normFp) {
+    items.push({ label: "작성 파일", value: normFp, code: true });
+    const c = str("content");
+    if (c) items.push({ label: "작성 분량", value: `${c.split("\n").length}줄 (${c.length.toLocaleString()}자)` });
+  } else if (tc.name === "delete" && normFp) {
+    items.push({ label: "삭제 대상", value: normFp, code: true });
+  } else if (tc.name === "grep") {
+    if (str("pattern")) items.push({ label: "검색어", value: str("pattern"), code: true });
+    const dp = str("path");
+    items.push({ label: "탐색 경로", value: dp ? normalizeWorkspaceRelPath(dp, workspacePath) || dp : "/", code: true });
+    if (str("glob")) items.push({ label: "파일 필터", value: str("glob"), code: true });
+  } else if (tc.name === "ls" || tc.name === "glob") {
+    if (str("pattern")) items.push({ label: "패턴", value: str("pattern"), code: true });
+    const dp = str("path");
+    items.push({ label: "탐색 경로", value: dp ? normalizeWorkspaceRelPath(dp, workspacePath) || dp : "/", code: true });
+  } else if (tc.name === "execute" && str("command")) {
+    items.push({ label: "실행 명령어", value: str("command"), code: true });
+  } else if (tc.name === "task") {
+    if (str("subagent_type")) items.push({ label: "서브에이전트", value: str("subagent_type"), code: true });
+    if (str("description")) items.push({ label: "요약", value: str("description") });
+  } else if (tc.name === "write_todos" && Array.isArray(a.todos)) {
+    items.push({ label: "할 일 항목", value: `${a.todos.length}개 갱신` });
+  } else if (tc.name === "ask_user" && Array.isArray(a.questions)) {
+    items.push({ label: "질문 목록", value: `${a.questions.length}개 질문` });
+  }
+  return items;
 }
 
 export function classifyGuardrail(tc: ToolCallRecord): GuardrailIntervention | null {
@@ -105,15 +170,15 @@ export function classifyGuardrail(tc: ToolCallRecord): GuardrailIntervention | n
   let reason = "";
   if (output.includes("[Verification Three-Strike Rule]")) {
     kind = "ThreeStrike";
-    reason = "Stopped blind retries after 3 consecutive verification failures";
+    reason = "검증 명령 3회 연속 실패로 자동 재시도 중단";
   } else if (tc.status === "error") {
     const lower = output.toLowerCase();
     if (["unexpected chinese", "cjk han", "fixed-string matching", "blocked unsafe"].some((s) => lower.includes(s))) kind = "LanguageGuard";
-    else if (["command blocked:", "shell command denied", "governance/check file"].some((s) => lower.includes(s))) kind = "ShellGuard";
+    else if (["command blocked:", "shell command denied", "governance/check file", "governance file"].some((s) => lower.includes(s))) kind = "ShellGuard";
     else if (lower.includes("plan approval required")) kind = "PlanGate";
-    else if (lower.includes("read-only")) kind = "ReadOnlyGate";
+    else if (lower.includes("read-only") || lower.includes("disabled in ask mode")) kind = "ReadOnlyGate";
     else kind = "ToolError";
-    reason = scrubTraceText(output.split("\n")[0].slice(0, 120) || `${tc.name} returned error`);
+    reason = scrubTraceText(output.split("\n")[0].slice(0, 140) || `${tc.name} 호출 오류`);
   }
   return kind ? {
     kind, toolName: tc.name, reason, toolCallId: tc.id,
@@ -168,7 +233,7 @@ function buildModuleClusters(fileMap: Map<string, FileTouchActivity>): ModuleAct
 
 export function deriveSessionTrace(
   messages: readonly ChatMessage[], streamingDraft: LiveStreamingTraceDraft | null,
-  workspacePath: string, turnDurationsMs: Readonly<Record<string, number>> = {},
+  workspacePath: string, turnDurationsMs: Readonly<Record<string, number>> = {}, nowMs = Date.now(),
 ): SessionTraceSummary {
   const fileMap = new Map<string, FileTouchActivity>();
   const turns: TurnTraceItem[] = [];
@@ -228,10 +293,10 @@ export function deriveSessionTrace(
 
   if (streamingDraft) {
     const steps = streamingDraft.steps ?? [];
+    const liveDur = streamingDraft.startedAtMs && streamingDraft.startedAtMs > 0 ? Math.max(0, nowMs - streamingDraft.startedAtMs) : 0;
     pushTurn(
       "streaming-live", streamingDraft.thinking, streamingDraft.content, streamingDraft.tool_calls, [], null, null,
-      streamingDraft.startedAtMs && streamingDraft.startedAtMs > 0 ? Math.max(0, Date.now() - streamingDraft.startedAtMs) : 0,
-      steps, steps.reduce((a, s) => a + s.input_tokens, 0), steps.reduce((a, s) => a + s.output_tokens, 0), true,
+      liveDur, steps, steps.reduce((a, s) => a + s.input_tokens, 0), steps.reduce((a, s) => a + s.output_tokens, 0), true,
     );
   }
 
@@ -264,35 +329,72 @@ export const formatDurationCompact = (ms: number): string =>
 
 export function toToolInspectPayload(tc: ToolCallRecord, workspacePath: string, turnIndex?: number): Extract<TrailInspectPayload, { kind: "tool" }> {
   const args = tc.args ?? {};
+  const rawFp = typeof args.file_path === "string" ? args.file_path : "";
+  const normFp = rawFp ? normalizeWorkspaceRelPath(rawFp, workspacePath) || rawFp : "";
+  const isWorkspaceEdit = MUTATING_TOOLS.has(tc.name) && Boolean(normFp) && !normFp.startsWith("/artifacts") && tc.status === "success";
+  const oldStr = typeof args.old_string === "string" ? args.old_string : null;
+  const newStr = typeof args.new_string === "string" ? args.new_string : null;
+  const diffPreview = tc.name === "edit_file" && normFp && oldStr !== null && newStr !== null
+    ? buildEditToolDiffPreview(normFp, oldStr, newStr)
+    : undefined;
+  const writtenContent = tc.name === "write_file" && typeof args.content === "string" ? scrubTraceText(args.content) : undefined;
+  const outputLanguage = (tc.name === "read_file" || tc.name === "write_file") && normFp
+    ? inferCodeLanguage(normFp)
+    : tc.name === "execute" ? "bash" : "plaintext";
+
   return {
     kind: "tool", turnIndex, toolName: tc.name, status: tc.status, targetSummary: summarizeToolTarget(tc, workspacePath),
     command: typeof args.command === "string" ? scrubTraceText(args.command) : undefined,
+    inputItems: extractToolInputItems(tc, workspacePath),
+    diffPreview, writtenContent, outputLanguage,
     argsJson: scrubArgsJson(args), output: scrubTraceText(tc.output || ""),
     durationMs: tc.duration_ms ?? null, subagent: tc.subagent ?? null,
+    ...(normFp ? { filePath: normFp, editable: isWorkspaceEdit } : {}),
   };
 }
 
-export const toGuardrailInspectPayload = (g: GuardrailIntervention, turnIndex: number): Extract<TrailInspectPayload, { kind: "guardrail" }> => ({
-  kind: "guardrail", turnIndex, guardrailKind: g.kind, toolName: g.toolName, reason: g.reason,
-  command: g.command, argsJson: scrubArgsJson(g.args), fullOutput: g.fullOutput, durationMs: g.durationMs ?? null,
-});
+export function toGuardrailInspectPayload(g: GuardrailIntervention, turnIndex: number, workspacePath = ""): Extract<TrailInspectPayload, { kind: "guardrail" }> {
+  const fakeRecord: ToolCallRecord = { id: g.toolCallId, name: g.toolName, args: g.args, output: g.fullOutput, status: "error", duration_ms: g.durationMs };
+  return {
+    kind: "guardrail", turnIndex, guardrailKind: g.kind, toolName: g.toolName, reason: g.reason,
+    command: g.command, inputItems: extractToolInputItems(fakeRecord, workspacePath),
+    argsJson: scrubArgsJson(g.args), fullOutput: g.fullOutput, durationMs: g.durationMs ?? null,
+  };
+}
 
-export const toReasoningInspectPayload = (turn: TurnTraceItem, step?: ModelStepMetric): Extract<TrailInspectPayload, { kind: "reasoning" }> => ({
-  kind: "reasoning", turnIndex: turn.turnIndex,
-  ...(step ? { stepIndex: step.step_index, subagent: step.subagent ?? null } : {}),
-  thinking: turn.thinking, assistantContent: turn.assistantContent, userPrompt: turn.userPrompt,
-  inputTokens: step ? step.input_tokens : turn.inputTokens,
-  outputTokens: step ? step.output_tokens : turn.outputTokens,
-  durationMs: step ? step.duration_ms : turn.durationMs,
-  toolNames: step ? [...step.tool_names] : [],
-});
+export function toReasoningInspectPayload(
+  turn: TurnTraceItem, step?: ModelStepMetric, stepTools: readonly NestedToolCallNode[] = [], workspacePath = "", stepTitle?: string,
+): Extract<TrailInspectPayload, { kind: "reasoning" }> {
+  const stepThk = step?.thinking ? scrubTraceText(step.thinking) : (turn.steps.length <= 1 || !step ? turn.thinking : turn.thinking);
+  const calledTools: TrailCalledToolSummary[] = stepTools.map((rt) => ({
+    id: rt.record.id, name: rt.record.name, target: rt.targetSummary, status: rt.record.status,
+    durationMs: rt.record.duration_ms ?? null,
+    inspect: rt.record.name === "task"
+      ? toSubagentInspectPayload(rt, turn.turnIndex, workspacePath)
+      : (classifyGuardrail(rt.record)
+          ? toGuardrailInspectPayload(classifyGuardrail(rt.record) as GuardrailIntervention, turn.turnIndex, workspacePath)
+          : toToolInspectPayload(rt.record, workspacePath, turn.turnIndex)),
+  }));
+  return {
+    kind: "reasoning", turnIndex: turn.turnIndex,
+    ...(step ? { stepIndex: step.step_index, subagent: step.subagent ?? null } : {}),
+    stepTitle, thinking: stepThk, assistantContent: turn.assistantContent, userPrompt: turn.userPrompt,
+    inputTokens: step ? step.input_tokens : turn.inputTokens,
+    outputTokens: step ? step.output_tokens : turn.outputTokens,
+    durationMs: step ? step.duration_ms : turn.durationMs,
+    toolNames: step ? [...step.tool_names] : stepTools.map((t) => t.record.name),
+    calledTools,
+    isStreaming: turn.isStreaming,
+  };
+}
 
 export function toSubagentInspectPayload(rt: NestedToolCallNode, turnIndex: number, workspacePath: string, fallbackType?: string): Extract<TrailInspectPayload, { kind: "subagent" }> {
   const rawType = typeof rt.record.args?.subagent_type === "string" ? rt.record.args.subagent_type.trim() : "";
   const rawDesc = typeof rt.record.args?.description === "string" && rt.record.args.description.trim() ? rt.record.args.description.trim() : rt.targetSummary;
+  const rawPrompt = typeof rt.record.args?.prompt === "string" && rt.record.args.prompt.trim() ? scrubTraceText(rt.record.args.prompt.trim()) : undefined;
   return {
     kind: "subagent", turnIndex, subagentType: fallbackType || rawType || "subagent",
-    description: scrubTraceText(rawDesc), argsJson: scrubArgsJson(rt.record.args),
+    description: scrubTraceText(rawDesc), promptText: rawPrompt, argsJson: scrubArgsJson(rt.record.args),
     output: scrubTraceText(rt.record.output || ""), status: rt.record.status, durationMs: rt.record.duration_ms ?? null,
     childCalls: rt.children.map((c) => ({
       id: c.id, name: c.name, status: c.status, target: summarizeToolTarget(c, workspacePath),
@@ -312,7 +414,7 @@ export function collectTrailIssues(
   const seen = new Set<string>();
   for (const turn of summary.turns) {
     for (const g of turn.guardrails) {
-      issues.push(toGuardrailInspectPayload(g, turn.turnIndex));
+      issues.push(toGuardrailInspectPayload(g, turn.turnIndex, workspacePath));
       if (g.toolCallId) seen.add(g.toolCallId);
     }
     for (const rt of turn.rootTools) {
@@ -327,16 +429,89 @@ export function collectTrailIssues(
   return issues;
 }
 
-function collectScopedModules(turns: readonly TurnTraceItem[], workspacePath: string): ModuleActivityCluster[] {
-  const fileMap = new Map<string, FileTouchActivity>();
-  for (const turn of turns) {
-    for (const rt of turn.rootTools) for (const tc of [rt.record, ...rt.children]) recordToolFileActivity(fileMap, tc, workspacePath);
-    for (const cf of turn.changedFiles) {
-      const norm = normalizeWorkspaceRelPath(cf, workspacePath);
-      if (norm && !fileMap.has(norm)) recordFileTouch(fileMap, norm, workspacePath, "edits", false);
+interface PartitionedStep {
+  stepIndex: number;
+  metric?: ModelStepMetric;
+  tools: NestedToolCallNode[];
+}
+
+function partitionTurnSteps(turn: TurnTraceItem): PartitionedStep[] {
+  const rootSteps = turn.steps.filter((s) => !s.subagent);
+  const byId = new Map<string, NestedToolCallNode>();
+  for (const rt of turn.rootTools) if (rt.record.id) byId.set(rt.record.id, rt);
+  const used = new Set<NestedToolCallNode>();
+  const buckets: PartitionedStep[] = [];
+  let seqCursor = 0;
+
+  for (const step of rootSteps) {
+    const matched: NestedToolCallNode[] = [];
+    if (step.tool_call_ids && step.tool_call_ids.length > 0) {
+      for (const tid of step.tool_call_ids) {
+        const node = byId.get(tid);
+        if (node && !used.has(node)) { matched.push(node); used.add(node); }
+      }
+    } else if (step.tool_names.length > 0) {
+      let needed = step.tool_names.length;
+      while (seqCursor < turn.rootTools.length && needed > 0) {
+        const cand = turn.rootTools[seqCursor++];
+        if (!used.has(cand)) { matched.push(cand); used.add(cand); needed -= 1; }
+      }
+    }
+    if (matched.length > 0 || step.tool_names.length > 0) {
+      buckets.push({ stepIndex: step.step_index, metric: step, tools: matched });
+    } else if (rootSteps.length === 1 && turn.rootTools.length === 0) {
+      buckets.push({ stepIndex: step.step_index, metric: step, tools: [] });
     }
   }
-  return buildModuleClusters(fileMap);
+
+  const remaining = turn.rootTools.filter((rt) => !used.has(rt));
+  if (remaining.length > 0) {
+    const nextIdx = (buckets[buckets.length - 1]?.stepIndex ?? 0) + 1;
+    buckets.push({ stepIndex: nextIdx, tools: remaining });
+  }
+  return buckets;
+}
+
+function describeStepCategory(stepIdx: number, tools: readonly NestedToolCallNode[], workspacePath: string): string {
+  if (tools.length === 0) return `Step ${stepIdx} · 추론 및 요약`;
+  const names = tools.map((t) => t.record.name);
+  if (names.every((n) => n === "ask_user")) return `Step ${stepIdx} · 요구사항 질문`;
+  if (names.every((n) => n === "write_todos")) return `Step ${stepIdx} · 작업 계획 정리`;
+  if (names.some((n) => n === "task")) {
+    const subs = [...new Set(tools.filter((t) => t.record.name === "task").map((t) => String(t.record.args?.subagent_type || "explorer")))];
+    return `Step ${stepIdx} · 서브에이전트 (${subs.join(", ")})`;
+  }
+  const edits = tools.filter((t) => MUTATING_TOOLS.has(t.record.name));
+  if (edits.length > 0) {
+    const firstFp = typeof edits[0].record.args?.file_path === "string"
+      ? normalizeWorkspaceRelPath(edits[0].record.args.file_path, workspacePath)
+      : "";
+    if (firstFp === "/artifacts/implementation_plan.md") return `Step ${stepIdx} · 구현 계획서 작성`;
+    if (firstFp === "/artifacts/walkthrough.md") return `Step ${stepIdx} · 결과 리포트 기록`;
+    const base = firstFp.split("/").pop() || "파일";
+    return edits.length === 1 ? `Step ${stepIdx} · 파일 수정 (${base})` : `Step ${stepIdx} · 파일 ${edits.length}개 수정`;
+  }
+  if (tools.some((t) => isVerifyExec(t.record))) return `Step ${stepIdx} · 검증 테스트 실행`;
+  if (names.some((n) => n === "execute")) return `Step ${stepIdx} · 셸 명령 실행`;
+  if (names.every((n) => EXPLORATION_TOOLS.has(n))) {
+    return tools.length === 1 ? `Step ${stepIdx} · 코드 탐색 (${names[0]})` : `Step ${stepIdx} · 코드 탐색 (${tools.length}건)`;
+  }
+  return `Step ${stepIdx} · 도구 실행 (${tools.length}건)`;
+}
+
+function interruptMeta(pending: PendingInterrupt): { title: string; badge: string; summary: string } {
+  if (pending.kind === "user_question") {
+    const firstQ = pending.questions?.[0]?.question ?? pending.summary;
+    return { title: "사용자 질문 응답 대기", badge: "응답 대기", summary: firstQ };
+  }
+  if (pending.kind === "plan_review") {
+    return { title: "구현 계획서 승인 대기", badge: "Proceed 대기", summary: pending.summary || "implementation_plan.md 검토 후 승인해주세요." };
+  }
+  return {
+    title: "셸 명령 실행 승인 대기",
+    badge: "승인 대기",
+    summary: pending.command ? scrubTraceText(pending.command) : pending.summary,
+  };
 }
 
 export function buildAgentTrailBoard(
@@ -344,26 +519,14 @@ export function buildAgentTrailBoard(
   mode: RunMode = "ask", scope: "all" | "latest" = "all", options: AgentTrailBoardOptions = {},
 ): TrailBoard {
   const workspacePath = session?.workspace_path ?? workspaceInfo?.path ?? "";
-  const project = workspaceInfo?.name ?? session?.workspace_path?.split("/").pop() ?? "Anvil Workspace";
+  const project = workspaceInfo?.name ?? session?.workspace_path?.split("/").pop() ?? "Workspace";
   const branch = workspaceInfo?.branch ?? "";
   const modeUpper = mode.toUpperCase();
+  const trimmedErr = options.streamError?.trim() ? scrubTraceText(options.streamError.trim()) : "";
+  const pending = session?.pending_interrupt ?? null;
 
   const scopedTurns = scope === "latest" && summary.turns.length > 0 ? [summary.turns[summary.turns.length - 1]] : summary.turns;
-  const scopedModules = scope === "latest" && summary.turns.length > 1 ? collectScopedModules(scopedTurns, workspacePath) : summary.modules;
-  const hasTurns = scopedTurns.length > 0;
   const isLive = scopedTurns.some((t) => t.isStreaming);
-  const latestTurn = scopedTurns[scopedTurns.length - 1] ?? null;
-
-  const allRootTools = scopedTurns.flatMap((t) => t.rootTools.map((rt) => ({ turnIndex: t.turnIndex, rt })));
-  const allSteps = scopedTurns.flatMap((t) => t.steps.map((step) => ({ turn: t, step })));
-  const allGuardrails = scopedTurns.flatMap((t) => t.guardrails.map((g, idx) => ({ turnIndex: t.turnIndex, idx, g })));
-
-  let activeTool: { name: string; target: string } | null = null;
-  for (const { rt } of allRootTools) {
-    for (const c of rt.children) if (isInFlight(c)) activeTool = { name: c.name, target: summarizeToolTarget(c, workspacePath) };
-    if (isInFlight(rt.record)) activeTool = { name: rt.record.name, target: rt.targetSummary };
-  }
-
   const scopedIn = scopedTurns.reduce((a, t) => a + t.inputTokens, 0);
   const scopedOut = scopedTurns.reduce((a, t) => a + t.outputTokens, 0);
   const scopedDur = scopedTurns.reduce((a, t) => a + t.durationMs, 0);
@@ -372,270 +535,390 @@ export function buildAgentTrailBoard(
 
   const components: TrailComponentNode[] = [];
   const tasks: TrailTaskItem[] = [];
-  const pushCard = (node: Omit<TrailComponentNode, "hasBar" | "recentFiles"> & { recentFiles?: TrailRecentFile[] }) =>
-    components.push({ hasBar: true, recentFiles: [], ...node });
-  const pushToolTask = (id: string, parent: string, title: string, tc: ToolCallRecord, turnIndex?: number, badge?: string) =>
-    tasks.push({
-      id, parent, title, badge,
-      durationLabel: tc.duration_ms != null ? formatDurationCompact(tc.duration_ms) : undefined,
-      status: toolStatus(tc), inspect: toToolInspectPayload(tc, workspacePath, turnIndex),
-    });
+  let activeNodeId: string | null = null;
+  let activeTool: { name: string; target: string } | null = null;
+  let prevTurnTailId: string | null = null;
 
-  pushCard({
-    id: "stage-ingress", col: 0, kicker: "SessionService · CompositeBackend", title: "Prompt & Context Gate",
-    meta: hasTurns ? `${plural(scopedTurns.length, "turn")} · ${modeUpper} mode` : `Standby · ${modeUpper} mode`,
-    status: hasTurns ? "done" : "pending", progressPct: hasTurns ? 100 : 0, needs: [],
-    footerHint: `${project}${branch ? ` (${branch})` : ""}`,
-  });
-  if (hasTurns) {
-    for (const t of scopedTurns) {
-      tasks.push({
-        id: `ingress-turn-${t.turnIndex}`, parent: "stage-ingress",
-        title: t.userPrompt ? t.userPrompt.slice(0, 64) : `Turn ${t.turnIndex}`, detail: t.userPrompt || undefined,
-        badge: t.checkpointId ? `ckpt ${t.checkpointId.slice(0, 8)}` : modeUpper,
-        durationLabel: t.durationMs > 0 ? formatDurationCompact(t.durationMs) : undefined,
-        status: t.isStreaming ? "active" : "done",
-        inspect: { kind: "prompt", turnIndex: t.turnIndex, mode: modeUpper, userPrompt: t.userPrompt, checkpointId: t.checkpointId },
+  if (scopedTurns.length === 0) {
+    const idleId = "turn-0-standby";
+    components.push({
+      id: idleId, band: 0, col: 0,
+      title: `실행 대기 중 (${modeUpper} 모드)`,
+      meta: "프롬프트를 전송하면 시간순 실행 흐름이 여기에 표시됩니다.",
+      status: "pending", progressPct: 0, hasBar: false, needs: [], recentFiles: [],
+      footerHint: `${project}${branch ? ` (${branch})` : ""}`,
+      inspect: { kind: "prompt", mode: modeUpper, userPrompt: "" },
+    });
+    if (trimmedErr) {
+      const errId = "turn-0-error";
+      activeNodeId = errId;
+      components.push({
+        id: errId, band: 0, col: 1,
+        title: "실행 오류 발생",
+        meta: trimmedErr.slice(0, 56),
+        status: "blocked", activeWord: "오류", progressPct: 100, hasBar: true,
+        needs: [idleId], recentFiles: [],
+        inspect: { kind: "stream_error", errorMessage: trimmedErr, mode: modeUpper, userPrompt: "" },
       });
     }
-  } else {
-    tasks.push({
-      id: "ingress-idle", parent: "stage-ingress", title: `Ready in ${modeUpper} mode`, badge: branch || "workspace",
-      status: "pending", inspect: { kind: "prompt", mode: modeUpper, userPrompt: "" },
+  }
+
+  for (let bandIdx = 0; bandIdx < scopedTurns.length; bandIdx += 1) {
+    const turn = scopedTurns[bandIdx];
+    const isLastTurn = bandIdx === scopedTurns.length - 1;
+    let col = 0;
+    const promptId = `turn-${turn.turnIndex}-prompt`;
+    const promptInspect: TrailInspectPayload = {
+      kind: "prompt", turnIndex: turn.turnIndex, mode: modeUpper,
+      userPrompt: turn.userPrompt, checkpointId: turn.checkpointId,
+    };
+    components.push({
+      id: promptId, band: bandIdx, col,
+      title: `Turn ${turn.turnIndex} · 요청`,
+      meta: turn.userPrompt ? turn.userPrompt.replace(/\s+/g, " ").slice(0, 52) : `${modeUpper} 실행`,
+      status: "done", progressPct: 100, hasBar: false, needs: [],
+      links: prevTurnTailId ? [prevTurnTailId] : undefined,
+      recentFiles: [],
+      footerHint: turn.checkpointId ? `ckpt ${turn.checkpointId.slice(0, 7)}` : `${modeUpper} 모드`,
+      inspect: promptInspect,
     });
-  }
+    tasks.push({
+      id: `${promptId}-task`, parent: promptId,
+      title: turn.userPrompt ? turn.userPrompt.slice(0, 56) : `Turn ${turn.turnIndex} 프롬프트`,
+      detail: turn.userPrompt || undefined,
+      badge: modeUpper,
+      status: "done",
+      inspect: promptInspect,
+    });
 
-  const exploreCalls = allRootTools.filter(({ rt }) => EXPLORATION_TOOLS.has(rt.record.name.toLowerCase()));
-  const exploreRunning = exploreCalls.some(({ rt }) => isInFlight(rt.record));
-  const exploreDone = exploreCalls.filter(({ rt }) => !isInFlight(rt.record)).length;
-  pushCard({
-    id: "stage-explore", col: 1, kicker: "FilesystemBackend · ls / glob / grep / read", title: "Explore Codebase",
-    meta: exploreCalls.length > 0 ? `${exploreDone} of ${exploreCalls.length} reads/searches` : hasTurns ? "0 root discovery calls" : "Read-only repo inspection",
-    status: exploreRunning ? "active" : exploreCalls.some(({ rt }) => rt.record.status === "error") ? "blocked" : exploreCalls.length > 0 ? "done" : "pending",
-    activeWord: exploreRunning ? "Exploring" : undefined,
-    progressPct: exploreCalls.length > 0 ? Math.round((exploreDone / exploreCalls.length) * 100) : 0,
-    needs: ["stage-ingress"],
-  });
-  if (exploreCalls.length > 0) {
-    exploreCalls.slice(-10).forEach(({ turnIndex, rt }, idx) =>
-      pushToolTask(`explore-${idx}-${rt.record.id || idx}`, "stage-explore", `${rt.record.name} · ${rt.targetSummary}`, rt.record, turnIndex),
-    );
-  } else {
-    tasks.push({ id: "explore-empty", parent: "stage-explore", title: "Awaiting ls / grep / read_file calls", status: "pending" });
-  }
+    let prevNeeds: string[] = [promptId];
+    const stepBuckets = partitionTurnSteps(turn);
 
-  const trimmedErr = options.streamError?.trim() || "";
-  const executeCalls = allRootTools.filter(({ rt }) => rt.record.name === "execute");
-  const verifyRunning = executeCalls.some(({ rt }) => isInFlight(rt.record));
-  const anyTodoRunning = allRootTools.some(({ rt }) => rt.record.name === "write_todos" && isInFlight(rt.record));
-  const reasonRunning = isLive && ((activeTool === null && !options.hasStreamingContent) || anyTodoRunning);
-  const reasonStatus: TrailStatus = trimmedErr ? "blocked" : reasonRunning ? "active" : hasTurns ? "done" : "pending";
+    for (const bucket of stepBuckets) {
+      col += 1;
+      const stepNodeId = `turn-${turn.turnIndex}-step-${bucket.stepIndex}`;
+      const stepTitle = describeStepCategory(bucket.stepIndex, bucket.tools, workspacePath);
+      const runningInStep = bucket.tools.find((rt) => isInFlight(rt.record) || rt.children.some(isInFlight));
+      const blockedInStep = bucket.tools.some((rt) => rt.record.status === "error" || rt.record.status === "cancelled");
+      const doneCount = bucket.tools.filter((rt) => !isInFlight(rt.record)).length;
+      const stepStatus: TrailStatus = runningInStep ? "active" : blockedInStep ? "blocked" : "done";
 
-  pushCard({
-    id: "stage-reason", col: 1, kicker: "ReasoningChatOpenAI · Inference Loop", title: "Model Reasoning & Plan",
-    meta: trimmedErr ? scrubTraceText(trimmedErr).slice(0, 48)
-      : allSteps.length > 0 ? `${plural(allSteps.length, "step")}${tokenLabel ? ` · ${tokenLabel}` : ""}`
-      : hasTurns ? `${scopedSteps} inference pass` : "Thinking · Tool orchestration",
-    status: reasonStatus, activeWord: trimmedErr ? "Error" : reasonRunning ? "Thinking" : undefined,
-    progressPct: reasonStatus === "done" || reasonStatus === "blocked" ? 100 : reasonRunning ? 60 : 0,
-    needs: ["stage-ingress"], links: ["stage-explore"],
-  });
-  if (allSteps.length > 0) {
-    allSteps.slice(-10).forEach(({ turn, step }, idx) => {
-      const tokSum = step.input_tokens + step.output_tokens;
+      if (runningInStep) {
+        const runningChild = runningInStep.children.find(isInFlight);
+        activeTool = runningChild
+          ? { name: runningChild.name, target: summarizeToolTarget(runningChild, workspacePath) }
+          : { name: runningInStep.record.name, target: runningInStep.targetSummary };
+        activeNodeId = stepNodeId;
+      }
+
+      const stepDur = bucket.metric?.duration_ms ?? bucket.tools.reduce((a, t) => a + (t.record.duration_ms ?? 0), 0);
+      const stepTok = (bucket.metric?.input_tokens ?? 0) + (bucket.metric?.output_tokens ?? 0);
+      const recentFiles: TrailRecentFile[] = [];
+      for (const rt of bucket.tools) {
+        const rawFp = typeof rt.record.args?.file_path === "string" ? normalizeWorkspaceRelPath(rt.record.args.file_path, workspacePath) : "";
+        if (rawFp && !rawFp.startsWith("/artifacts")) {
+          const base = rawFp.split("/").pop() ?? rawFp;
+          const editable = MUTATING_TOOLS.has(rt.record.name) && rt.record.status === "success";
+          if (!recentFiles.some((f) => f.file === base)) recentFiles.push({ file: base, count: 1, editable });
+        }
+      }
+
+      const stepInspect = toReasoningInspectPayload(turn, bucket.metric, bucket.tools, workspacePath, stepTitle);
+      const metaText = runningInStep && activeTool
+        ? `실행 중: ${activeTool.name} · ${activeTool.target}`
+        : bucket.tools.length === 1
+          ? `${bucket.tools[0].record.name} · ${bucket.tools[0].targetSummary}`
+          : bucket.tools.length > 1
+            ? `${doneCount}/${bucket.tools.length} 완료${stepTok > 0 ? ` · ${stepTok.toLocaleString()} tok` : ""}`
+            : stepTok > 0 ? `${stepTok.toLocaleString()} tok 추론` : "모델 추론 완료";
+
+      components.push({
+        id: stepNodeId, band: bandIdx, col,
+        title: stepTitle,
+        meta: metaText,
+        status: stepStatus,
+        activeWord: stepStatus === "active" ? "실행 중" : stepStatus === "blocked" ? "차단·오류" : undefined,
+        progressPct: bucket.tools.length > 0 ? Math.round((doneCount / bucket.tools.length) * 100) : 100,
+        hasBar: true,
+        needs: prevNeeds,
+        recentFiles,
+        footerHint: stepDur > 0 ? formatDurationCompact(stepDur) : undefined,
+        inspect: stepInspect,
+      });
+
       tasks.push({
-        id: `reason-${turn.turnIndex}-${step.step_index}-${idx}`, parent: "stage-reason",
-        title: `${step.subagent ? `[${step.subagent}] ` : ""}Step ${step.step_index} → ${step.tool_names.length > 0 ? step.tool_names.join(", ") : "final response"}`,
-        badge: tokSum > 0 ? `${tokSum} tok` : step.has_thinking ? "think" : undefined,
-        durationLabel: step.duration_ms > 0 ? formatDurationCompact(step.duration_ms) : undefined,
-        status: reasonRunning && idx === allSteps.length - 1 ? "active" : "done",
-        inspect: toReasoningInspectPayload(turn, step),
+        id: `${stepNodeId}-reason`,
+        parent: stepNodeId,
+        title: `Step ${bucket.stepIndex} 추론 및 입출력 요약`,
+        badge: stepTok > 0 ? `${stepTok} tok` : bucket.metric?.has_thinking ? "think" : undefined,
+        durationLabel: stepDur > 0 ? formatDurationCompact(stepDur) : undefined,
+        status: stepStatus === "active" ? "active" : "done",
+        inspect: stepInspect,
       });
-    });
-  } else {
-    tasks.push({
-      id: "reason-empty", parent: "stage-reason",
-      title: hasTurns ? "Single-pass tool invocation" : "Awaiting model inference",
-      status: hasTurns ? "done" : "pending",
-      ...(latestTurn ? { inspect: toReasoningInspectPayload(latestTurn) } : {}),
-    });
-  }
-  if (trimmedErr) {
-    const cleanErr = scrubTraceText(trimmedErr);
-    tasks.push({
-      id: "reason-stream-error", parent: "stage-reason", title: `[StreamError] ${cleanErr.slice(0, 44)}`,
-      detail: cleanErr, badge: "Error", status: "blocked",
-      inspect: { kind: "stream_error", errorMessage: cleanErr, mode: modeUpper, userPrompt: latestTurn?.userPrompt ?? "" },
-    });
-  }
 
-  const subGroups = new Map<string, { type: string; runs: Array<{ turnIndex: number; rt: NestedToolCallNode }>; running: boolean; errored: boolean }>();
-  for (const { turnIndex, rt } of allRootTools) {
-    if (rt.record.name !== "task") continue;
-    const key = (typeof rt.record.args?.subagent_type === "string" ? rt.record.args.subagent_type.trim() : "") || "subagent";
-    const g = subGroups.get(key) ?? { type: key, runs: [], running: false, errored: false };
-    subGroups.set(key, g);
-    g.runs.push({ turnIndex, rt });
-    if (isInFlight(rt.record) || rt.children.some(isInFlight)) g.running = true;
-    else if (rt.record.status === "error") g.errored = true;
-  }
-
-  const subagentNodeIds: string[] = [];
-  [...subGroups.values()].slice(0, 4).forEach((group, gIdx) => {
-    const nodeId = `sub-${gIdx}`;
-    subagentNodeIds.push(nodeId);
-    const totalKids = group.runs.reduce((a, r) => a + r.rt.children.length, 0);
-    const doneRuns = group.runs.filter((r) => !isInFlight(r.rt.record) && !r.rt.children.some(isInFlight)).length;
-    pushCard({
-      id: nodeId, col: 2, kicker: "Isolated Subagent · stateless_per_call", title: `Subagent: ${group.type}`,
-      meta: `${doneRuns} of ${group.runs.length} runs · ${totalKids} child calls`,
-      status: group.running ? "active" : group.errored ? "blocked" : "done",
-      activeWord: group.running ? "Delegating" : undefined,
-      progressPct: group.runs.length > 0 ? Math.round((doneRuns / group.runs.length) * 100) : 0,
-      needs: ["stage-explore", "stage-reason"],
-    });
-    group.runs.forEach(({ turnIndex, rt }, runIdx) => {
-      const subPayload = toSubagentInspectPayload(rt, turnIndex, workspacePath, group.type);
-      tasks.push({
-        id: `${nodeId}-run-${runIdx}`, parent: nodeId, title: subPayload.description,
-        durationLabel: rt.record.duration_ms != null ? formatDurationCompact(rt.record.duration_ms) : undefined,
-        status: isInFlight(rt.record) ? "active" : rt.record.status === "error" ? "blocked" : "done",
-        inspect: subPayload,
-      });
-      rt.children.slice(0, 6).forEach((child, cIdx) =>
-        pushToolTask(`${nodeId}-child-${runIdx}-${cIdx}`, nodeId, `↳ ${child.name} · ${summarizeToolTarget(child, workspacePath)}`, child, turnIndex),
-      );
-    });
-  });
-
-  const hasToolsRan = allRootTools.length > 0;
-  const guardStatus: TrailStatus = allGuardrails.length > 0 ? (isLive ? "active" : "blocked") : hasToolsRan ? "done" : "pending";
-  pushCard({
-    id: "stage-guard", col: 2, kicker: "tree-sitter-bash · CJKGuard · PlanGate", title: "Middleware & ShellGuard",
-    meta: allGuardrails.length > 0 ? plural(allGuardrails.length, "intervention") : hasToolsRan ? "All checks clean" : "Runtime safety policy",
-    status: guardStatus, activeWord: guardStatus === "active" ? "Self-Correcting" : undefined,
-    progressPct: allGuardrails.length > 0 || hasToolsRan ? 100 : 0, needs: ["stage-reason"],
-    links: subagentNodeIds.length > 0 ? [subagentNodeIds[subagentNodeIds.length - 1]] : undefined,
-  });
-  if (allGuardrails.length > 0) {
-    for (const { turnIndex, idx, g } of allGuardrails) {
-      tasks.push({
-        id: `guard-${turnIndex}-${idx}`, parent: "stage-guard", title: `[${g.kind}] ${g.toolName}`,
-        detail: g.reason, badge: "Blocked", status: "blocked", inspect: toGuardrailInspectPayload(g, turnIndex),
-      });
-    }
-  } else {
-    tasks.push({
-      id: "guard-clean", parent: "stage-guard",
-      title: hasToolsRan ? "All safety & path checks passed" : "AST & governance guards armed",
-      badge: "Clean", status: hasToolsRan ? "done" : "pending",
-    });
-  }
-
-  const col3Needs = subagentNodeIds.length > 0 ? [...subagentNodeIds, "stage-guard"] : ["stage-explore", "stage-guard"];
-  const col3NodeIds: string[] = [];
-  const fileToolMap = new Map<string, ToolCallRecord>();
-  for (const { rt } of allRootTools) {
-    for (const tc of [rt.record, ...rt.children]) {
-      const fp = typeof tc.args?.file_path === "string" ? normalizeWorkspaceRelPath(tc.args.file_path, workspacePath) : "";
-      if (fp) fileToolMap.set(fp, tc);
-    }
-  }
-
-  if (scopedModules.length > 0) {
-    scopedModules.slice(0, 5).forEach((mod, idx) => {
-      const nodeId = `mod-${idx}`;
-      col3NodeIds.push(nodeId);
-      const readTotal = mod.reads + mod.searches;
-      const stats = [readTotal > 0 ? `${readTotal} read` : "", mod.edits > 0 ? `${mod.edits} edited` : "", mod.blocks > 0 ? `${mod.blocks} blocked` : ""].filter(Boolean);
-      const modStatus: TrailStatus = mod.isActiveNow ? "active" : mod.blocks > 0 && mod.edits === 0 ? "blocked" : "done";
-      pushCard({
-        id: nodeId, col: 3, kicker: "Workspace Module", title: mod.module, meta: stats.join(" · ") || "Touched",
-        status: modStatus, activeWord: mod.isActiveNow ? (mod.edits > 0 ? "Editing" : "Reading") : undefined,
-        progressPct: modStatus === "active" ? 65 : 100, needs: col3Needs,
-        recentFiles: mod.files.slice(0, 4).map((f) => ({ file: f.path.split("/").pop() ?? f.path, count: f.reads + f.searches + f.edits, editable: f.edits > 0 })),
-      });
-      mod.files.slice(0, 8).forEach((file, fIdx) => {
-        const base = file.path.split("/").pop() ?? file.path;
-        const bp = [file.reads + file.searches > 0 ? `R:${file.reads + file.searches}` : "", file.edits > 0 ? `W:${file.edits}` : "", file.blocks > 0 ? `B:${file.blocks}` : ""].filter(Boolean);
-        const lastTouch = fileToolMap.get(file.path);
+      bucket.tools.forEach((rt, tIdx) => {
+        const guard = classifyGuardrail(rt.record);
+        if (guard) {
+          tasks.push({
+            id: `${stepNodeId}-guard-${rt.record.id || tIdx}`,
+            parent: stepNodeId,
+            title: `[${guard.kind}] ${rt.record.name} 차단`,
+            detail: guard.reason,
+            badge: "차단됨",
+            status: "blocked",
+            inspect: toGuardrailInspectPayload(guard, turn.turnIndex, workspacePath),
+          });
+          return;
+        }
+        const toolPayload = rt.record.name === "task"
+          ? toSubagentInspectPayload(rt, turn.turnIndex, workspacePath)
+          : toToolInspectPayload(rt.record, workspacePath, turn.turnIndex);
         tasks.push({
-          id: `${nodeId}-file-${fIdx}`, parent: nodeId, title: base, detail: file.path !== base ? file.path : undefined,
-          badge: file.edits > 0 ? `${bp.join(" ")} · Diff` : bp.join(" "),
-          status: file.isActiveNow ? "active" : file.blocks > 0 && file.edits === 0 ? "blocked" : "done",
-          filePath: file.path, editable: file.edits > 0,
-          inspect: lastTouch
-            ? { ...toToolInspectPayload(lastTouch, workspacePath), filePath: file.path, editable: file.edits > 0 }
-            : {
-                kind: "tool", toolName: file.edits > 0 ? "edit_file" : "read_file",
-                status: file.blocks > 0 ? "error" : "success", targetSummary: file.path,
-                argsJson: scrubArgsJson({ file_path: file.path }), output: `${file.path} (${bp.join(", ") || "touched"})`,
-                filePath: file.path, editable: file.edits > 0,
-              },
+          id: `${stepNodeId}-tool-${rt.record.id || tIdx}`,
+          parent: stepNodeId,
+          title: `${rt.record.name} · ${rt.targetSummary}`,
+          badge: toolPayload.kind === "tool" && toolPayload.editable ? "Diff" : undefined,
+          durationLabel: rt.record.duration_ms != null ? formatDurationCompact(rt.record.duration_ms) : undefined,
+          status: toolStatus(rt.record),
+          ...(toolPayload.kind === "tool" && toolPayload.editable && toolPayload.filePath
+            ? { filePath: toolPayload.filePath, editable: true }
+            : {}),
+          inspect: toolPayload,
         });
       });
+
+      const subRuns = bucket.tools.filter((rt) => rt.record.name === "task");
+      if (subRuns.length > 0) {
+        col += 1;
+        const branchIds: string[] = [];
+        subRuns.forEach((subRt, sIdx) => {
+          const subId = `${stepNodeId}-sub-${sIdx}`;
+          branchIds.push(subId);
+          const subPayload = toSubagentInspectPayload(subRt, turn.turnIndex, workspacePath);
+          const subRunning = isInFlight(subRt.record) || subRt.children.some(isInFlight);
+          const subStatus: TrailStatus = subRunning ? "active" : subRt.record.status === "error" ? "blocked" : "done";
+          if (subRunning) activeNodeId = subId;
+
+          components.push({
+            id: subId, band: bandIdx, col,
+            title: `서브에이전트 · ${subPayload.subagentType}`,
+            meta: subPayload.description,
+            status: subStatus,
+            activeWord: subRunning ? "탐색 중" : undefined,
+            progressPct: subRunning ? 65 : 100,
+            hasBar: true,
+            needs: [stepNodeId],
+            recentFiles: [],
+            footerHint: `${subRt.children.length}개 내부 호출`,
+            inspect: subPayload,
+          });
+          tasks.push({
+            id: `${subId}-report`, parent: subId,
+            title: `${subPayload.subagentType} 리포트 및 지시문`,
+            durationLabel: subRt.record.duration_ms != null ? formatDurationCompact(subRt.record.duration_ms) : undefined,
+            status: subStatus,
+            inspect: subPayload,
+          });
+          subRt.children.slice(0, 8).forEach((child, cIdx) => {
+            tasks.push({
+              id: `${subId}-child-${child.id || cIdx}`,
+              parent: subId,
+              title: `↳ ${child.name} · ${summarizeToolTarget(child, workspacePath)}`,
+              durationLabel: child.duration_ms != null ? formatDurationCompact(child.duration_ms) : undefined,
+              status: toolStatus(child),
+              inspect: toToolInspectPayload(child, workspacePath, turn.turnIndex),
+            });
+          });
+        });
+        prevNeeds = branchIds;
+      } else {
+        prevNeeds = [stepNodeId];
+      }
+    }
+
+    if (turn.isStreaming) {
+      if (!activeTool) {
+        col += 1;
+        const frontierId = `turn-${turn.turnIndex}-frontier`;
+        activeNodeId = frontierId;
+        const isWritingReply = Boolean(options.hasStreamingContent);
+        const liveSnippet = isWritingReply
+          ? turn.assistantContent.replace(/\s+/g, " ").trim().slice(-54)
+          : turn.thinking.replace(/\s+/g, " ").trim().slice(-54);
+        const frontierInspect = toReasoningInspectPayload(
+          turn, undefined, [], workspacePath, isWritingReply ? "최종 답변 작성 중" : "모델 추론 및 다음 단계 계획 중",
+        );
+        components.push({
+          id: frontierId, band: bandIdx, col,
+          title: isWritingReply ? "최종 답변 작성 중" : "모델 추론 및 계획 수립 중",
+          meta: liveSnippet || (isWritingReply ? "응답 토큰 스트리밍 중..." : "컨텍스트 분석 및 다음 도구 결정 중..."),
+          status: "active",
+          activeWord: `${isWritingReply ? "답변 생성" : "추론 중"} · ${formatDurationCompact(turn.durationMs)}`,
+          progressPct: isWritingReply ? 80 : 45,
+          hasBar: true,
+          needs: prevNeeds,
+          recentFiles: [],
+          inspect: frontierInspect,
+        });
+        tasks.push({
+          id: `${frontierId}-live`, parent: frontierId,
+          title: isWritingReply ? "실시간 응답 스트림 보기" : "실시간 사고(<think>) 스트림 보기",
+          durationLabel: formatDurationCompact(turn.durationMs),
+          status: "active",
+          inspect: frontierInspect,
+        });
+        prevTurnTailId = frontierId;
+      } else {
+        prevTurnTailId = prevNeeds[0] ?? promptId;
+      }
+      continue;
+    }
+
+    if (isLastTurn && pending) {
+      col += 1;
+      const intId = `turn-${turn.turnIndex}-interrupt`;
+      activeNodeId = intId;
+      const meta = interruptMeta(pending);
+      const intPayload: TrailInspectPayload = {
+        kind: "interrupt",
+        turnIndex: turn.turnIndex,
+        interruptKind: pending.kind,
+        title: meta.title,
+        summary: scrubTraceText(meta.summary),
+        command: pending.command ? scrubTraceText(pending.command) : null,
+        questions: pending.questions?.map((q) => scrubTraceText(q.question)),
+      };
+      components.push({
+        id: intId, band: bandIdx, col,
+        title: meta.title,
+        meta: meta.summary.slice(0, 52),
+        status: "active",
+        activeWord: meta.badge,
+        progressPct: 50,
+        hasBar: true,
+        needs: prevNeeds,
+        recentFiles: [],
+        inspect: intPayload,
+      });
+      tasks.push({
+        id: `${intId}-detail`, parent: intId,
+        title: meta.summary.slice(0, 56),
+        badge: meta.badge,
+        status: "active",
+        inspect: intPayload,
+      });
+      prevTurnTailId = intId;
+      continue;
+    }
+
+    if (isLastTurn && trimmedErr) {
+      col += 1;
+      const errId = `turn-${turn.turnIndex}-error`;
+      activeNodeId = errId;
+      const errPayload: TrailInspectPayload = {
+        kind: "stream_error", errorMessage: trimmedErr, mode: modeUpper, userPrompt: turn.userPrompt,
+      };
+      components.push({
+        id: errId, band: bandIdx, col,
+        title: "실행 오류 중단",
+        meta: trimmedErr.slice(0, 52),
+        status: "blocked",
+        activeWord: "오류",
+        progressPct: 100,
+        hasBar: true,
+        needs: prevNeeds,
+        recentFiles: [],
+        inspect: errPayload,
+      });
+      tasks.push({
+        id: `${errId}-detail`, parent: errId,
+        title: trimmedErr.slice(0, 56),
+        badge: "오류",
+        status: "blocked",
+        inspect: errPayload,
+      });
+      prevTurnTailId = errId;
+      continue;
+    }
+
+    col += 1;
+    const doneId = `turn-${turn.turnIndex}-done`;
+    const stamp = turn.verificationStamp;
+    const doneStatus: TrailStatus = stamp === "failed" ? "blocked" : "done";
+    const doneTitle = stamp === "passed" ? "검증 통과 · 답변 완료" : stamp === "failed" ? "검증 실패 · 답변 완료" : "답변 완료";
+    const finalInspect = toReasoningInspectPayload(turn, undefined, [], workspacePath, `Turn ${turn.turnIndex} 최종 응답`);
+    const editedRecent: TrailRecentFile[] = turn.changedFiles.slice(0, 3).map((fp) => ({
+      file: fp.split("/").pop() ?? fp, count: 1, editable: true,
+    }));
+
+    components.push({
+      id: doneId, band: bandIdx, col,
+      title: doneTitle,
+      meta: turn.assistantContent ? turn.assistantContent.replace(/\s+/g, " ").slice(0, 52) : formatDurationCompact(turn.durationMs),
+      status: doneStatus,
+      progressPct: 100,
+      hasBar: false,
+      needs: prevNeeds,
+      recentFiles: editedRecent,
+      footerHint: turn.durationMs > 0 ? formatDurationCompact(turn.durationMs) : undefined,
+      inspect: finalInspect,
     });
-  } else {
-    col3NodeIds.push("stage-exec");
-    const hasMutating = allRootTools.some(({ rt }) => MUTATING_TOOLS.has(rt.record.name));
-    const execActive = allRootTools.some(({ rt }) => (MUTATING_TOOLS.has(rt.record.name) || (rt.record.name === "execute" && !isVerifyExec(rt.record))) && isInFlight(rt.record));
-    pushCard({
-      id: "stage-exec", col: 3, kicker: "LocalShellBackend · Workspace I/O", title: "Workspace Execution",
-      meta: hasMutating ? "File mutations applied" : "No file modifications yet",
-      status: execActive ? "active" : hasTurns ? "done" : "pending", activeWord: execActive ? "Executing" : undefined,
-      progressPct: hasTurns ? 100 : 0, needs: col3Needs,
+    tasks.push({
+      id: `${doneId}-answer`, parent: doneId,
+      title: "최종 응답 전문 보기",
+      badge: stamp === "passed" ? "Verified" : stamp === "failed" ? "Failed" : undefined,
+      durationLabel: turn.durationMs > 0 ? formatDurationCompact(turn.durationMs) : undefined,
+      status: doneStatus,
+      inspect: finalInspect,
     });
-    tasks.push({ id: "exec-idle", parent: "stage-exec", title: hasTurns ? "No workspace modules modified" : "Awaiting edits or commands", status: hasTurns ? "done" : "pending" });
+    turn.changedFiles.slice(0, 6).forEach((fp, fIdx) => {
+      const base = fp.split("/").pop() ?? fp;
+      tasks.push({
+        id: `${doneId}-diff-${fIdx}`, parent: doneId,
+        title: `${base} 변경분 확인`,
+        detail: fp,
+        badge: "Diff",
+        status: "done",
+        filePath: fp,
+        editable: true,
+      });
+    });
+    prevTurnTailId = doneId;
+    if (isLastTurn && activeNodeId === null) activeNodeId = doneId;
   }
 
-  const latestStamp = latestTurn?.verificationStamp ?? null;
-  const verifyCmds = executeCalls.filter(({ rt }) => isVerifyExec(rt.record));
-  const verifyExecCalls = verifyCmds.length > 0 ? verifyCmds : executeCalls;
-  const verifyErrored = verifyExecCalls.some(({ rt }) => rt.record.status === "error");
-  const synthesizingLive = isLive && (verifyRunning || Boolean(options.hasStreamingContent && (hasToolsRan || allSteps.length > 0)));
-  const verifyStatus: TrailStatus = synthesizingLive ? "active"
-    : latestStamp === "failed" || (verifyErrored && !isLive && latestStamp !== "passed") ? "blocked"
-    : hasTurns && !isLive ? "done" : "pending";
-
-  pushCard({
-    id: "stage-verify", col: 4, kicker: "VerificationMiddleware · Response", title: "Verification & Synthesis",
-    meta: verifyStatus === "active" ? (verifyRunning ? "Running local checks..." : "Streaming final response...")
-      : latestStamp === "passed" ? `Verified · ${formatDurationCompact(scopedDur)}`
-      : verifyStatus === "blocked" ? "Verification or command failed"
-      : hasTurns ? `Completed · ${formatDurationCompact(scopedDur)}` : "Final gate & answer synthesis",
-    status: verifyStatus, activeWord: verifyRunning ? "Verifying" : synthesizingLive ? "Synthesizing" : undefined,
-    progressPct: verifyStatus === "done" || verifyStatus === "blocked" ? 100 : verifyStatus === "active" ? 75 : 0,
-    needs: col3NodeIds,
-  });
-  verifyExecCalls.slice(-6).forEach(({ turnIndex, rt }, idx) =>
-    pushToolTask(`verify-cmd-${idx}`, "stage-verify", `execute · ${rt.targetSummary}`, rt.record, turnIndex, rt.record.status === "error" ? "Failed" : "Ran"),
-  );
-  if (hasTurns && !isLive && latestTurn) {
-    tasks.push({
-      id: "verify-summary", parent: "stage-verify",
-      title: latestStamp === "passed" ? "Checks verified before completion" : latestStamp === "failed" ? "Checks failed — review output" : "Assistant response finalized",
-      badge: latestStamp === "passed" ? "Verified" : undefined,
-      durationLabel: scopedDur > 0 ? formatDurationCompact(scopedDur) : undefined,
-      status: latestStamp === "failed" ? "blocked" : "done", inspect: toReasoningInspectPayload(latestTurn),
-    });
-  } else if (!hasTurns || verifyExecCalls.length === 0) {
-    tasks.push({
-      id: "verify-idle", parent: "stage-verify",
-      title: synthesizingLive ? "Synthesizing verified response..." : "Awaiting final verification & reply",
-      status: synthesizingLive ? "active" : "pending",
-    });
-  }
-
+  const latestTurn = scopedTurns[scopedTurns.length - 1] ?? null;
   const headline = isLive
-    ? activeTool ? `Running ${activeTool.name}` : options.hasStreamingContent ? "Streaming final response" : "Reasoning & planning next step"
-    : latestTurn?.userPrompt || (hasTurns ? "Run complete" : "Pipeline standby — send a prompt to watch live execution");
+    ? activeTool
+      ? `${activeTool.name} 실행 중 (${activeTool.target})`
+      : options.hasStreamingContent
+        ? "최종 답변 작성 중"
+        : `추론 및 계획 수립 중 (${formatDurationCompact(latestTurn?.durationMs ?? 0)})`
+    : pending
+      ? interruptMeta(pending).title
+      : trimmedErr
+        ? `실행 오류: ${trimmedErr.slice(0, 48)}`
+        : latestTurn
+          ? `${scopedTurns.length}개 턴 완료 (${formatDurationCompact(scopedDur)})`
+          : "실행 대기 중";
 
   return {
-    project, branch, components, tasks,
+    project,
+    branch,
+    components,
+    tasks,
+    activeNodeId,
     hud: {
-      isLive, mode: modeUpper, stepLabel: `${plural(scopedTurns.length, "turn")} · ${plural(scopedSteps, "step")}`,
-      durationLabel: formatDurationCompact(scopedDur), headline: scrubTraceText(headline),
-      activeToolName: activeTool?.name, activeToolTarget: activeTool?.target, tokenLabel,
+      isLive,
+      isAwaitingApproval: Boolean(pending),
+      mode: modeUpper,
+      stepLabel: `${scopedTurns.length}턴 · ${scopedSteps}스텝`,
+      durationLabel: formatDurationCompact(scopedDur),
+      headline: scrubTraceText(headline),
+      activeNodeId,
+      activeToolName: activeTool?.name,
+      activeToolTarget: activeTool?.target,
+      tokenLabel,
     },
   };
 }

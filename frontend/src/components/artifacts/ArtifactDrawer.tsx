@@ -48,11 +48,11 @@ export function ArtifactDrawer() {
           }
         />
       )}
-      <VStack id={`${baseId}-${state.activeArtifactTab}`} role="tabpanel">
+      <VStack id={`${baseId}-${state.activeArtifactTab}`} role="tabpanel" width="100%">
         <Section variant="transparent" padding={2}>
           {activeDoc ? (
-            <VStack gap={4}>
-              <Markdown density="compact" plugins={MARKDOWN_PLUGINS}>{activeDoc.content}</Markdown>
+            <VStack gap={4} width="100%">
+              <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>{activeDoc.content}</Markdown>
               {state.activeArtifactTab === "walkthrough" && chunks.length > 0 && (
                 <VStack gap={2}>
                   <Heading level={4}>Walkthrough Chunks</Heading>

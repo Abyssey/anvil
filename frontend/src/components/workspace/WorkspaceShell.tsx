@@ -13,6 +13,7 @@ import type { Project, Session, SessionStatus } from "../../api/types";
 import { APP_NAME } from "../../constants";
 import { useColorMode } from "../../state/colorMode";
 import { useWorkspace, type RightDrawerTab, type WorkspaceView } from "../../state/workspaceContext";
+import { summarizeToolTarget } from "../../utils/sessionTrace";
 import { ArtifactDrawer } from "../artifacts/ArtifactDrawer";
 import { MessageStream } from "../chat/MessageStream";
 import { DiffDrawer } from "../diff/DiffDrawer";
@@ -46,8 +47,10 @@ export function WorkspaceShell() {
     finally { setPendingConfirm(null); setIsConfirmBusy(false); }
   };
   const sidebarResizable = useResizable({ defaultSize: 280, minSize: 220, maxSize: 520, autoSaveId: "layout.sidebar.width" });
+  const splitResizable = useResizable({ defaultSize: 540, minSize: 360, maxSize: 940, autoSaveId: "layout.split.chat_width" });
   const drawerResizable = useResizable({ defaultSize: 460, minSize: 340, maxSize: 720, autoSaveId: "layout.drawer.width" });
   const dirtyCount = state.diff?.files.length ?? 0;
+  const artifactCount = state.artifacts.artifacts.length;
   const toggleDrawer = (tab: DrawerKey) => actions.openRightDrawer(state.rightDrawerTab === tab ? null : tab);
   const displayProjects: Project[] = state.projects.length > 0 ? state.projects : state.workspacePath ? [{
     id: state.activeProjectId ?? "default",
@@ -66,6 +69,23 @@ export function WorkspaceShell() {
     { label: "LLM Settings", tooltip: settingsTip, active: state.settingsOpen, icon: Cog6ToothIcon, onClick: closeNavAnd(actions.openSettings) },
     { label: themeLabel, tooltip: undefined, active: false, icon: ThemeIcon, onClick: toggleColorMode },
   ];
+
+  const liveActivityLabel = (() => {
+    const pending = state.activeSession?.pending_interrupt;
+    if (pending) {
+      return pending.kind === "user_question" ? "질문 응답 대기"
+        : pending.kind === "plan_review" ? "계획 승인 대기"
+        : "명령 승인 대기";
+    }
+    if (!state.isStreaming || !state.streamingAssistant) return null;
+    const running = [...state.streamingAssistant.toolCalls].reverse().find((t) => t.status === "running");
+    if (running) {
+      const target = summarizeToolTarget(running, state.workspacePath).slice(0, 28);
+      return `${running.name}: ${target}`;
+    }
+    return state.streamingAssistant.content.trim().length > 0 ? "답변 생성 중" : "모델 추론 중";
+  })();
+
   const sidebarInnerLayout = (
     <Layout
       height="fill" padding={0}
@@ -140,7 +160,9 @@ export function WorkspaceShell() {
       }
     />
   );
-  const workspaceView: WorkspaceView = state.workspaceView ?? "chat";
+
+  const rawView: WorkspaceView = state.workspaceView ?? "chat";
+  const workspaceView: WorkspaceView = isCompactShell && rawView === "split" ? "chat" : rawView;
   const activeTitle = state.activeSession?.title ?? "New Session";
   const titleText = <Text type="label" weight="semibold" maxLines={1}>{activeTitle}</Text>;
   const inspectorInner = (
@@ -157,6 +179,7 @@ export function WorkspaceShell() {
       {state.rightDrawerTab === "diff" && <DiffDrawer />}
     </>
   );
+
   const confirmCopy = (() => {
     if (!pendingConfirm) return { title: "", description: "", actionLabel: "Delete" };
     if (pendingConfirm.kind === "session") {
@@ -180,6 +203,7 @@ export function WorkspaceShell() {
       actionLabel: "Remove Project",
     };
   })();
+
   return (
     <AppShell height="fill">
       <Layout
@@ -223,7 +247,7 @@ export function WorkspaceShell() {
                               { label: workspaceView === "trail" ? "Chat" : "Trail", onClick: () => actions.setWorkspaceView?.(workspaceView === "trail" ? "chat" : "trail") },
                               { label: "Skills", onClick: actions.openSkills },
                               { label: "Memory", onClick: actions.openMemory },
-                              { label: "Artifacts", onClick: () => toggleDrawer("artifacts") },
+                              { label: artifactCount > 0 ? `Artifacts (${artifactCount})` : "Artifacts", onClick: () => toggleDrawer("artifacts") },
                               { label: "Files", onClick: () => toggleDrawer("files") },
                               { label: dirtyCount > 0 ? `Diff (${dirtyCount})` : "Diff", onClick: () => toggleDrawer("diff") },
                             ]}
@@ -231,8 +255,19 @@ export function WorkspaceShell() {
                         </HStack>
                       ) : (
                         <HStack gap={2} vAlign="center">
+                          {liveActivityLabel && (
+                            <Button
+                              label={liveActivityLabel}
+                              tooltip="클릭하여 Trail에서 현재 실행 단계 보기"
+                              variant="secondary"
+                              size="sm"
+                              icon={<StatusDot variant={state.isStreaming ? "accent" : "warning"} label="Active step" isPulsing={state.isStreaming} />}
+                              onClick={() => actions.focusTrailNode?.("")}
+                            />
+                          )}
                           <SegmentedControl label="Workspace view" size="sm" value={workspaceView} onChange={(val) => actions.setWorkspaceView?.(val as WorkspaceView)}>
                             <SegmentedControlItem value="chat" label="Chat" />
+                            <SegmentedControlItem value="split" label="Split" />
                             <SegmentedControlItem value="trail" label="Trail" />
                           </SegmentedControl>
                           <ButtonGroup label="Right inspector panels" size="sm">
@@ -240,7 +275,11 @@ export function WorkspaceShell() {
                               <Button
                                 key={tab} label={DRAWER_TITLES[tab]} size="sm"
                                 variant={state.rightDrawerTab === tab ? "primary" : "secondary"}
-                                endContent={tab === "diff" && dirtyCount > 0 ? <Badge label={String(dirtyCount)} variant="info" /> : undefined}
+                                endContent={
+                                  tab === "diff" && dirtyCount > 0 ? <Badge label={String(dirtyCount)} variant="info" />
+                                  : tab === "artifacts" && artifactCount > 0 ? <Badge label={String(artifactCount)} variant="neutral" />
+                                  : undefined
+                                }
                                 onClick={() => toggleDrawer(tab)} />
                             ))}
                           </ButtonGroup>
@@ -252,7 +291,28 @@ export function WorkspaceShell() {
               }
               content={
                 <LayoutContent padding={0} isScrollable={false}>
-                  <VStack height="100%" minHeight={0}>{workspaceView === "trail" ? <AgentTrailView /> : <MessageStream />}</VStack>
+                  {workspaceView === "split" ? (
+                    <Layout
+                      height="fill" padding={0}
+                      start={
+                        <>
+                          <LayoutPanel resizable={splitResizable} padding={0} isScrollable={false} label="Chat split pane">
+                            <VStack width="100%" height="100%" minHeight={0}><MessageStream /></VStack>
+                          </LayoutPanel>
+                          <ResizeHandle resizable={splitResizable} direction="horizontal" hasDivider isAlwaysVisible label="Resize chat and trail split" />
+                        </>
+                      }
+                      content={
+                        <LayoutContent padding={0} isScrollable={false}>
+                          <VStack width="100%" height="100%" minHeight={0}><AgentTrailView embeddedInSplit /></VStack>
+                        </LayoutContent>
+                      }
+                    />
+                  ) : (
+                    <VStack width="100%" height="100%" minHeight={0}>
+                      {workspaceView === "trail" ? <AgentTrailView /> : <MessageStream />}
+                    </VStack>
+                  )}
                 </LayoutContent>
               }
               end={!isCompactShell && state.rightDrawerTab ? (

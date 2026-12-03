@@ -55,7 +55,7 @@ def _smart_demo_turn(payload: dict[str, Any]) -> WireTurn:
         for t in tools
         if isinstance(t, dict)
     }
-    has_execute = "execute" in tool_names
+    has_write_file = "write_file" in tool_names
 
     # Inspect conversation tail since the most recent user message
     last_user_idx = -1
@@ -77,42 +77,20 @@ def _smart_demo_turn(payload: dict[str, Any]) -> WireTurn:
         for tc in (m.get("tool_calls") or [])
     ]
 
-    # Case 1: Read-only Ask mode (no `execute` tool) -> Code Onboarding flow
-    if not has_execute:
+    # Case 1: Strictly read-only Ask mode (no `write_file` tool) -> Chat Q&A flow
+    if not has_write_file:
         if "ls" not in called_tools:
             return WireTurn(
                 reasoning="먼저 루트 디렉터리 구조를 스캔해 핵심 모듈 경계를 파악합니다.",
                 tool_calls=[{"name": "ls", "args": {"path": "/"}}],
             )
-        if "write_file" not in called_tools:
-            return WireTurn(
-                reasoning=(
-                    "파악한 구조와 의존성을 바탕으로 "
-                    "온보딩 walkthrough 아티팩트를 작성합니다."
-                ),
-                tool_calls=[
-                    {
-                        "name": "write_file",
-                        "args": {
-                            "file_path": "/artifacts/walkthrough.md",
-                            "content": (
-                                "# 코드베이스 온보딩 가이드\n\n"
-                                "## 1. 프로젝트 아키텍처\n"
-                                "- **DDD Bounded Contexts**: `sessions`, `agent`, `artifacts`\n"
-                                "- **Backend**: FastAPI + DeepAgents + SQLite 체크포인터\n"
-                                "- **Frontend**: React 19 + Astryx 디자인 시스템\n"
-                            ),
-                        },
-                    }
-                ],
-            )
         return WireTurn(
-            reasoning="온보딩 문서 작성이 완료되어 핵심 요약을 전달합니다.",
+            reasoning="읽기 전용 분석 결과를 채팅으로 바로 요약합니다.",
             content=(
-                "프로젝트 구조와 핵심 의존성 분석을 완료하고 "
-                "**Walkthrough** 온보딩 문서를 생성했습니다.\n\n"
-                "- 우측 **Artifacts** 패널에서 전체 문서를 확인하거나 "
-                "`docs/ONBOARDING.md`로 저장할 수 있습니다."
+                "프로젝트 구조와 핵심 의존성 분석 결과입니다.\n\n"
+                "- **DDD Bounded Contexts**: `sessions`, `agent`, `artifacts`, `skills`\n"
+                "- **Backend**: FastAPI + DeepAgents + SQLite 체크포인터\n"
+                "- **Frontend**: React 19 + Astryx 디자인 시스템"
             ),
         )
 

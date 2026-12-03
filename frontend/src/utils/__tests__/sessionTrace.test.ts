@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessage, Session, WorkspaceInfo } from "../../api/types";
 import { boardEdges, boardLayout } from "../agenttrailGraph";
-import { buildAgentTrailBoard, collectTrailIssues, deriveSessionTrace } from "../sessionTrace";
+import {
+  buildAgentTrailBoard,
+  buildEditToolDiffPreview,
+  collectTrailIssues,
+  deriveSessionTrace,
+} from "../sessionTrace";
 
-describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
+describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", () => {
   const sampleMessages: ChatMessage[] = [
     {
       id: "u-1",
@@ -53,7 +58,10 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
         {
           id: "tc-task",
           name: "task",
-          args: { subagent_type: "reviewer", description: "Review service.py diff sk-live-secret-123456789" },
+          args: {
+            subagent_type: "reviewer",
+            description: "Review service.py diff sk-live-secret-123456789",
+          },
           output: "[Nit] Looks clean.",
           status: "success",
           duration_ms: 180,
@@ -91,7 +99,9 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
             input_tokens: 300,
             output_tokens: 50,
             has_thinking: true,
+            thinking: "Step 1: search config patterns",
             tool_names: ["grep"],
+            tool_call_ids: ["tc-grep-bad"],
           },
           {
             step_index: 2,
@@ -100,6 +110,7 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
             output_tokens: 60,
             has_thinking: false,
             tool_names: ["read_file", "edit_file", "task"],
+            tool_call_ids: ["tc-read", "tc-edit", "tc-task"],
           },
           {
             step_index: 3,
@@ -107,7 +118,9 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
             input_tokens: 320,
             output_tokens: 40,
             has_thinking: true,
+            thinking: "Step 3: run pytest suite",
             tool_names: ["execute"],
+            tool_call_ids: ["tc-verify"],
           },
         ],
       },
@@ -160,32 +173,62 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
     expect(taskNode?.children[0].name).toBe("read_file");
   });
 
-  it("builds a 5-column AgentTrail pipeline board with coordinates, edges, editable file links, and secret redaction", () => {
-    const summary = deriveSessionTrace(sampleMessages, null, "/work/repo", {});
+  it("builds a chronological execution DAG with monotonic X ordering, multi-turn swimlanes, diff previews, and secret redaction", () => {
+    const multiTurnMessages: ChatMessage[] = [
+      ...sampleMessages,
+      {
+        id: "u-2",
+        session_id: "s-1",
+        role: "user",
+        content: "변경 사항 다시 확인해줘",
+        thinking: "",
+        tool_calls: [],
+        created_at: "2026-11-28T05:01:00Z",
+      },
+      {
+        id: "a-2",
+        session_id: "s-1",
+        role: "assistant",
+        content: "모든 변경 사항이 정상입니다.",
+        thinking: "Quick check.",
+        tool_calls: [],
+        created_at: "2026-11-28T05:01:01Z",
+      },
+    ];
+    const summary = deriveSessionTrace(multiTurnMessages, null, "/work/repo", {});
     const board = buildAgentTrailBoard(summary, session, wsInfo, "auto", "all");
-
-    const cols = new Set(board.components.map((c) => c.col));
-    expect([...cols].sort()).toEqual([0, 1, 2, 3, 4]);
 
     expect(board.components.map((c) => c.title)).toEqual(
       expect.arrayContaining([
-        "Prompt & Context Gate",
-        "Explore Codebase",
-        "Model Reasoning & Plan",
-        "Subagent: reviewer",
-        "Middleware & ShellGuard",
-        "backend/app/domains/agent",
-        "Verification & Synthesis",
+        "Turn 1 · 요청",
+        "Step 1 · 코드 탐색 (grep)",
+        "Step 2 · 서브에이전트 (reviewer)",
+        "서브에이전트 · reviewer",
+        "Step 3 · 검증 테스트 실행",
+        "검증 통과 · 답변 완료",
+        "Turn 2 · 요청",
+        "답변 완료",
       ]),
     );
 
-    expect(board.hud.stepLabel).toBe("1 turn · 3 steps");
+    expect(board.hud.stepLabel).toBe("2턴 · 4스텝");
     expect(board.hud.tokenLabel).toBe("940 in / 150 out tok");
 
-    const editedFileTask = board.tasks.find(
-      (t) => t.filePath === "backend/app/domains/agent/service.py",
+    const editTask = board.tasks.find(
+      (t) =>
+        t.id === "turn-1-step-2-tool-tc-edit" &&
+        t.filePath === "backend/app/domains/agent/service.py",
     );
-    expect(editedFileTask?.editable).toBe(true);
+    expect(editTask?.editable).toBe(true);
+    expect(editTask?.inspect?.kind).toBe("tool");
+    if (editTask?.inspect?.kind === "tool") {
+      expect(editTask.inspect.diffPreview).toContain("-v1");
+      expect(editTask.inspect.diffPreview).toContain("+v2");
+      expect(editTask.inspect.inputItems?.some((i) => i.label === "수정 파일")).toBe(true);
+    }
+    expect(buildEditToolDiffPreview("service.py", "alpha", "beta")).toContain(
+      "@@ -1,1 +1,1 @@\n-alpha\n+beta",
+    );
 
     // Secrets in args/outputs MUST never leak into board tasks or HUD
     const serialized = JSON.stringify(board);
@@ -196,11 +239,17 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
       closedNodes: new Set(),
       unfoldAll: false,
     });
-    expect(layout.width).toBeGreaterThan(640);
-    expect(layout.height).toBeGreaterThan(340);
-    // Col 1 sits strictly to the right of Col 0
-    expect(layout.pos["stage-explore"].nodeX).toBeGreaterThan(layout.pos["stage-ingress"].nodeX);
-    expect(layout.pos["stage-verify"].nodeX).toBeGreaterThan(layout.pos["stage-guard"].nodeX);
+    expect(layout.pos["turn-1-step-1"].nodeX).toBeGreaterThan(layout.pos["turn-1-prompt"].nodeX);
+    expect(layout.pos["turn-1-step-2"].nodeX).toBeGreaterThan(layout.pos["turn-1-step-1"].nodeX);
+    expect(layout.pos["turn-1-step-2-sub-0"].nodeX).toBeGreaterThan(
+      layout.pos["turn-1-step-2"].nodeX,
+    );
+    expect(layout.pos["turn-1-step-3"].nodeX).toBeGreaterThan(
+      layout.pos["turn-1-step-2-sub-0"].nodeX,
+    );
+    expect(layout.pos["turn-1-done"].nodeX).toBeGreaterThan(layout.pos["turn-1-step-3"].nodeX);
+    // Turn 2 swimlane sits strictly below Turn 1 swimlane
+    expect(layout.pos["turn-2-prompt"].nodeY).toBeGreaterThan(layout.pos["turn-1-prompt"].nodeY);
 
     const edges = boardEdges(board, layout);
     expect(edges.some((e) => e.kind === "blocked")).toBe(true);
@@ -208,8 +257,47 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
     expect(edges.some((e) => e.kind === "link")).toBe(true);
   });
 
-  it("marks active live pipeline stages (Exploring, Thinking, Self-Correcting, Editing, Verifying) while streaming", () => {
-    const liveSummary = deriveSessionTrace(
+  it("surfaces live frontier visibility during pre-tool thinking, tool execution, and HITL interrupts", () => {
+    const nowMs = 1_700_000_005_000;
+    // 1. Pre-tool <think> inference (0 tool calls so far)
+    const thinkingSummary = deriveSessionTrace(
+      [
+        {
+          id: "u-live",
+          session_id: "s-1",
+          role: "user",
+          content: "Fix auth bug",
+          thinking: "",
+          tool_calls: [],
+          created_at: "2026-11-28T05:00:00Z",
+        },
+      ],
+      {
+        thinking: "Analyzing auth middleware flow before reading files",
+        content: "",
+        startedAtMs: nowMs - 3200,
+        steps: [],
+        tool_calls: [],
+      },
+      "/work/repo",
+      {},
+      nowMs,
+    );
+    const thinkingBoard = buildAgentTrailBoard(thinkingSummary, session, wsInfo, "auto", "all", {
+      nowMs,
+    });
+    expect(thinkingBoard.hud.isLive).toBe(true);
+    expect(thinkingBoard.activeNodeId).toBe("turn-1-frontier");
+    const frontier = thinkingBoard.components.find((c) => c.id === "turn-1-frontier");
+    expect(frontier?.status).toBe("active");
+    expect(frontier?.title).toBe("모델 추론 및 계획 수립 중");
+    expect(frontier?.activeWord).toContain("3.2s");
+    if (frontier?.inspect?.kind === "reasoning") {
+      expect(frontier.inspect.thinking).toContain("Analyzing auth middleware flow");
+    }
+
+    // 2. Active tool execution
+    const toolSummary = deriveSessionTrace(
       [
         {
           id: "u-live",
@@ -224,7 +312,7 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
       {
         thinking: "Checking files",
         content: "",
-        startedAtMs: Date.now() - 2000,
+        startedAtMs: nowMs - 2000,
         steps: [
           {
             step_index: 1,
@@ -232,17 +320,11 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
             input_tokens: 200,
             output_tokens: 40,
             has_thinking: true,
-            tool_names: ["read_file", "execute"],
+            tool_names: ["read_file"],
+            tool_call_ids: ["tc-read-live"],
           },
         ],
         tool_calls: [
-          {
-            id: "tc-err",
-            name: "execute",
-            args: { command: "rm -rf /tmp/x" },
-            output: "Command blocked: dangerous command",
-            status: "error",
-          },
           {
             id: "tc-read-live",
             name: "read_file",
@@ -250,38 +332,36 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
             output: "",
             status: "running",
           },
-          {
-            id: "tc-edit-live",
-            name: "edit_file",
-            args: { file_path: "/backend/app/domains/agent/harness.py" },
-            output: "",
-            status: "running",
-          },
-          {
-            id: "tc-pytest-live",
-            name: "execute",
-            args: { command: "pytest -q" },
-            output: "",
-            status: "running",
-          },
         ],
       },
       "/work/repo",
+      {},
+      nowMs,
     );
+    const toolBoard = buildAgentTrailBoard(toolSummary, session, wsInfo, "auto", "all", { nowMs });
+    expect(toolBoard.activeNodeId).toBe("turn-1-step-1");
+    expect(toolBoard.hud.headline).toContain("read_file 실행 중");
+    expect(toolBoard.hud.activeToolName).toBe("read_file");
 
-    const board = buildAgentTrailBoard(liveSummary, session, wsInfo, "auto", "all");
-    const byId = Object.fromEntries(board.components.map((c) => [c.id, c]));
-
-    expect(board.hud.isLive).toBe(true);
-    expect(byId["stage-explore"].status).toBe("active");
-    expect(byId["stage-explore"].activeWord).toBe("Exploring");
-    expect(byId["stage-guard"].status).toBe("active");
-    expect(byId["stage-guard"].activeWord).toBe("Self-Correcting");
-    expect(byId["stage-verify"].status).toBe("active");
-    expect(byId["stage-verify"].activeWord).toBe("Verifying");
+    // 3. Pending HITL interrupt node
+    const pausedSession: Session = {
+      ...session,
+      status: "awaiting_approval",
+      pending_interrupt: {
+        kind: "shell_approval",
+        summary: "Destructive command requires confirmation",
+        command: "rm -rf build/",
+      },
+    };
+    const intBoard = buildAgentTrailBoard(summaryForSinglePrompt(), pausedSession, wsInfo, "auto", "all");
+    expect(intBoard.hud.isAwaitingApproval).toBe(true);
+    expect(intBoard.activeNodeId).toBe("turn-1-interrupt");
+    expect(intBoard.components.find((c) => c.id === "turn-1-interrupt")?.title).toBe(
+      "셸 명령 실행 승인 대기",
+    );
   });
 
-  it("collects untruncated guardrail/stream/tool issues and marks blocked stage on streamError", () => {
+  it("collects untruncated guardrail/stream/tool issues and appends terminal error node on streamError", () => {
     const summary = deriveSessionTrace(sampleMessages, null, "/work/repo", {});
     const issues = collectTrailIssues(
       summary,
@@ -305,12 +385,40 @@ describe("sessionTrace pure selectors and AgentTrail graph builder", () => {
     const board = buildAgentTrailBoard(summary, session, wsInfo, "auto", "all", {
       streamError: "upstream 502",
     });
-    const byId = Object.fromEntries(board.components.map((c) => [c.id, c]));
-    expect(byId["stage-reason"].status).toBe("blocked");
-    expect(byId["stage-reason"].activeWord).toBe("Error");
-    expect(board.tasks.some((t) => t.id === "reason-stream-error" && t.status === "blocked")).toBe(
+    const errNode = board.components.find((c) => c.id === "turn-1-error");
+    expect(errNode?.status).toBe("blocked");
+    expect(errNode?.activeWord).toBe("오류");
+    expect(board.tasks.some((t) => t.id === "turn-1-error-detail" && t.status === "blocked")).toBe(
       true,
     );
     expect(summary.turns[0].thinking).toBe("Inspecting service and delegating review.");
   });
 });
+
+function summaryForSinglePrompt() {
+  return deriveSessionTrace(
+    [
+      {
+        id: "u-int",
+        session_id: "s-1",
+        role: "user",
+        content: "Clean build folder",
+        thinking: "",
+        tool_calls: [],
+        created_at: "2026-11-28T05:00:00Z",
+      },
+      {
+        id: "a-int",
+        session_id: "s-1",
+        role: "assistant",
+        content: "",
+        thinking: "Need approval for rm.",
+        tool_calls: [],
+        created_at: "2026-11-28T05:00:01Z",
+      },
+    ],
+    null,
+    "/work/repo",
+    {},
+  );
+}

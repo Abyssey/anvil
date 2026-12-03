@@ -57,11 +57,13 @@ function AssistantTurnMessage(p: {
   return (
     <ChatMessage sender="assistant" avatar={<Avatar name={APP_NAME} size="sm" />} metadata={p.metadata}>
       {p.thinking && (
-        <Collapsible defaultIsOpen={p.isStreaming} trigger={<Text type="label" color="secondary">Thinking</Text>}>
-          <ChatMessageBubble variant="ghost">
-            <Markdown density="compact" isStreaming={p.isStreaming} plugins={plugins}>{p.thinking}</Markdown>
-          </ChatMessageBubble>
-        </Collapsible>
+        <VStack width="100%">
+          <Collapsible defaultIsOpen={p.isStreaming} trigger={<Text type="label" color="secondary">Thinking</Text>}>
+            <ChatMessageBubble variant="ghost" width="100%">
+              <Markdown contentWidth="100%" density="compact" isStreaming={p.isStreaming} plugins={plugins}>{p.thinking}</Markdown>
+            </ChatMessageBubble>
+          </Collapsible>
+        </VStack>
       )}
       {p.blocks.length > 0 && (
         <VStack gap={1} width="100%">
@@ -78,7 +80,7 @@ function AssistantTurnMessage(p: {
       )}
       {p.content && (
         <ChatMessageBubble variant="ghost" width="100%">
-          <Markdown density="compact" isStreaming={p.isStreaming} plugins={plugins}>{p.content}</Markdown>
+          <Markdown contentWidth="100%" density="compact" isStreaming={p.isStreaming} plugins={plugins}>{p.content}</Markdown>
         </ChatMessageBubble>
       )}
     </ChatMessage>
@@ -231,7 +233,7 @@ export function MessageStream() {
               if (msg.role === "user") {
                 return (
                   <ChatMessage key={msg.id} sender="user">
-                    <ChatMessageBubble><Markdown density="compact" plugins={MARKDOWN_PLUGINS}>{msg.content}</Markdown></ChatMessageBubble>
+                    <ChatMessageBubble><Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>{msg.content}</Markdown></ChatMessageBubble>
                   </ChatMessage>
                 );
               }

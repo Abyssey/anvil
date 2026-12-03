@@ -12,7 +12,8 @@ export interface ToolCallRecord {
 
 export interface ModelStepMetric {
   step_index: number; duration_ms: number; input_tokens: number; output_tokens: number;
-  has_thinking: boolean; tool_names: string[]; subagent?: string | null;
+  has_thinking: boolean; thinking?: string; tool_names: string[]; tool_call_ids?: string[];
+  subagent?: string | null;
 }
 
 export interface TurnTrace { duration_ms: number; input_tokens: number; output_tokens: number; steps: ModelStepMetric[] }

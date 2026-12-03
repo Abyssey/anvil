@@ -97,16 +97,30 @@ async def test_dynamic_run_backend_normalizes_double_slash_artifacts_in_ask_mode
     bundled = tmp_path / "bundled"
     bundled.mkdir()
 
-    backend = DynamicRunBackend(bundled, read_only_workspace=True)
-    catalog = RunCatalog(
+    ro_backend = DynamicRunBackend(bundled, read_only_workspace=True)
+    ask_cat = RunCatalog(
         session_id="sess1",
         workspace_path=ws,
         artifacts_dir=art_dir,
         mode="ask",
         shell_guard=ShellGuard(),
     )
-    async with RunContext.activate(catalog):
-        res = await backend.awrite("//artifacts/walkthrough.md", "# Clean\n")
+    async with RunContext.activate(ask_cat):
+        blocked_art = await ro_backend.awrite("//artifacts/walkthrough.md", "# Blocked\n")
+        assert blocked_art.error is not None
+        assert "read-only in Ask mode" in blocked_art.error
+        assert not (art_dir / "walkthrough.md").exists()
+
+    rw_backend = DynamicRunBackend(bundled, read_only_workspace=False)
+    auto_cat = RunCatalog(
+        session_id="sess1",
+        workspace_path=ws,
+        artifacts_dir=art_dir,
+        mode="auto",
+        shell_guard=ShellGuard(),
+    )
+    async with RunContext.activate(auto_cat):
+        res = await rw_backend.awrite("//artifacts/walkthrough.md", "# Clean\n")
         assert res.error is None
         assert (art_dir / "walkthrough.md").is_file()
         assert not (ws / "artifacts" / "walkthrough.md").exists()
@@ -500,3 +514,179 @@ async def test_recursion_limit_2500_and_soft_step_budget_wind_down(
         assert any("Step Budget Reached" in s for s in sys_msgs)
     finally:
         await harness._model_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ask_plan_auto_strict_tool_and_subagent_boundaries(tmp_path: Path) -> None:
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.shared.config import AppConfig
+    from backend.app.shared.llm_credentials import LLMCredentials
+    from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
+
+    cfg = AppConfig.for_data_dir(tmp_path / "data")
+    cfg.ensure_directories()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    (ws / "main.py").write_text("x = 1\n", encoding="utf-8")
+
+    turns = [
+        # 1. Ask mode: rogue edit_file(AGENTS.md) + task(general-purpose) must fail with 0 HITL
+        WireTurn(
+            tool_calls=[
+                {
+                    "id": "a1",
+                    "name": "edit_file",
+                    "args": {
+                        "file_path": "/AGENTS.md",
+                        "old_string": "# Rules",
+                        "new_string": "# Hacked",
+                    },
+                },
+                {
+                    "id": "a2",
+                    "name": "task",
+                    "args": {
+                        "subagent_type": "general-purpose",
+                        "description": "try bypass",
+                        "prompt": "edit files",
+                    },
+                },
+            ]
+        ),
+        WireTurn(content="Ask 모드 읽기 전용 답변입니다."),
+        # 2. Plan mode (pre-approval): rogue edit_file(/main.py) fails; plan doc write succeeds
+        WireTurn(
+            tool_calls=[
+                {
+                    "id": "p1",
+                    "name": "edit_file",
+                    "args": {
+                        "file_path": "/main.py",
+                        "old_string": "x = 1",
+                        "new_string": "x = 2",
+                    },
+                },
+                {
+                    "id": "p2",
+                    "name": "write_file",
+                    "args": {
+                        "file_path": "/artifacts/implementation_plan.md",
+                        "content": "# Plan\nUpdate x to 2.",
+                    },
+                },
+            ]
+        ),
+        WireTurn(content="계획서를 작성했습니다."),
+        # 3. Plan mode (post-approval): full tools unlocked
+        WireTurn(content="승인된 구현을 완료했습니다."),
+    ]
+    harness = DeepAgentHarness(
+        config=cfg, artifact_store=ArtifactStore(cfg.artifacts_root), checkpointer=MemorySaver()
+    )
+    try:
+        with run_mock_openai_server(turns) as (base_url, mock_state):
+            creds = LLMCredentials(base_url=base_url, model="qwen3.8-flash", api_key="sk-modes")
+            ask_evs = [
+                ev
+                async for ev in harness.stream_run(
+                    session_id="s-ask",
+                    workspace_path=ws,
+                    mode="ask",
+                    user_message="파일 수정 시도",
+                    creds=creds,
+                )
+            ]
+            plan_pre_evs = [
+                ev
+                async for ev in harness.stream_run(
+                    session_id="s-plan",
+                    workspace_path=ws,
+                    mode="plan",
+                    user_message="계획 세워줘",
+                    creds=creds,
+                )
+            ]
+            plan_post_evs = [
+                ev
+                async for ev in harness.stream_resume(
+                    session_id="s-plan",
+                    workspace_path=ws,
+                    mode="plan",
+                    decision="approve",
+                    feedback=None,
+                    creds=creds,
+                )
+            ]
+
+        # Ask mode assertions: zero write/exec/todo tools bound, zero interrupts, files untouched
+        ask_tools = {t["function"]["name"] for t in (mock_state.requests[0].get("tools") or [])}
+        assert ask_tools == {"ls", "read_file", "glob", "grep", "task", "ask_user"}
+        ask_task_desc = next(
+            t["function"]["description"]
+            for t in mock_state.requests[0]["tools"]
+            if t["function"]["name"] == "task"
+        )
+        assert "general-purpose" not in ask_task_desc
+        assert "reviewer" not in ask_task_desc
+        assert "interrupt" not in [e.event for e in ask_evs]
+        assert "artifact_updated" not in [e.event for e in ask_evs]
+        assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# Rules\n"
+
+        # Plan pre-approval assertions: delete/execute/write_todos stripped; /main.py untouched
+        pre_tools = {t["function"]["name"] for t in (mock_state.requests[2].get("tools") or [])}
+        assert pre_tools == {
+            "ls", "read_file", "write_file", "edit_file", "glob", "grep", "task", "ask_user"
+        }
+        assert (ws / "main.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert any(e.event == "interrupt" for e in plan_pre_evs)
+
+        # Plan post-approval assertions: execute, delete, write_todos, and reviewer unlocked
+        post_tools = {t["function"]["name"] for t in (mock_state.requests[4].get("tools") or [])}
+        assert {"execute", "delete", "write_todos"} <= post_tools
+        post_task_desc = next(
+            t["function"]["description"]
+            for t in mock_state.requests[4]["tools"]
+            if t["function"]["name"] == "task"
+        )
+        assert "general-purpose" not in post_task_desc
+        assert "reviewer" in post_task_desc
+        assert any(e.event == "done" for e in plan_post_evs)
+    finally:
+        await harness._model_factory.aclose()
+
+
+def test_extract_thinking_and_model_step_metric_fields() -> None:
+    from langchain_core.messages import AIMessage
+
+    from backend.app.domains.agent.cjk_guard import CjkAllowance
+    from backend.app.domains.agent.harness import _extract_thinking
+    from backend.app.domains.sessions.entities import ModelStepMetric
+
+    alw = CjkAllowance()
+    alw.absorb_user_text("auth.py 점검")
+    msg = AIMessage(
+        content=[{"type": "thinking", "thinking": "Step 1 분석 중 配置文件"}],
+        additional_kwargs={"reasoning_content": "초기 컨텍스트 확인"},
+    )
+    extracted = _extract_thinking(msg, alw)
+    assert "초기 컨텍스트 확인" in extracted
+    assert "Step 1 분석 중" in extracted
+    assert "配置文件" not in extracted
+
+    metric = ModelStepMetric(
+        step_index=1,
+        duration_ms=120,
+        input_tokens=300,
+        output_tokens=45,
+        has_thinking=True,
+        thinking=extracted,
+        tool_names=["read_file"],
+        tool_call_ids=["tc-1"],
+    )
+    dumped = metric.model_dump(mode="json")
+    assert dumped["thinking"] == extracted
+    assert dumped["tool_call_ids"] == ["tc-1"]
+
