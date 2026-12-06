@@ -28,7 +28,12 @@ import {
   type MoveTarget,
 } from "./FileEntryDialogs";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { buildWorkspaceTreeItems, filterTree, mergeChildren } from "./FileTreeItems";
+import {
+  ancestorDirectoryPaths,
+  buildWorkspaceTreeItems,
+  filterTree,
+  mergeChildren,
+} from "./FileTreeItems";
 
 export function FileExplorerDrawer() {
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
@@ -83,7 +88,13 @@ export function FileExplorerDrawer() {
         const deeper = await workspaceApi.getWorkspaceTree(workspacePath, node.path, 3);
         if (deeper.length > 0) {
           setNodes((prev) => mergeChildren(prev, node.path, deeper));
-          setExpandedDirs((prev) => new Set(prev).add(node.path));
+          setExpandedDirs((prev) => {
+            const next = new Set(prev);
+            for (const dir of ancestorDirectoryPaths(node.path)) {
+              next.add(dir);
+            }
+            return next;
+          });
           setTreeEpoch((n) => n + 1);
         }
       } catch (err) {

@@ -1,10 +1,14 @@
-import { useEffect } from "react";
+import { Suspense, useEffect } from "react";
 import { AppErrorBoundary } from "@/shared/ui";
-import { SettingsDialog } from "@/features/agent";
-import { AddProjectDialog, ProjectMemoryDialog, useProjectsStore } from "@/features/workspace";
+import { LazySettingsDialog } from "@/features/agent";
+import {
+  LazyAddProjectDialog,
+  LazyProjectMemoryDialog,
+  useProjectsStore,
+  useWorkspaceStore,
+} from "@/features/workspace";
 import { useSessionsStore } from "@/features/sessions";
-import { SkillsDialog } from "@/features/skills";
-import { useWorkspaceStore } from "@/features/workspace";
+import { LazySkillsDialog } from "@/features/skills";
 import {
   addProject,
   bootstrapWorkbench,
@@ -39,30 +43,40 @@ export function App() {
   return (
     <AppErrorBoundary>
       <WorkspaceShell />
-      <SettingsDialog
-        isOpen={settingsOpen}
-        onClose={closeSettings}
-        onSaved={() => setStreamError(null)}
-      />
-      <AddProjectDialog
-        isOpen={addProjectOpen}
-        workspacePath={workspacePath}
-        onClose={closeAddProject}
-        onSelectProject={selectProject}
-        onAddProject={addProject}
-      />
-      <SkillsDialog
-        isOpen={skillsOpen}
-        workspacePath={workspacePath}
-        projectId={activeProjectId}
-        onClose={closeSkills}
-      />
-      <ProjectMemoryDialog
-        isOpen={memoryOpen}
-        workspacePath={workspacePath}
-        workspaceName={workspaceInfo?.name}
-        onClose={closeMemory}
-      />
+      <Suspense fallback={null}>
+        {settingsOpen && (
+          <LazySettingsDialog
+            isOpen={settingsOpen}
+            onClose={closeSettings}
+            onSaved={() => setStreamError(null)}
+          />
+        )}
+        {addProjectOpen && (
+          <LazyAddProjectDialog
+            isOpen={addProjectOpen}
+            workspacePath={workspacePath}
+            onClose={closeAddProject}
+            onSelectProject={selectProject}
+            onAddProject={addProject}
+          />
+        )}
+        {skillsOpen && (
+          <LazySkillsDialog
+            isOpen={skillsOpen}
+            workspacePath={workspacePath}
+            projectId={activeProjectId}
+            onClose={closeSkills}
+          />
+        )}
+        {memoryOpen && (
+          <LazyProjectMemoryDialog
+            isOpen={memoryOpen}
+            workspacePath={workspacePath}
+            workspaceName={workspaceInfo?.name}
+            onClose={closeMemory}
+          />
+        )}
+      </Suspense>
     </AppErrorBoundary>
   );
 }

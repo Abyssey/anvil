@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,7 +144,9 @@ class DeepAgentHarness:
         self._global_skills_dir = (global_skills_dir or config.skills_root).resolve()
         self._memories_root = (memories_root or config.memories_root).resolve()
         self._get_disabled_skills = get_disabled_skills
-        self._subdir_mw = subdir_agents.SubdirAgentsReadMiddleware(skip_root=True)
+        self._subdir_mw = subdir_agents.SubdirAgentsReadMiddleware(
+            skip_root=True, max_sessions=config.max_cached_sessions
+        )
         self._graph_cache = AgentGraphCache(
             config=config,
             artifact_store=artifact_store,
@@ -154,12 +157,36 @@ class DeepAgentHarness:
             max_cached_graphs=max_cached_graphs,
         )
         self._shell_guard = ShellGuard()
-        self._checkpoint_store = TurnCheckpointStore(config.checkpoints_root)
+        self._checkpoint_store = TurnCheckpointStore(
+            config.checkpoints_root,
+            max_checkpoints_per_session=config.max_session_checkpoints,
+        )
         self._active_captures: dict[str, CheckpointCapture] = {}
         self._active_runs: dict[str, rc.RunCatalog] = {}
         self._unconsumed_steers: dict[str, list[steering_queue.SteerItem]] = {}
         self._leases = WorkspaceLeaseRegistry()
-        self._read_trackers: dict[str, FileReadTracker] = {}
+        self._read_trackers: OrderedDict[str, FileReadTracker] = OrderedDict()
+
+    def _get_read_tracker(self, session_id: str) -> FileReadTracker:
+        if session_id in self._read_trackers:
+            self._read_trackers.move_to_end(session_id)
+            return self._read_trackers[session_id]
+        tracker = FileReadTracker()
+        self._read_trackers[session_id] = tracker
+        max_cached = self._config.max_cached_sessions
+        if len(self._read_trackers) > max_cached:
+            for oldest_id in list(self._read_trackers):
+                if len(self._read_trackers) <= max_cached:
+                    break
+                if oldest_id != session_id and oldest_id not in self._active_runs:
+                    self._read_trackers.pop(oldest_id, None)
+        return tracker
+
+    def prune_orphaned_checkpoints(self, valid_session_ids: set[str]) -> int:
+        active_ids = set(self._active_runs) | set(self._active_captures)
+        return self._checkpoint_store.prune_orphaned_sessions(
+            valid_session_ids, active_session_ids=active_ids
+        )
 
     def workspace_owner(self, workspace_path: Path | str) -> str | None:
         return self._leases.owner(workspace_path)
@@ -305,7 +332,7 @@ class DeepAgentHarness:
             if text and text.strip():
                 allowance.absorb_user_text(text)
         is_coding_mode = request.mode in {"plan", "auto"}
-        read_tracker = self._read_trackers.setdefault(request.session_id, FileReadTracker())
+        read_tracker = self._get_read_tracker(request.session_id)
         return rc.RunCatalog(
             session_id=request.session_id,
             project_id=request.project_id or "",

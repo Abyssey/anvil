@@ -21,5 +21,27 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            id.includes("/react/") ||
+            id.includes("/react-dom/") ||
+            id.includes("/scheduler/") ||
+            id.includes("/zustand/")
+          ) {
+            return "vendor-react";
+          }
+          if (id.includes("/@astryxdesign/") || id.includes("/@stylexjs/")) {
+            return "vendor-astryx";
+          }
+          if (id.includes("/@heroicons/")) {
+            return "vendor-icons";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

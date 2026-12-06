@@ -1,24 +1,22 @@
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import {
   AppShell, Badge, Button, Drawer, HStack, IconButton, Layout, LayoutContent,
   LayoutHeader, LayoutPanel, MoreMenu, ResizeHandle, SegmentedControl, SegmentedControlItem,
-  StackItem, StatusDot, Text, Toolbar, Tooltip, useResizable, VStack,
+  Spinner, StackItem, StatusDot, Text, Toolbar, Tooltip, useResizable, VStack,
 } from "@astryxdesign/core";
 import { CodeBracketSquareIcon, DocumentTextIcon, FolderIcon, MoonIcon, SunIcon } from "@heroicons/react/24/outline";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
 import { ConfirmAlert, renderCompactIcon, useMediaQuery } from "@/shared/ui";
-import { useAgentStore } from "@/features/agent";
-import { AgentTrailView, summarizeToolTarget } from "@/features/trail";
-import { useArtifactsStore } from "@/features/agent";
-import { DeleteProjectDialog, type Project, projectsApi, useProjectsStore } from "@/features/workspace";
+import { useAgentStore, useArtifactsStore } from "@/features/agent";
+import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
+import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
 import {
   MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
   useSessionsStore, type WorkspaceKind, WorktreeBadge,
   type WorktreeDeleteChoice, WorktreeDeleteDialog,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
-import { useWorkspaceStore } from "@/features/workspace";
 import {
   compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
   loadOlderMessages, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
@@ -192,36 +190,38 @@ export function WorkspaceShell() {
   );
 
   const renderTrail = () => (
-    <AgentTrailView
-      workspacePath={workspacePath} workspaceInfo={workspaceInfo}
-      activeProjectId={activeProjectId} activeSession={activeSession} messages={messages}
-      turnDurationsMs={turnDurationsMs} streamingAssistant={streamingAssistant} isStreaming={isStreaming}
-      mode={mode} streamError={streamError} isRightDrawerOpen={ui.rightDrawerTab !== null}
-      trailFocusNode={ui.trailFocusNode} installedSkills={enabledSkills}
-      fetchProjectMemory={(pid) => projectsApi.getProjectMemory(pid)}
-      onCloseRightDrawer={() => ui.setRightDrawerTab(null)} onJumpToDiff={(fp) => void jumpToDiffHunk(fp)}
-      footerContent={
-        <VStack gap={2} width="100%">
-          <SessionApprovalBanners
-            pendingInterrupt={pendingInterrupt}
-            isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"}
-            isStreaming={isStreaming}
-            workspacePath={workspacePath}
-            onResumeInterrupt={(d) => resumeInterrupt(d)}
-            onOpenPlanArtifact={openArtifactsPlan}
-          />
-          <SessionComposerDock
-            composerProps={composerProps}
-            sessionNotice={sessionNotice}
-            onDismissNotice={dismissNotice}
-            workspaceKind={workspaceKind}
-            showWorkspaceModePicker={showWorkspacePicker}
-            isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
-            onSetWorkspaceMode={handleSetWorkspaceMode}
-          />
-        </VStack>
-      }
-    />
+    <Suspense fallback={<VStack padding={6} hAlign="center" vAlign="center" height="100%"><Spinner size="sm" shade="subtle" /></VStack>}>
+      <LazyAgentTrailView
+        workspacePath={workspacePath} workspaceInfo={workspaceInfo}
+        activeProjectId={activeProjectId} activeSession={activeSession} messages={messages}
+        turnDurationsMs={turnDurationsMs} streamingAssistant={streamingAssistant} isStreaming={isStreaming}
+        mode={mode} streamError={streamError} isRightDrawerOpen={ui.rightDrawerTab !== null}
+        trailFocusNode={ui.trailFocusNode} installedSkills={enabledSkills}
+        fetchProjectMemory={(pid) => projectsApi.getProjectMemory(pid)}
+        onCloseRightDrawer={() => ui.setRightDrawerTab(null)} onJumpToDiff={(fp) => void jumpToDiffHunk(fp)}
+        footerContent={
+          <VStack gap={2} width="100%">
+            <SessionApprovalBanners
+              pendingInterrupt={pendingInterrupt}
+              isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"}
+              isStreaming={isStreaming}
+              workspacePath={workspacePath}
+              onResumeInterrupt={(d) => resumeInterrupt(d)}
+              onOpenPlanArtifact={openArtifactsPlan}
+            />
+            <SessionComposerDock
+              composerProps={composerProps}
+              sessionNotice={sessionNotice}
+              onDismissNotice={dismissNotice}
+              workspaceKind={workspaceKind}
+              showWorkspaceModePicker={showWorkspacePicker}
+              isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
+              onSetWorkspaceMode={handleSetWorkspaceMode}
+            />
+          </VStack>
+        }
+      />
+    </Suspense>
   );
 
   const inspectorDrawerNode = (
@@ -358,14 +358,18 @@ export function WorkspaceShell() {
         onClose={() => ui.setPendingWorktreeDelete(null)}
         onConfirmChoice={handleConfirmWorktreeDelete}
       />
-      <DeleteProjectDialog
-        project={pendingProjectDelete}
-        sessionCount={pendingProjectDelete ? sessionsForProject(sessions, pendingProjectDelete).length : 0}
-        onClose={() => setPendingProjectDelete(null)}
-        onConfirm={async (deleteWorkspace) => {
-          if (pendingProjectDelete) await removeProject(pendingProjectDelete.id, deleteWorkspace);
-        }}
-      />
+      {pendingProjectDelete && (
+        <Suspense fallback={null}>
+          <LazyDeleteProjectDialog
+            project={pendingProjectDelete}
+            sessionCount={sessionsForProject(sessions, pendingProjectDelete).length}
+            onClose={() => setPendingProjectDelete(null)}
+            onConfirm={async (deleteWorkspace) => {
+              if (pendingProjectDelete) await removeProject(pendingProjectDelete.id, deleteWorkspace);
+            }}
+          />
+        </Suspense>
+      )}
     </AppShell>
   );
 }

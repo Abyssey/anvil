@@ -49,6 +49,15 @@ export interface WorkspaceTreeItemHandlers {
   onRequestDelete: (target: NonNullable<DeleteTarget>) => void;
 }
 
+export function ancestorDirectoryPaths(relPath: string): string[] {
+  const parts = relPath.split("/").filter(Boolean);
+  const dirs: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    dirs.push(parts.slice(0, i + 1).join("/"));
+  }
+  return dirs;
+}
+
 export function buildWorkspaceTreeItems(
   list: TreeNode[],
   handlers: WorkspaceTreeItemHandlers,
@@ -60,6 +69,7 @@ export function buildWorkspaceTreeItems(
           label: (
             <ContextMenu
               size="sm"
+              triggerAs="span"
               label={`Folder actions for ${node.name}`}
               items={[
                 {
@@ -97,6 +107,7 @@ export function buildWorkspaceTreeItems(
           label: (
             <ContextMenu
               size="sm"
+              triggerAs="span"
               label={`File actions for ${node.name}`}
               items={[
                 {

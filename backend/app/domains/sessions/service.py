@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Literal, cast
@@ -75,7 +76,7 @@ class SessionService:
         self._worktree_store = worktree_store or GitWorktreeStore(config.worktrees_root)
         self._resolve_project = resolve_project
         self._active_runs: set[str] = set()
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._orchestrator = SessionStreamOrchestrator(
             repo=repo, harness=harness, sync_walkthrough=self._sync_walkthrough
         )
@@ -85,6 +86,26 @@ class SessionService:
             default_workspace_path=config.default_workspace_path,
             guard_idle=self._guard_idle,
         )
+
+    def _get_session_lock(self, session_id: str) -> asyncio.Lock:
+        if session_id in self._session_locks:
+            self._session_locks.move_to_end(session_id)
+            return self._session_locks[session_id]
+        lock = asyncio.Lock()
+        self._session_locks[session_id] = lock
+        max_cached = self._config.max_cached_sessions
+        if len(self._session_locks) > max_cached:
+            for oldest_id in list(self._session_locks):
+                if len(self._session_locks) <= max_cached:
+                    break
+                candidate = self._session_locks[oldest_id]
+                if (
+                    oldest_id != session_id
+                    and oldest_id not in self._active_runs
+                    and not candidate.locked()
+                ):
+                    self._session_locks.pop(oldest_id, None)
+        return lock
 
     def _guard_idle(
         self, session_id: str, message: str = "Session is already actively streaming."
@@ -143,6 +164,10 @@ class SessionService:
             )
         return cnt
 
+    async def prune_orphaned_storage(self) -> int:
+        valid_ids = {session.id for session in await self._repo.list_sessions()}
+        return await asyncio.to_thread(self._harness.prune_orphaned_checkpoints, valid_ids)
+
     async def list_sessions(self) -> list[e.Session]:
         return await self._repo.list_sessions()
 
@@ -198,19 +223,19 @@ class SessionService:
 
     async def enable_worktree(self, session_id: str) -> e.Session:
         """Convert an empty local session into an isolated Git worktree session."""
-        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+        async with self._get_session_lock(session_id):
             return await self._worktree_lifecycle.enable(session_id)
 
     async def disable_worktree(self, session_id: str) -> e.Session:
         """Revert an empty worktree session back to the local workspace checkout."""
-        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+        async with self._get_session_lock(session_id):
             return await self._worktree_lifecycle.disable(session_id)
 
     async def delete_session(
         self, session_id: str, *, worktree: Literal["keep", "remove"] | None = None
     ) -> None:
         self._guard_idle(session_id, "Cannot delete session while streaming.")
-        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+        async with self._get_session_lock(session_id):
             session = await self._repo.get_session(session_id)
             keep_worktree = await self._worktree_lifecycle.prepare_delete(
                 session, worktree_choice=worktree
@@ -224,7 +249,7 @@ class SessionService:
                 )
 
     async def revert_from_message(self, session_id: str, message_id: str) -> e.RevertSessionResult:
-        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+        async with self._get_session_lock(session_id):
             s = await self._repo.get_session(session_id)
             if s.status == e.SessionStatus.RUNNING or s.id in self._active_runs:
                 raise err.DomainError("Cannot revert while streaming.", 409, "SESSION_RUNNING")
@@ -281,7 +306,7 @@ class SessionService:
     async def compact_session(
         self, session_id: str, *, creds: LLMCredentials, focus: str | None = None
     ) -> e.CompactSessionResult:
-        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+        async with self._get_session_lock(session_id):
             s = await self._repo.get_session(session_id)
             if s.status == e.SessionStatus.RUNNING or s.id in self._active_runs:
                 raise err.DomainError("Cannot compact while streaming.", 409, "SESSION_RUNNING")

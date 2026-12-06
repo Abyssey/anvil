@@ -81,6 +81,7 @@ export interface SessionsStoreState {
   setRewoundDraft: (draft: RewoundDraft | null) => void;
   updateSessionQueue: (sessionId: string, updater: (prev: QueuedPrompt[]) => QueuedPrompt[]) => void;
   setSessionQueuePaused: (sessionId: string, paused: boolean) => void;
+  evictSession: (sessionId: string) => void;
   resetActiveView: () => void;
   reset: () => void;
 }
@@ -315,6 +316,26 @@ export const useSessionsStore = create<SessionsStoreState>((set, get) => ({
     set((s) => ({
       queuePausedBySession: { ...s.queuePausedBySession, [sessionId]: paused },
     })),
+  evictSession: (sessionId) =>
+    set((s) => {
+      const streamingBySession = { ...s.streamingBySession };
+      const errorsBySession = { ...s.errorsBySession };
+      const noticeBySession = { ...s.noticeBySession };
+      const queuedBySession = { ...s.queuedBySession };
+      const queuePausedBySession = { ...s.queuePausedBySession };
+      delete streamingBySession[sessionId];
+      delete errorsBySession[sessionId];
+      delete noticeBySession[sessionId];
+      delete queuedBySession[sessionId];
+      delete queuePausedBySession[sessionId];
+      return {
+        streamingBySession,
+        errorsBySession,
+        noticeBySession,
+        queuedBySession,
+        queuePausedBySession,
+      };
+    }),
   resetActiveView: () =>
     set({
       activeSession: null,

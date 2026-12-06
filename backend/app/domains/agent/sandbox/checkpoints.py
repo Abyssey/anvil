@@ -95,13 +95,100 @@ class WorkspaceScanBaseline:
 
 
 class TurnCheckpointStore:
-    def __init__(self, checkpoints_root: Path) -> None:
+    def __init__(
+        self, checkpoints_root: Path, *, max_checkpoints_per_session: int = 30
+    ) -> None:
         self._root = checkpoints_root.resolve()
+        self._max_checkpoints_per_session = max(1, max_checkpoints_per_session)
+
     def session_dir(self, session_id: str) -> Path:
         return fs.resolve_confined(self._root, fs.validate_safe_id(session_id), reject_root=True)
+
     def delete_session_checkpoints(self, session_id: str) -> None:
         if (sdir := self.session_dir(session_id)).exists():
             shutil.rmtree(sdir, ignore_errors=True)
+
+    def prune_orphaned_sessions(
+        self,
+        valid_session_ids: set[str],
+        *,
+        active_session_ids: set[str] | None = None,
+    ) -> int:
+        """Delete checkpoint folders whose session_id no longer exists in SQLite."""
+        if not self._root.is_dir():
+            return 0
+        protected = valid_session_ids | (active_session_ids or set())
+        removed = 0
+        for entry in list(self._root.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or entry.name in protected:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+        if removed:
+            logger.info(
+                "checkpoint.orphans_pruned",
+                extra={"event": "checkpoint.orphans_pruned", "removed_sessions": removed},
+            )
+        return removed
+
+    def _prune_session_checkpoints_and_blobs(
+        self,
+        session_id: str,
+        *,
+        protected_blobs: set[str] | None = None,
+    ) -> tuple[int, int]:
+        """Enforce per-session retention limit and delete unreferenced blobs."""
+        sdir = self.session_dir(session_id)
+        turns_dir, blobs_dir = sdir / "turns", sdir / "blobs"
+        manifests: list[tuple[str, int, str, Path, dict[str, Any]]] = []
+        if turns_dir.is_dir():
+            for mpath in turns_dir.glob("*.json"):
+                if not mpath.is_file() or mpath.is_symlink():
+                    continue
+                created_at, payload, mtime_ns = "", {}, 0
+                with suppress(OSError, ValueError, json.JSONDecodeError):
+                    mtime_ns = mpath.stat().st_mtime_ns
+                    parsed = json.loads(mpath.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        raw_ts = parsed.get("created_at")
+                        created_at = raw_ts if isinstance(raw_ts, str) else ""
+                manifests.append((created_at, mtime_ns, mpath.name, mpath, payload))
+        manifests.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        turns_removed = 0
+        kept = manifests[: self._max_checkpoints_per_session]
+        for _, _, _, old_path, _ in manifests[self._max_checkpoints_per_session :]:
+            old_path.unlink(missing_ok=True)
+            turns_removed += 1
+        referenced: set[str] = set(protected_blobs or ())
+        for _, _, _, _, payload in kept:
+            base_files = payload.get("baseline_files")
+            if not isinstance(base_files, dict):
+                continue
+            for entry in base_files.values():
+                if isinstance(entry, dict) and entry.get("existed"):
+                    sha = entry.get("sha256")
+                    if isinstance(sha, str) and sha:
+                        referenced.add(sha)
+        blobs_removed = 0
+        if blobs_dir.is_dir():
+            for blob_path in list(blobs_dir.iterdir()):
+                if not blob_path.is_file() or blob_path.is_symlink():
+                    continue
+                if blob_path.name not in referenced:
+                    blob_path.unlink(missing_ok=True)
+                    blobs_removed += 1
+        if turns_removed or blobs_removed:
+            logger.info(
+                "checkpoint.session_pruned",
+                extra={
+                    "event": "checkpoint.session_pruned",
+                    "session_id": session_id,
+                    "turns_removed": turns_removed,
+                    "blobs_removed": blobs_removed,
+                },
+            )
+        return turns_removed, blobs_removed
     def new_capture(self, session_id: str, workspace_path: Path) -> CheckpointCapture:
         return CheckpointCapture(self, session_id, workspace_path.resolve())
     def _write_blob(self, blobs_dir: Path, raw: bytes) -> str:
@@ -221,6 +308,7 @@ class TurnCheckpointStore:
                     if not is_old:
                         baseline[rel] = {"existed": False}
         if not baseline:
+            self._prune_session_checkpoints_and_blobs(cap.session_id)
             return None, []
         cid, changed = uuid.uuid4().hex[:12], sorted(baseline)
         raw = json.dumps({
@@ -229,6 +317,7 @@ class TurnCheckpointStore:
             "changed_files": changed, "baseline_files": baseline,
         }, ensure_ascii=False, indent=2).encode("utf-8")
         fs.atomic_write(self.session_dir(cap.session_id) / "turns" / f"{cid}.json", raw)
+        self._prune_session_checkpoints_and_blobs(cap.session_id)
         return cid, changed
 
     async def revert_checkpoints(
@@ -278,4 +367,5 @@ class TurnCheckpointStore:
             restored.add(rel_path)
         for mpath in manifests:
             mpath.unlink(missing_ok=True)
+        self._prune_session_checkpoints_and_blobs(session_id)
         return sorted(restored)

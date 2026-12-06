@@ -960,7 +960,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     fireEvent.input(chatInput);
 
     fireEvent.click(trailRadio);
-    expect(screen.getByLabelText("Pipeline visualization stage")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Pipeline visualization stage")).toBeInTheDocument();
 
     fireEvent.click(chatRadio);
     expect(screen.getByRole("textbox", { name: "Message input" }).textContent).toBe(

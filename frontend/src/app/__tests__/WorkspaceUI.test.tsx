@@ -2,12 +2,12 @@ import { Theme } from "@astryxdesign/core/theme";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
-import { SettingsDialog, useAgentStore } from "@/features/agent";
-import { useArtifactsStore } from "@/features/agent";
-import { AddProjectDialog, useProjectsStore } from "@/features/workspace";
+import { useAgentStore, useArtifactsStore } from "@/features/agent";
+import { SettingsDialog } from "@/features/agent/components/SettingsDialog";
+import { useProjectsStore, useWorkspaceStore, workspaceApi } from "@/features/workspace";
+import { AddProjectDialog } from "@/features/workspace/components/AddProjectDialog";
 import { useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
-import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { WorkspaceShell } from "../shell/WorkspaceShell";
 import { useWorkbenchUiStore, type RightDrawerTab } from "../workbenchUiStore";
 
@@ -180,7 +180,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(useWorkbenchUiStore.getState().settingsOpen).toBe(true);
   });
 
-  it("renders Plan approval bar and calls resumeInterrupt(approve) on Proceed", () => {
+  it("renders Plan approval bar and calls resumeInterrupt(approve) on Proceed", async () => {
     seedStores({
       ui: { rightDrawerTab: "artifacts" },
       sessions: {
@@ -214,11 +214,11 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    fireEvent.click(screen.getByRole("button", { name: "Proceed" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Proceed" }));
     expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("approve");
   });
 
-  it("renders inline ShellApprovalCard and Walkthrough Chunk jump to Diff", () => {
+  it("renders inline ShellApprovalCard and Walkthrough Chunk jump to Diff", async () => {
     seedStores({
       ui: { rightDrawerTab: "artifacts" },
       sessions: {
@@ -267,7 +267,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("approve");
 
-    fireEvent.click(screen.getByRole("button", { name: "backend/app.py (+12)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "backend/app.py (+12)" }));
     expect(mockedActions.jumpToDiffHunk).toHaveBeenCalledWith("backend/app.py", "+12");
   });
 
@@ -318,7 +318,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(mockedActions.enqueueMessage).toHaveBeenCalledWith("Follow-up task");
   });
 
-  it("shows inline Plan review controls when drawer is closed and supports Cancel (deny)", () => {
+  it("shows inline Plan review controls when drawer is closed and supports Cancel (deny)", async () => {
     seedStores({
       ui: { rightDrawerTab: null },
       sessions: {
@@ -342,7 +342,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Plan" }));
     expect(useWorkbenchUiStore.getState().rightDrawerTab).toBe("artifacts");
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("deny");
   });
 
@@ -983,7 +983,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
     expect(mockedActions.removeProject).not.toHaveBeenCalled();
 
-    const projDialog = screen.getByRole("dialog");
+    const projDialog = await screen.findByRole("dialog");
     expect(projDialog).toHaveTextContent(/alpha/);
     fireEvent.click(within(projDialog).getByRole("button", { name: "Remove Project" }));
     await waitFor(() => {
@@ -1007,7 +1007,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     renderWorkspace();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
-    const dialog = screen.getByRole("dialog");
+    const dialog = await screen.findByRole("dialog");
     const checkbox = within(dialog).getByRole("checkbox", {
       name: /실제 프로젝트 폴더도 함께 영구 삭제/,
     });

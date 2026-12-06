@@ -109,6 +109,7 @@ def create_app(
                 on_purge_project_sessions=sessions.purge_project_sessions,
             )
             await sessions.recover_interrupted_runs()
+            await sessions.prune_orphaned_storage()
             fastapi_app.state.container = AppContainer(
                 config=cfg,
                 artifact_store=artifacts,

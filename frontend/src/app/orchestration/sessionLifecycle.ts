@@ -14,6 +14,7 @@ import {
   type WorktreeDeleteChoice,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
+import { useTrailStore } from "@/features/trail";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
 import { abortSessionStream } from "./streamCoordinator";
@@ -194,6 +195,8 @@ export async function removeSession(
   }
   useWorkbenchUiStore.getState().setPendingWorktreeDelete(null);
   if (isRemovingActive) resetActiveSessionView();
+  useSessionsStore.getState().evictSession(sessionId);
+  useTrailStore.getState().evictSession(sessionId);
   const remaining = useSessionsStore.getState().sessions.filter((s) => s.id !== sessionId);
   useSessionsStore.getState().setSessions(remaining);
   if (!isRemovingActive) return;

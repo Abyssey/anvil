@@ -23,6 +23,7 @@ import type { ComposerProps } from "./Composer";
 import { SessionApprovalBanners, SessionComposerDock } from "./SessionInteractionFooter";
 
 const ONBOARDING_PROMPT = "이 프로젝트 구조와 핵심 의존성을 파악해서 온보딩 문서로 정리해줘";
+const ONBOARDING_LABEL = "프로젝트 구조 분석 · 온보딩 문서 정리";
 
 export interface MessageStreamProps {
   workspacePath: string;
@@ -184,7 +185,7 @@ export function MessageStream({
           />
         }
         emptyState={!hasContent ? (
-          <VStack gap={4} hAlign="center" padding={6}>
+          <VStack gap={4} hAlign="center" padding={4} width="100%" maxWidth={560}>
             <Heading level={2}>{`${APP_NAME} Coding Agent`}</Heading>
             <Text color="secondary">
               Inspect any repository in seconds with Ask mode, or switch to Plan to review edits before execution.
@@ -196,7 +197,14 @@ export function MessageStream({
                 endContent={<Button label="Open Settings" variant="primary" size="sm" onClick={onOpenSettings} />}
               />
             )}
-            <Button label={ONBOARDING_PROMPT} variant="secondary" onClick={() => void composerProps.onSendMessage(ONBOARDING_PROMPT)} />
+            <Button
+              label={ONBOARDING_PROMPT}
+              tooltip={ONBOARDING_PROMPT}
+              variant="secondary"
+              onClick={() => void composerProps.onSendMessage(ONBOARDING_PROMPT)}
+            >
+              {ONBOARDING_LABEL}
+            </Button>
           </VStack>
         ) : undefined}
       >

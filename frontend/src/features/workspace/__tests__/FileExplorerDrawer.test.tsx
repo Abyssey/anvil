@@ -123,4 +123,55 @@ describe("FileExplorerDrawer CRUD workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to Files" }));
     await screen.findByText("Agent is editing this workspace");
   });
+
+  it("expands folders on click without invalid div-in-button nesting and preserves ancestor expansion when loading deep folders", async () => {
+    useWorkspaceStore.setState({
+      workspacePath: "/repo",
+      workspaceInfo: { path: "/repo", name: "repo", is_git_repo: true, branch: "main" },
+    });
+
+    const treeSpy = vi
+      .spyOn(workspaceApi, "getWorkspaceTree")
+      .mockResolvedValueOnce([
+        {
+          name: "frontend",
+          path: "frontend",
+          is_dir: true,
+          size: 0,
+          children: [
+            { name: "deep", path: "frontend/deep", is_dir: true, size: 0, children: [] },
+            { name: "package.json", path: "frontend/package.json", is_dir: false, size: 42, children: [] },
+          ],
+        },
+      ])
+      .mockResolvedValueOnce([
+        { name: "leaf.ts", path: "frontend/deep/leaf.ts", is_dir: false, size: 10, children: [] },
+      ]);
+
+    const { container } = render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <FileExplorerDrawer />
+      </Theme>,
+    );
+
+    const frontendRow = await screen.findByRole("treeitem", { name: "frontend" });
+    expect(screen.queryByRole("treeitem", { name: "package.json" })).not.toBeInTheDocument();
+
+    // Clicking the folder toggle expands and reveals its children.
+    fireEvent.click(within(frontendRow).getByRole("button", { name: "Toggle children" }));
+    const pkgItem = await screen.findByRole("treeitem", { name: "package.json" });
+    expect(pkgItem).toBeInTheDocument();
+
+    // ContextMenu triggerAs="span" avoids invalid <div> descendants inside <button> file rows.
+    const pkgButton = within(pkgItem).getByRole("button", { name: "package.json" });
+    expect(pkgButton.querySelector("div")).toBeNull();
+    expect(container.querySelector("span > div")).toBeNull();
+
+    // Clicking a depth-truncated folder lazily fetches children and keeps parent 'frontend' expanded.
+    const deepItem = screen.getByRole("treeitem", { name: "deep" });
+    fireEvent.click(within(deepItem).getByRole("button", { name: "deep" }));
+    await waitFor(() => expect(treeSpy).toHaveBeenCalledWith("/repo", "frontend/deep", 3));
+    expect(await screen.findByRole("treeitem", { name: "leaf.ts" })).toBeInTheDocument();
+    expect(screen.getByRole("treeitem", { name: "package.json" })).toBeInTheDocument();
+  });
 });

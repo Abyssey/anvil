@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 _CHUNK_BYTES = 65_536
+_DEFAULT_MAX_ENTRIES = 512
 
 
 def _sha256_file(path: Path) -> str:
@@ -30,9 +32,16 @@ class FileStamp:
 class FileReadTracker:
     """Thread-safe session-local tracker matching Claude Code read-before-edit guarantees."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = _DEFAULT_MAX_ENTRIES) -> None:
         self._lock = threading.Lock()
-        self._stamps: dict[Path, FileStamp] = {}
+        self._max_entries = max(1, max_entries)
+        self._stamps: OrderedDict[Path, FileStamp] = OrderedDict()
+
+    def _put_stamp_locked(self, resolved: Path, stamp: FileStamp) -> None:
+        self._stamps[resolved] = stamp
+        self._stamps.move_to_end(resolved)
+        while len(self._stamps) > self._max_entries:
+            self._stamps.popitem(last=False)
 
     def record(self, real_path: Path) -> None:
         """Record current disk metadata and SHA-256 hash after reading or writing *real_path*."""
@@ -48,10 +57,9 @@ class FileReadTracker:
         except OSError:
             return
         with self._lock:
-            self._stamps[resolved] = FileStamp(
-                mtime_ns=st.st_mtime_ns,
-                size=st.st_size,
-                sha256=digest,
+            self._put_stamp_locked(
+                resolved,
+                FileStamp(mtime_ns=st.st_mtime_ns, size=st.st_size, sha256=digest),
             )
 
     def check_writable(self, real_path: Path) -> str | None:
@@ -61,6 +69,8 @@ class FileReadTracker:
             return None
         with self._lock:
             stamp = self._stamps.get(resolved)
+            if stamp is not None:
+                self._stamps.move_to_end(resolved)
         if stamp is None:
             return "File has not been read yet. Read it first before writing to it."
         try:
@@ -77,10 +87,9 @@ class FileReadTracker:
             return "File has been modified since read. Read it again before writing."
         if current_hash == stamp.sha256:
             with self._lock:
-                self._stamps[resolved] = FileStamp(
-                    mtime_ns=st.st_mtime_ns,
-                    size=st.st_size,
-                    sha256=current_hash,
+                self._put_stamp_locked(
+                    resolved,
+                    FileStamp(mtime_ns=st.st_mtime_ns, size=st.st_size, sha256=current_hash),
                 )
             return None
         return (

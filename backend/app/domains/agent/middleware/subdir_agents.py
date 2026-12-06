@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -49,12 +50,29 @@ def _read_ancestors(
 
 
 class SubdirAgentsReadMiddleware(AgentMiddleware):
-    def __init__(self, *, skip_root: bool = False, stateless_per_call: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        skip_root: bool = False,
+        stateless_per_call: bool = False,
+        max_sessions: int = 64,
+    ) -> None:
         self._skip_root, self._stateless = skip_root, stateless_per_call
-        self._loaded_by_session: dict[str, set[str]] = {}
+        self._max_sessions = max(1, max_sessions)
+        self._loaded_by_session: OrderedDict[str, set[str]] = OrderedDict()
 
     def clear_session(self, session_id: str) -> None:
         self._loaded_by_session.pop(session_id, None)
+
+    def _session_loaded_set(self, session_id: str) -> set[str]:
+        if session_id in self._loaded_by_session:
+            self._loaded_by_session.move_to_end(session_id)
+            return self._loaded_by_session[session_id]
+        entry: set[str] = set()
+        self._loaded_by_session[session_id] = entry
+        while len(self._loaded_by_session) > self._max_sessions:
+            self._loaded_by_session.popitem(last=False)
+        return entry
 
     async def awrap_tool_call(
         self, request: ToolCallRequest,
@@ -77,9 +95,7 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
             return res
         mem = request.state.get("memory_contents") if isinstance(request.state, Mapping) else None
         skip_r = self._skip_root or (isinstance(mem, Mapping) and "/AGENTS.md" in mem)
-        seen = (
-            set() if self._stateless else self._loaded_by_session.setdefault(cat.session_id, set())
-        )
+        seen = set() if self._stateless else self._session_loaded_set(cat.session_id)
         adds, new_paths = await asyncio.to_thread(
             _read_ancestors, ws, start, skip_root=skip_r, seen=set(seen)
         )

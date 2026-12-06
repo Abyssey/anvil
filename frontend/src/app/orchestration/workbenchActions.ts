@@ -95,6 +95,10 @@ export async function removeProject(projectId: string, deleteWorkspace = false):
   try { await projectsApi.deleteProject(projectId, { deleteWorkspace }); }
   catch (err) { useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to remove project")); throw err; }
   if (isRemovingActive) resetActiveSessionView();
+  for (const sid of matchingIds) {
+    useSessionsStore.getState().evictSession(sid);
+    useTrailStore.getState().evictSession(sid);
+  }
   const remProj = projs.filter((p) => p.id !== projectId);
   const remSess = ss.filter((s) => s.project_id !== projectId && !(targetProj && !s.project_id && s.workspace_path === targetProj.path));
   useProjectsStore.getState().setProjects(remProj);

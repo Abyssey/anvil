@@ -305,4 +305,34 @@ describe("SkillsDialog", () => {
 
     expect(refreshSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("closes cleanly via both footer Done and header Close buttons and exposes active tabpanel", async () => {
+    seedSkillsStore();
+    vi.spyOn(skillsApi, "browseSkillsCatalog").mockResolvedValue({
+      tab: "all-time",
+      page: 0,
+      total: 0,
+      has_more: false,
+      skills: [],
+    });
+    const onClose = vi.fn();
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={onClose} />
+      </Theme>,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("tabpanel")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Discover (skills.sh)" }));
+    await waitFor(() => expect(within(dialog).getByRole("tabpanel")).toBeInTheDocument());
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });

@@ -32,6 +32,8 @@ class AppConfig:
     explorer_max_steps: int = 35
     reviewer_max_steps: int = 40
     workspace_lease_wait_s: float = 30.0
+    max_session_checkpoints: int = 30
+    max_cached_sessions: int = 64
     @classmethod
     def for_data_dir(
         cls, data_dir: Path, *, default_workspace_path: Path | None = None,
@@ -44,6 +46,10 @@ class AppConfig:
         max_rec = max(20, int(rec)) if rec.isdigit() else 1500
         s_env = os.environ.get("SOFT_STEP_LIMIT", "").strip()
         soft_lim = max(4, int(s_env)) if s_env.isdigit() else max(4, min(300, (max_rec - 20) // 5))
+        cp_env = os.environ.get("MAX_SESSION_CHECKPOINTS", "").strip()
+        max_cp = max(1, int(cp_env)) if cp_env.isdigit() else 30
+        cs_env = os.environ.get("MAX_CACHED_SESSIONS", "").strip()
+        max_cs = max(1, int(cs_env)) if cs_env.isdigit() else 64
         return cls(
             data_dir=res, sqlite_path=res / "sessions.db", artifacts_root=res / "artifacts",
             bundled_skills_dir=(bundled_skills_dir or builtin).resolve(),
@@ -51,6 +57,7 @@ class AppConfig:
             frontend_dist_dir=(frontend_dist_dir or repo / "frontend/dist").resolve(),
             sqlite_journal_mode=normalize_sqlite_journal_mode(sqlite_journal_mode),
             max_recursion_limit=max_rec, soft_step_limit=soft_lim,
+            max_session_checkpoints=max_cp, max_cached_sessions=max_cs,
         )
     @classmethod
     def from_repo_root(cls, repo_root: Path | None = None) -> AppConfig:

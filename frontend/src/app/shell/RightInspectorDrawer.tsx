@@ -1,8 +1,9 @@
-import { IconButton, Text, Toolbar } from "@astryxdesign/core";
+import { Suspense } from "react";
+import { IconButton, Spinner, Text, Toolbar, VStack } from "@astryxdesign/core";
 import { XMarkIcon } from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
-import { ArtifactDrawer } from "@/features/agent";
-import { DiffDrawer, FileExplorerDrawer } from "@/features/workspace";
+import { LazyArtifactDrawer } from "@/features/agent";
+import { LazyDiffDrawer, LazyFileExplorerDrawer } from "@/features/workspace";
 import {
   jumpToDiffHunk,
   resumeInterrupt,
@@ -41,26 +42,28 @@ export function RightInspectorDrawer({
         startContent={<Text type="label" weight="semibold">{DRAWER_TITLES[rightDrawerTab ?? "diff"]}</Text>}
         endContent={<IconButton label="Close drawer" variant="ghost" size="sm" icon={renderCompactIcon(XMarkIcon)} onClick={onClose} />}
       />
-      {rightDrawerTab === "artifacts" && (
-        <ArtifactDrawer
-          activeSessionId={activeSessionId}
-          isStreaming={isStreaming}
-          isPlanReviewPending={isPlanReviewPending}
-          onResumePlanReview={(decision, fb) =>
-            void (fb !== undefined ? resumeInterrupt(decision, fb) : resumeInterrupt(decision))
-          }
-          onSaveArtifactToWorkspace={saveArtifactToWorkspace}
-          onJumpToDiffHunk={jumpToDiffHunk}
-        />
-      )}
-      {rightDrawerTab === "files" && <FileExplorerDrawer />}
-      {rightDrawerTab === "diff" && (
-        <DiffDrawer
-          activeSessionId={activeSessionId}
-          isStreaming={isStreaming}
-          onRevertDiffFiles={revertDiffFiles}
-        />
-      )}
+      <Suspense fallback={<VStack padding={4} hAlign="center"><Spinner size="sm" shade="subtle" /></VStack>}>
+        {rightDrawerTab === "artifacts" && (
+          <LazyArtifactDrawer
+            activeSessionId={activeSessionId}
+            isStreaming={isStreaming}
+            isPlanReviewPending={isPlanReviewPending}
+            onResumePlanReview={(decision, fb) =>
+              void (fb !== undefined ? resumeInterrupt(decision, fb) : resumeInterrupt(decision))
+            }
+            onSaveArtifactToWorkspace={saveArtifactToWorkspace}
+            onJumpToDiffHunk={jumpToDiffHunk}
+          />
+        )}
+        {rightDrawerTab === "files" && <LazyFileExplorerDrawer />}
+        {rightDrawerTab === "diff" && (
+          <LazyDiffDrawer
+            activeSessionId={activeSessionId}
+            isStreaming={isStreaming}
+            onRevertDiffFiles={revertDiffFiles}
+          />
+        )}
+      </Suspense>
     </>
   );
 }
