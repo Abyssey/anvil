@@ -1,12 +1,18 @@
 export { agentApi } from "./api";
-export { AgentTrailView, type AgentTrailViewProps } from "./components/AgentTrailView";
-export { SettingsDialog, type SettingsDialogProps } from "./components/SettingsDialog";
+export { artifactsApi } from "./artifactsApi";
+export { useArtifactsStore, type ArtifactsStoreState } from "./artifactsStore";
 export {
-  TrailInspectorPanel,
-  type TrailInspectorPanelProps,
-  type TrailInspectorSelection,
-} from "./components/TrailInspectorPanel";
-export { TrailTimelineView, type TrailTimelineViewProps } from "./components/TrailTimelineView";
-export { useAgentStore, type AgentStoreState } from "./store";
-export * from "./trace";
-export type { LLMSettings, LlmPingResult, PromptPreviewResponse } from "./types";
+  EMPTY_ARTIFACTS,
+  type ArtifactBundle,
+  type ArtifactDoc,
+  type ArtifactKind,
+  type ArtifactVersion,
+  type FileHunks,
+  type WalkthroughChunk,
+  type WalkthroughPlan,
+} from "./artifactTypes";
+export { ArtifactDrawer, type ArtifactDrawerProps } from "./components/ArtifactDrawer";
+export { PlanReviewBanner, type PlanReviewBannerProps } from "./components/PlanReviewBanner";
+export { SettingsDialog, type SettingsDialogProps } from "./components/SettingsDialog";
+export { useAgentStore } from "./store";
+export type { LlmPingResult, PromptPreviewResponse } from "./types";

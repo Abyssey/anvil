@@ -1,22 +1,61 @@
-"""HTTP endpoints for local workspace navigation, file preview, and Git diff."""
+"""HTTP endpoints for project registry, workspace navigation, file preview, and Git diff."""
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Body, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.app.domains.workspace import entities as e
 from backend.app.shared import dependencies as deps
 
+projects_router = APIRouter(prefix="/api/projects", tags=["projects"])
 router = APIRouter(prefix="/api/workspace", tags=["workspace"])
 ReqStr = Annotated[str, Query(min_length=1)]
 OptStr = Annotated[str | None, Query()]
 QStr = Annotated[str, Query()]
 Depth = Annotated[int, Query(ge=1, le=6)]
 Inspector = deps.WorkspaceInspectorDep
+
+
+@projects_router.get("")
+async def list_projects(svc: deps.ProjectServiceDep) -> list[e.Project]:
+    return await svc.list_projects()
+
+
+@projects_router.post("", status_code=status.HTTP_201_CREATED)
+async def create_project(
+    path: Annotated[str, Body(embed=True, min_length=1)], svc: deps.ProjectServiceDep
+) -> e.Project:
+    return await svc.create_project(path)
+
+
+@projects_router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(
+    project_id: str,
+    svc: deps.ProjectServiceDep,
+    delete_workspace: Annotated[bool, Query()] = False,
+) -> None:
+    await svc.delete_project(project_id, delete_workspace=delete_workspace)
+
+
+@projects_router.get("/{project_id}/memory")
+async def get_project_memory(project_id: str, svc: deps.ProjectServiceDep) -> e.ProjectMemory:
+    return await svc.get_memory(project_id)
+
+
+@projects_router.put("/{project_id}/memory")
+async def update_project_memory(
+    project_id: str, content: Annotated[str, Body(embed=True)], svc: deps.ProjectServiceDep
+) -> e.ProjectMemory:
+    return await svc.update_memory(project_id, content)
+
+
+@projects_router.delete("/{project_id}/memory", status_code=status.HTTP_204_NO_CONTENT)
+async def clear_project_memory(project_id: str, svc: deps.ProjectServiceDep) -> None:
+    await svc.clear_memory(project_id)
 
 
 class CreateDirectoryRequest(BaseModel):
@@ -27,6 +66,24 @@ class CreateDirectoryRequest(BaseModel):
 class RevertWorkspaceDiffRequest(BaseModel):
     path: str = Field(min_length=1)
     files: list[str] | None = None
+
+
+class WriteWorkspaceFileRequest(BaseModel):
+    path: str = Field(min_length=1)
+    rel_path: str = Field(min_length=1)
+    content: str
+    create_only: bool = False
+
+
+class CreateWorkspaceFolderRequest(BaseModel):
+    path: str = Field(min_length=1)
+    rel_path: str = Field(min_length=1)
+
+
+class MoveWorkspaceEntryRequest(BaseModel):
+    path: str = Field(min_length=1)
+    src_path: str = Field(min_length=1)
+    dst_path: str = Field(min_length=1)
 
 
 @router.get("/default")
@@ -59,6 +116,29 @@ async def list_tree(
 @router.get("/file")
 async def read_file(path: ReqStr, rel_path: ReqStr, inspector: Inspector) -> e.FilePreview:
     return await inspector.read_file(path, rel_path)
+
+
+@router.put("/file")
+async def write_file(body: WriteWorkspaceFileRequest, inspector: Inspector) -> e.FilePreview:
+    return await inspector.write_file(
+        body.path, body.rel_path, body.content, create_only=body.create_only
+    )
+
+
+@router.post("/folder", status_code=status.HTTP_201_CREATED)
+async def create_folder(body: CreateWorkspaceFolderRequest, inspector: Inspector) -> e.TreeNode:
+    return await inspector.create_folder(body.path, body.rel_path)
+
+
+@router.post("/move")
+async def move_entry(body: MoveWorkspaceEntryRequest, inspector: Inspector) -> dict[str, str]:
+    src, dst = await inspector.move_entry(body.path, body.src_path, body.dst_path)
+    return {"src_path": src, "dst_path": dst}
+
+
+@router.delete("/file", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_entry(path: ReqStr, rel_path: ReqStr, inspector: Inspector) -> None:
+    await inspector.delete_entry(path, rel_path)
 
 
 @router.get("/download")

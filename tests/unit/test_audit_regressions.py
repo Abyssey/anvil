@@ -14,23 +14,23 @@ import httpx
 import pytest
 from langchain_core.messages import ToolMessage
 
-from backend.app.domains.agent.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.artifacts.entities import ArtifactKind
+from backend.app.domains.agent.artifacts.store import ArtifactStore
 from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
 from backend.app.domains.agent.model_adapter import ReasoningChatOpenAI
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.sandbox_mounts import VirtualWorkspaceRouter
-from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
-from backend.app.domains.agent.skill_mount import ReadOnlySkillMount
-from backend.app.domains.artifacts.entities import ArtifactKind
-from backend.app.domains.artifacts.store import ArtifactStore
+from backend.app.domains.agent.sandbox.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.sandbox.sandbox_mounts import VirtualWorkspaceRouter
+from backend.app.domains.agent.sandbox.shell_guard import ShellAction, ShellGuard
+from backend.app.domains.agent.sandbox.skill_mount import ReadOnlySkillMount
 from backend.app.domains.sessions.entities import ChatMessage, RunMode, Session, SessionStatus
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
-from backend.app.domains.skills.frontmatter import parse_skill_frontmatter
-from backend.app.domains.skills.registry_client import (
-    SkillsShClient,
+from backend.app.domains.skills.archive_extractor import (
     _StreamChunkReader,
     extract_skill_from_tar_stream,
 )
+from backend.app.domains.skills.frontmatter import parse_skill_frontmatter
+from backend.app.domains.skills.registry_client import SkillsShClient
 from backend.app.domains.workspace.inspector import WorkspaceInspector
 from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import DomainError, LLMSettingsRequiredError
@@ -451,15 +451,18 @@ def test_walkthrough_diff_unidiff_quoted_korean_paths_and_triple_dash_lines() ->
 async def test_recursion_limit_2500_and_soft_step_budget_wind_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.domains.agent.harness import (
+        AgentRunRequest,
+        DeepAgentHarness,
+    )
     from backend.app.shared.config import AppConfig
     from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
 
     monkeypatch.delenv("MAX_RECURSION_LIMIT", raising=False)
     monkeypatch.delenv("SOFT_STEP_LIMIT", raising=False)
     default_cfg = AppConfig.for_data_dir(tmp_path / "d1")
-    assert default_cfg.max_recursion_limit == 2500
-    assert default_cfg.soft_step_limit == 450
+    assert default_cfg.max_recursion_limit == 1500
+    assert default_cfg.soft_step_limit == 296
 
     monkeypatch.setenv("MAX_RECURSION_LIMIT", "60")
     scaled_cfg = AppConfig.for_data_dir(tmp_path / "d2")
@@ -492,11 +495,13 @@ async def test_recursion_limit_2500_and_soft_step_budget_wind_down(
             events = [
                 ev
                 async for ev in harness.stream_run(
-                    session_id="sess-budget",
-                    workspace_path=ws,
-                    mode="ask",
-                    user_message="끝없이 탐색해줘",
-                    creds=creds,
+                    AgentRunRequest(
+                        session_id="sess-budget",
+                        workspace_path=ws,
+                        mode="ask",
+                        user_message="끝없이 탐색해줘",
+                        creds=creds,
+                    )
                 )
             ]
         event_names = [e.event for e in events]
@@ -520,7 +525,11 @@ async def test_recursion_limit_2500_and_soft_step_budget_wind_down(
 async def test_ask_plan_auto_strict_tool_and_subagent_boundaries(tmp_path: Path) -> None:
     from langgraph.checkpoint.memory import MemorySaver
 
-    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.domains.agent.harness import (
+        AgentResumeRequest,
+        AgentRunRequest,
+        DeepAgentHarness,
+    )
     from backend.app.shared.config import AppConfig
     from backend.app.shared.llm_credentials import LLMCredentials
     from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
@@ -592,32 +601,38 @@ async def test_ask_plan_auto_strict_tool_and_subagent_boundaries(tmp_path: Path)
             ask_evs = [
                 ev
                 async for ev in harness.stream_run(
-                    session_id="s-ask",
-                    workspace_path=ws,
-                    mode="ask",
-                    user_message="파일 수정 시도",
-                    creds=creds,
+                    AgentRunRequest(
+                        session_id="s-ask",
+                        workspace_path=ws,
+                        mode="ask",
+                        user_message="파일 수정 시도",
+                        creds=creds,
+                    )
                 )
             ]
             plan_pre_evs = [
                 ev
                 async for ev in harness.stream_run(
-                    session_id="s-plan",
-                    workspace_path=ws,
-                    mode="plan",
-                    user_message="계획 세워줘",
-                    creds=creds,
+                    AgentRunRequest(
+                        session_id="s-plan",
+                        workspace_path=ws,
+                        mode="plan",
+                        user_message="계획 세워줘",
+                        creds=creds,
+                    )
                 )
             ]
             plan_post_evs = [
                 ev
                 async for ev in harness.stream_resume(
-                    session_id="s-plan",
-                    workspace_path=ws,
-                    mode="plan",
-                    decision="approve",
-                    feedback=None,
-                    creds=creds,
+                    AgentResumeRequest(
+                        session_id="s-plan",
+                        workspace_path=ws,
+                        mode="plan",
+                        decision="approve",
+                        feedback=None,
+                        creds=creds,
+                    )
                 )
             ]
 
@@ -661,7 +676,7 @@ async def test_ask_plan_auto_strict_tool_and_subagent_boundaries(tmp_path: Path)
 def test_extract_thinking_and_model_step_metric_fields() -> None:
     from langchain_core.messages import AIMessage
 
-    from backend.app.domains.agent.cjk_guard import CjkAllowance
+    from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
     from backend.app.domains.agent.stream_events import extract_thinking
     from backend.app.domains.sessions.entities import ModelStepMetric
 
@@ -697,8 +712,11 @@ async def test_auto_mode_synthesizes_fallback_walkthrough_when_omitted_and_prese
 ) -> None:
     from langgraph.checkpoint.memory import MemorySaver
 
-    from backend.app.domains.agent.harness import DeepAgentHarness
-    from backend.app.domains.artifacts.entities import ArtifactKind
+    from backend.app.domains.agent.artifacts.entities import ArtifactKind
+    from backend.app.domains.agent.harness import (
+        AgentRunRequest,
+        DeepAgentHarness,
+    )
     from backend.app.shared.config import AppConfig
     from backend.app.shared.llm_credentials import LLMCredentials
     from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
@@ -710,7 +728,12 @@ async def test_auto_mode_synthesizes_fallback_walkthrough_when_omitted_and_prese
     (ws / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
 
     turns = [
-        # Session 1: edits main.py WITHOUT writing /artifacts/walkthrough.md
+        # Session 1: reads main.py then edits it WITHOUT writing /artifacts/walkthrough.md
+        WireTurn(
+            tool_calls=[
+                {"id": "r1", "name": "read_file", "args": {"file_path": "/main.py"}},
+            ]
+        ),
         WireTurn(
             tool_calls=[
                 {
@@ -725,7 +748,12 @@ async def test_auto_mode_synthesizes_fallback_walkthrough_when_omitted_and_prese
             ]
         ),
         WireTurn(content="main.py의 인사 문자열을 hello로 변경했습니다."),
-        # Session 2: edits main.py AND explicitly writes custom /artifacts/walkthrough.md
+        # Session 2: reads main.py first, then edits AND writes custom walkthrough.md
+        WireTurn(
+            tool_calls=[
+                {"id": "r2", "name": "read_file", "args": {"file_path": "/main.py"}},
+            ]
+        ),
         WireTurn(
             tool_calls=[
                 {
@@ -760,21 +788,25 @@ async def test_auto_mode_synthesizes_fallback_walkthrough_when_omitted_and_prese
             evs_auto = [
                 ev
                 async for ev in harness.stream_run(
-                    session_id="s-wt-auto",
-                    workspace_path=ws,
-                    mode="auto",
-                    user_message="main.py 수정",
-                    creds=creds,
+                    AgentRunRequest(
+                        session_id="s-wt-auto",
+                        workspace_path=ws,
+                        mode="auto",
+                        user_message="main.py 수정",
+                        creds=creds,
+                    )
                 )
             ]
             evs_custom = [
                 ev
                 async for ev in harness.stream_run(
-                    session_id="s-wt-custom",
-                    workspace_path=ws,
-                    mode="auto",
-                    user_message="main.py 다시 수정",
-                    creds=creds,
+                    AgentRunRequest(
+                        session_id="s-wt-custom",
+                        workspace_path=ws,
+                        mode="auto",
+                        user_message="main.py 다시 수정",
+                        creds=creds,
+                    )
                 )
             ]
 

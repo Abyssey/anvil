@@ -1,31 +1,41 @@
 import { useEffect, useState } from "react";
 import {
-  AppShell, Badge, Button, ButtonGroup, Drawer, HStack, IconButton, Layout, LayoutContent,
+  AppShell, Badge, Button, Drawer, HStack, IconButton, Layout, LayoutContent,
   LayoutHeader, LayoutPanel, MoreMenu, ResizeHandle, SegmentedControl, SegmentedControlItem,
-  StackItem, StatusDot, Text, Tooltip, useResizable, VStack,
+  StackItem, StatusDot, Text, Toolbar, Tooltip, useResizable, VStack,
 } from "@astryxdesign/core";
-import { MoonIcon, SunIcon } from "@heroicons/react/24/outline";
+import { CodeBracketSquareIcon, DocumentTextIcon, FolderIcon, MoonIcon, SunIcon } from "@heroicons/react/24/outline";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
-import { ConfirmAlert, PlanReviewBanner, smIcon, useMediaQuery } from "@/shared/ui";
-import { AgentTrailView, summarizeToolTarget, useAgentStore } from "@/features/agent";
-import { useArtifactsStore } from "@/features/artifacts";
-import { DeleteProjectDialog, type Project, projectsApi, useProjectsStore } from "@/features/projects";
-import { Composer, MessageStream, type Session, ShellApprovalCard, useSessionsStore } from "@/features/sessions";
+import { ConfirmAlert, renderCompactIcon, useMediaQuery } from "@/shared/ui";
+import { useAgentStore } from "@/features/agent";
+import { AgentTrailView, summarizeToolTarget } from "@/features/trail";
+import { useArtifactsStore } from "@/features/agent";
+import { DeleteProjectDialog, type Project, projectsApi, useProjectsStore } from "@/features/workspace";
+import {
+  MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
+  useSessionsStore, type WorkspaceKind, WorktreeBadge,
+  type WorktreeDeleteChoice, WorktreeDeleteDialog,
+} from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore } from "@/features/workspace";
 import {
   compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
   loadOlderMessages, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
   revertFromMessage, selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
-  steerMessage, steerQueuedMessage, stopStream,
+  setSessionWorkspaceMode, steerMessage, steerQueuedMessage, stopStream,
 } from "@/app/orchestration/workbenchActions";
-import { type RightDrawerTab, useWorkbenchUiStore, type WorkspaceView } from "@/app/stores/workbenchUiStore";
+import { type RightDrawerTab, useWorkbenchUiStore, type WorkspaceView } from "@/app/workbenchUiStore";
 import { DRAWER_TITLES, RightInspectorDrawer } from "./RightInspectorDrawer";
 import { sessionsForProject, SidebarNav } from "./SidebarNav";
 
 type DrawerKey = Exclude<RightDrawerTab, null>;
-const EMPTY_STRINGS: string[] = [];
+
+const DRAWER_ICONS: Record<DrawerKey, typeof FolderIcon> = {
+  files: FolderIcon,
+  diff: CodeBracketSquareIcon,
+  artifacts: DocumentTextIcon,
+};
 
 export function WorkspaceShell() {
   const projects = useProjectsStore((s) => s.projects);
@@ -42,12 +52,13 @@ export function WorkspaceShell() {
   const streamingAssistant = useSessionsStore((s) => s.streamingAssistant);
   const mode = useSessionsStore((s) => s.mode);
   const streamError = useSessionsStore((s) => s.streamError);
+  const noticeBySession = useSessionsStore((s) => s.noticeBySession);
+  const clearSessionNotice = useSessionsStore((s) => s.clearSessionNotice);
   const settings = useAgentStore((s) => s.settings);
   const artifacts = useArtifactsStore((s) => s.artifacts);
   const setActiveArtifactTab = useArtifactsStore((s) => s.setActiveArtifactTab);
   const installedSkills = useSkillsStore((s) => s.installedSkills);
-  const pinnedSkills = useSkillsStore((s) => s.pinnedSkills ?? EMPTY_STRINGS);
-  const unpinSkill = useSkillsStore((s) => s.unpinSkill);
+  const enabledSkills = installedSkills.filter((s) => s.enabled !== false);
 
   const ui = useWorkbenchUiStore();
   const { effectiveDark, toggleColorMode } = useColorMode();
@@ -56,6 +67,7 @@ export function WorkspaceShell() {
   const [pendingSessionDelete, setPendingSessionDelete] = useState<Session | null>(null);
   const [pendingProjectDelete, setPendingProjectDelete] = useState<Project | null>(null);
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
+  const [isSwitchingWorkspaceMode, setIsSwitchingWorkspaceMode] = useState(false);
 
   useEffect(() => { if (!isCompactShell) setMobileSidebarOpen(false); }, [isCompactShell]);
 
@@ -65,6 +77,22 @@ export function WorkspaceShell() {
     try { await removeSession(pendingSessionDelete.id); }
     catch { /* Surfaced via sessions streamError */ }
     finally { setPendingSessionDelete(null); setIsConfirmBusy(false); }
+  };
+
+  const handleConfirmWorktreeDelete = async (choice: WorktreeDeleteChoice) => {
+    const pending = ui.pendingWorktreeDelete;
+    if (!pending || isConfirmBusy) return;
+    setIsConfirmBusy(true);
+    try { await removeSession(pending.sessionId, choice); }
+    catch { /* Surfaced via sessions streamError */ }
+    finally { ui.setPendingWorktreeDelete(null); setIsConfirmBusy(false); }
+  };
+
+  const handleSetWorkspaceMode = async (kind: WorkspaceKind) => {
+    if (!activeSession || isSwitchingWorkspaceMode) return;
+    setIsSwitchingWorkspaceMode(true);
+    try { await setSessionWorkspaceMode(activeSession.id, kind); }
+    finally { setIsSwitchingWorkspaceMode(false); }
   };
 
   const sidebarResizable = useResizable({ defaultSize: 280, minSize: 220, maxSize: 520, autoSaveId: "layout.sidebar.width" });
@@ -107,7 +135,7 @@ export function WorkspaceShell() {
       displayProjects={displayProjects} canDeleteProject={projects.length > 1} activeProjectId={activeProjectId}
       workspacePath={workspacePath} workspaceError={workspaceError} sessions={sessions} activeSessionId={activeSession?.id ?? null}
       skillsOpen={ui.skillsOpen} memoryOpen={ui.memoryOpen} settingsOpen={ui.settingsOpen}
-      pinnedSkillsCount={pinnedSkills.length} isLlmConfigured={configured} modelName={settings.model} effectiveDark={effectiveDark}
+      enabledSkillsCount={enabledSkills.length} isLlmConfigured={configured} modelName={settings.model} effectiveDark={effectiveDark}
       onCloseMobileNav={() => setMobileSidebarOpen(false)} onOpenAddProject={ui.openAddProject}
       onCreateSession={(pid) => void createNewSession(pid)} onSelectSession={(sid) => void selectSession(sid)}
       onSelectProject={(pid) => void selectProject(pid)}
@@ -121,6 +149,14 @@ export function WorkspaceShell() {
   const activeTitle = activeSession?.title ?? "New Session";
   const titleText = <Text type="label" weight="semibold" maxLines={1}>{activeTitle}</Text>;
   const pendingInterrupt = activeSession?.pending_interrupt;
+  const activeProject = projects.find((p) => p.id === (activeSession?.project_id ?? activeProjectId));
+  const showWorkspacePicker = Boolean(
+    activeSession && messages.length === 0 && !isStreaming && !pendingInterrupt
+      && (workspaceInfo?.is_git_repo || activeProject?.is_git_repo),
+  );
+  const workspaceKind: WorkspaceKind = activeSession?.workspace_kind ?? "local";
+  const sessionNotice = activeSession ? (noticeBySession[activeSession.id] ?? null) : null;
+  const dismissNotice = activeSession ? () => clearSessionNotice(activeSession.id) : undefined;
   const openArtifactsPlan = () => { setActiveArtifactTab("implementation_plan"); ui.setRightDrawerTab("artifacts"); };
 
   const confirmCopy = (() => {
@@ -134,9 +170,9 @@ export function WorkspaceShell() {
   })();
 
   const composerProps = {
-    pinnedSkills, availableSkills: installedSkills,
+    availableSkills: enabledSkills,
     contextWindowLimit: resolveContextWindow(settings),
-    onUnpinSkill: unpinSkill, onSetMode: setMode, onSendMessage: sendMessage,
+    onSetMode: setMode, onSendMessage: sendMessage,
     onCompactSession: compactSession,
     onEnqueueMessage: enqueueMessage, onSteerMessage: (c: string) => steerMessage(c),
     onSteerQueuedMessage: steerQueuedMessage, onSendQueuedMessageNow: sendQueuedMessageNow,
@@ -146,9 +182,12 @@ export function WorkspaceShell() {
 
   const renderMessageStream = () => (
     <MessageStream
-      {...composerProps} workspacePath={workspacePath} isLlmConfigured={configured}
+      composerProps={composerProps} workspacePath={workspacePath} isLlmConfigured={configured}
       isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"} onLoadOlderMessages={loadOlderMessages}
       onRevertFromMessage={revertFromMessage} onOpenSettings={ui.openSettings} onOpenPlanArtifact={openArtifactsPlan}
+      workspaceKind={workspaceKind} showWorkspaceModePicker={showWorkspacePicker}
+      isSwitchingWorkspaceMode={isSwitchingWorkspaceMode} onSetWorkspaceMode={handleSetWorkspaceMode}
+      sessionNotice={sessionNotice} onDismissNotice={dismissNotice}
     />
   );
 
@@ -158,20 +197,28 @@ export function WorkspaceShell() {
       activeProjectId={activeProjectId} activeSession={activeSession} messages={messages}
       turnDurationsMs={turnDurationsMs} streamingAssistant={streamingAssistant} isStreaming={isStreaming}
       mode={mode} streamError={streamError} isRightDrawerOpen={ui.rightDrawerTab !== null}
-      trailFocusNode={ui.trailFocusNode} pinnedSkills={pinnedSkills} installedSkills={installedSkills}
+      trailFocusNode={ui.trailFocusNode} installedSkills={enabledSkills}
       fetchProjectMemory={(pid) => projectsApi.getProjectMemory(pid)}
       onCloseRightDrawer={() => ui.setRightDrawerTab(null)} onJumpToDiff={(fp) => void jumpToDiffHunk(fp)}
       footerContent={
         <VStack gap={2} width="100%">
-          {pendingInterrupt?.kind === "plan_review" && ui.rightDrawerTab !== "artifacts" && (
-            <PlanReviewBanner
-              description={pendingInterrupt.summary ?? "구현 계획서를 검토한 뒤 Proceed 또는 취소(Cancel)를 선택해주세요."}
-              isBusy={isStreaming} onCancel={() => void resumeInterrupt("deny")} onApprove={() => void resumeInterrupt("approve")}
-              startAction={<Button label="Open Plan" variant="secondary" size="sm" onClick={openArtifactsPlan} />}
-            />
-          )}
-          <ShellApprovalCard workspacePath={workspacePath} onResumeInterrupt={(d) => resumeInterrupt(d)} />
-          <Composer {...composerProps} />
+          <SessionApprovalBanners
+            pendingInterrupt={pendingInterrupt}
+            isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"}
+            isStreaming={isStreaming}
+            workspacePath={workspacePath}
+            onResumeInterrupt={(d) => resumeInterrupt(d)}
+            onOpenPlanArtifact={openArtifactsPlan}
+          />
+          <SessionComposerDock
+            composerProps={composerProps}
+            sessionNotice={sessionNotice}
+            onDismissNotice={dismissNotice}
+            workspaceKind={workspaceKind}
+            showWorkspaceModePicker={showWorkspacePicker}
+            isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
+            onSetWorkspaceMode={handleSetWorkspaceMode}
+          />
         </VStack>
       }
     />
@@ -200,18 +247,23 @@ export function WorkspaceShell() {
             <Layout
               height="fill"
               header={
-                <LayoutHeader hasDivider padding={2}>
-                  <HStack hAlign="between" vAlign="center" gap={2} width="100%">
-                    <StackItem size="fill">
-                      <HStack gap={2} vAlign="center" width="100%">
-                        {isCompactShell && <StackItem size="static"><IconButton label="Open projects sidebar" variant="ghost" size="sm" icon={smIcon("menu")} onClick={() => setMobileSidebarOpen(true)} /></StackItem>}
-                        <StackItem size="fill">{activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}</StackItem>
-                      </HStack>
-                    </StackItem>
-                    <StackItem size="static">
-                      {isCompactShell ? (
+                isCompactShell ? (
+                  <LayoutHeader hasDivider padding={2}>
+                    <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+                      <StackItem size="fill">
+                        <HStack gap={2} vAlign="center" width="100%">
+                          <StackItem size="static"><IconButton label="Open projects sidebar" variant="ghost" size="sm" icon={renderCompactIcon("menu")} onClick={() => setMobileSidebarOpen(true)} /></StackItem>
+                          <StackItem size="fill">{activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}</StackItem>
+                          {workspaceKind === "worktree" && activeSession?.worktree_branch && (
+                            <StackItem size="static">
+                              <WorktreeBadge branch={activeSession.worktree_branch} workspacePath={activeSession.workspace_path} />
+                            </StackItem>
+                          )}
+                        </HStack>
+                      </StackItem>
+                      <StackItem size="static">
                         <HStack gap={1} vAlign="center">
-                          <IconButton label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm" icon={smIcon(ThemeIcon)} onClick={toggleColorMode} />
+                          <IconButton label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm" icon={renderCompactIcon(ThemeIcon)} onClick={toggleColorMode} />
                           <MoreMenu
                             label="Workspace tools" alignment="end" size="sm"
                             items={[
@@ -224,7 +276,24 @@ export function WorkspaceShell() {
                             ]}
                           />
                         </HStack>
-                      ) : (
+                      </StackItem>
+                    </HStack>
+                  </LayoutHeader>
+                ) : (
+                  <LayoutHeader padding={0}>
+                    <Toolbar
+                      label="Workspace header"
+                      size="sm"
+                      dividers={["bottom"]}
+                      startContent={
+                        <HStack gap={2} vAlign="center">
+                          {activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}
+                          {workspaceKind === "worktree" && activeSession?.worktree_branch && (
+                            <WorktreeBadge branch={activeSession.worktree_branch} workspacePath={activeSession.workspace_path} />
+                          )}
+                        </HStack>
+                      }
+                      centerContent={
                         <HStack gap={2} vAlign="center">
                           {liveActivityLabel && (
                             <Button
@@ -237,20 +306,23 @@ export function WorkspaceShell() {
                             <SegmentedControlItem value="chat" label="Chat" />
                             <SegmentedControlItem value="trail" label="Trail" />
                           </SegmentedControl>
-                          <ButtonGroup label="Right inspector panels" size="sm">
-                            {(["files", "diff", "artifacts"] as const).map((tab) => (
-                              <Button
-                                key={tab} label={DRAWER_TITLES[tab]} size="sm" variant={ui.rightDrawerTab === tab ? "primary" : "secondary"}
-                                endContent={tab === "diff" && dirtyCount > 0 ? <Badge label={String(dirtyCount)} variant="info" /> : tab === "artifacts" && artifactCount > 0 ? <Badge label={String(artifactCount)} variant="neutral" /> : undefined}
-                                onClick={() => toggleDrawer(tab)}
-                              />
-                            ))}
-                          </ButtonGroup>
                         </HStack>
-                      )}
-                    </StackItem>
-                  </HStack>
-                </LayoutHeader>
+                      }
+                      endContent={
+                        <HStack gap={0.5} vAlign="center" role="group" aria-label="Right inspector panels">
+                          {(["files", "diff", "artifacts"] as const).map((tab) => (
+                            <Button
+                              key={tab} label={DRAWER_TITLES[tab]} size="sm" variant={ui.rightDrawerTab === tab ? "secondary" : "ghost"}
+                              icon={renderCompactIcon(DRAWER_ICONS[tab])}
+                              endContent={tab === "diff" && dirtyCount > 0 ? <Badge label={String(dirtyCount)} variant="info" /> : tab === "artifacts" && artifactCount > 0 ? <Badge label={String(artifactCount)} variant="neutral" /> : undefined}
+                              onClick={() => toggleDrawer(tab)}
+                            />
+                          ))}
+                        </HStack>
+                      }
+                    />
+                  </LayoutHeader>
+                )
               }
               content={
                 <LayoutContent padding={0} isScrollable={false}>
@@ -279,6 +351,12 @@ export function WorkspaceShell() {
         isOpen={pendingSessionDelete !== null} isBusy={isConfirmBusy} title={confirmCopy.title}
         description={confirmCopy.description} actionLabel={confirmCopy.actionLabel}
         onCancel={() => setPendingSessionDelete(null)} onConfirm={() => void handleConfirmSessionDelete()}
+      />
+      <WorktreeDeleteDialog
+        pending={ui.pendingWorktreeDelete}
+        isBusy={isConfirmBusy}
+        onClose={() => ui.setPendingWorktreeDelete(null)}
+        onConfirmChoice={handleConfirmWorktreeDelete}
       />
       <DeleteProjectDialog
         project={pendingProjectDelete}

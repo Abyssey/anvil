@@ -9,7 +9,7 @@ import {
   groupToolCalls,
   isGroupedActivityTool,
   isReadExplorationTool,
-} from "../toolCallGroups";
+} from "../toolCallGrouping";
 
 function makeTool(
   id: string,

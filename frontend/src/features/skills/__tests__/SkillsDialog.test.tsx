@@ -2,6 +2,7 @@ import { Theme } from "@astryxdesign/core/theme";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
+import { ApiError } from "@/shared/http";
 import { skillsApi } from "../api";
 import { SkillsDialog } from "../components/SkillsDialog";
 import { useSkillsStore } from "../store";
@@ -13,16 +14,20 @@ const DEFAULT_SKILLS: InstalledSkill[] = [
     description: "Built-in code review skill",
     scope: "bundled",
     source_label: "Built-in",
-    path: "/bundled/bundled-review",
+    path: "/skills/bundled-review/SKILL.md",
     deletable: false,
+    editable: false,
+    enabled: true,
   },
   {
     name: "react-patterns",
     description: "React composition guidance",
     scope: "global",
-    source_label: "Global",
-    path: "/global/react-patterns",
+    source_label: "global",
+    path: "/skills/react-patterns/SKILL.md",
     deletable: true,
+    editable: true,
+    enabled: true,
     origin_source: "vercel-labs/agent-skills",
     origin_skill_id: "react-patterns",
   },
@@ -30,14 +35,11 @@ const DEFAULT_SKILLS: InstalledSkill[] = [
 
 function seedSkillsStore() {
   const refreshSpy = vi.fn().mockResolvedValue(undefined);
-  const pinSpy = vi.fn();
   useSkillsStore.setState({
     installedSkills: DEFAULT_SKILLS,
-    pinnedSkills: [],
     refreshInstalledSkills: refreshSpy,
-    pinSkill: pinSpy,
   });
-  return { refreshSpy, pinSpy };
+  return { refreshSpy };
 }
 
 describe("SkillsDialog", () => {
@@ -46,43 +48,85 @@ describe("SkillsDialog", () => {
     useSkillsStore.getState().reset();
   });
 
-  it("renders installed skills with bundled protection, supports preview, pin, and confirmed delete", async () => {
-    const { refreshSpy, pinSpy } = seedSkillsStore();
+  it("manages per-project toggles, inline SKILL.md edit, preview, and delete without Pin UI", async () => {
+    const { refreshSpy } = seedSkillsStore();
     const detailSpy = vi.spyOn(skillsApi, "getInstalledSkillDetail").mockResolvedValue({
       name: "react-patterns",
       description: "React composition guidance",
       scope: "global",
-      source_label: "Global",
-      path: "/global/react-patterns",
+      source_label: "global",
+      path: "/skills/react-patterns/SKILL.md",
       deletable: true,
-      content: "---\nname: react-patterns\n---\n# React Patterns",
+      editable: true,
+      enabled: true,
+      content: "---\nname: react-patterns\ndescription: React composition guidance\n---\n# React Patterns",
       files: ["SKILL.md"],
     });
+    const updateSpy = vi.spyOn(skillsApi, "updateSkillContent").mockResolvedValue({
+      name: "react-patterns",
+      description: "Updated guidance",
+      scope: "global",
+      source_label: "global",
+      path: "/skills/react-patterns/SKILL.md",
+      deletable: true,
+      editable: true,
+      enabled: true,
+      content: "---\nname: react-patterns\ndescription: Updated guidance\n---\n# Updated",
+      files: ["SKILL.md"],
+    });
+    const toggleSpy = vi.spyOn(skillsApi, "setSkillEnabled").mockResolvedValue({
+      project_id: "proj-1",
+      disabled_skills: ["bundled-review"],
+    });
     const deleteSpy = vi.spyOn(skillsApi, "deleteSkill").mockResolvedValue(undefined);
-    const onClose = vi.fn();
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" onClose={onClose} />
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
       </Theme>,
     );
 
     expect(screen.getByText("bundled-review")).toBeInTheDocument();
     expect(screen.getByText("Protected")).toBeInTheDocument();
     expect(screen.getByText("react-patterns")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pin$/i })).not.toBeInTheDocument();
 
-    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
-    expect(deleteButtons).toHaveLength(1);
+    // Toggle per-project skill enable/disable Switch
+    const bundledSwitch = screen.getByLabelText("Enable bundled-review");
+    fireEvent.click(bundledSwitch);
+    await waitFor(() => {
+      expect(toggleSpy).toHaveBeenCalledWith("proj-1", "bundled-review", false);
+    });
 
+    // Preview & inline Edit
     const previewButtons = screen.getAllByRole("button", { name: "Preview" });
     fireEvent.click(previewButtons[1]);
     await screen.findByText(/# React Patterns/);
-    expect(detailSpy).toHaveBeenCalledWith("global", "react-patterns", "/repo");
+    expect(detailSpy).toHaveBeenCalledWith("global", "react-patterns", "/repo", "proj-1");
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const editor = screen.getByLabelText("SKILL.md content");
+    fireEvent.change(editor, {
+      target: { value: "---\nname: react-patterns\ndescription: Updated guidance\n---\n# Updated" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        "global",
+        "react-patterns",
+        "---\nname: react-patterns\ndescription: Updated guidance\n---\n# Updated",
+        "/repo",
+        "proj-1",
+      );
+      expect(screen.getByText(/# Updated/)).toBeInTheDocument();
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Back to list" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    // Delete with confirmation
+    fireEvent.click(screen.getByRole("button", { name: "Delete react-patterns" }));
     expect(deleteSpy).not.toHaveBeenCalled();
     const deleteDialog = screen.getByRole("alertdialog");
     expect(deleteDialog).toHaveTextContent(/react-patterns/);
@@ -92,11 +136,56 @@ describe("SkillsDialog", () => {
       expect(deleteSpy).toHaveBeenCalledWith("global", "react-patterns", "/repo");
       expect(refreshSpy).toHaveBeenCalled();
     });
+  });
 
-    const pinButtons = screen.getAllByRole("button", { name: "Pin" });
-    fireEvent.click(pinButtons[0]);
-    expect(pinSpy).toHaveBeenCalledWith("bundled-review");
-    expect(onClose).toHaveBeenCalled();
+  it("uploads offline SKILL.md/.zip package and handles overwrite confirmation on 409 SKILL_EXISTS", async () => {
+    const { refreshSpy } = seedSkillsStore();
+    const uploadSpy = vi
+      .spyOn(skillsApi, "uploadSkill")
+      .mockRejectedValueOnce(
+        new ApiError(409, "SKILL_EXISTS", "Already installed", {
+          name: "modern-web-guidance",
+          scope: "global",
+        }),
+      )
+      .mockResolvedValueOnce({
+        name: "modern-web-guidance",
+        description: "Modern web APIs",
+        scope: "global",
+        source_label: "global",
+        path: "/skills/modern-web-guidance/SKILL.md",
+        deletable: true,
+        editable: true,
+        enabled: true,
+      });
+
+    const { container } = render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+      </Theme>,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Upload" }));
+
+    const file = new File(["---\nname: modern-web-guidance\ndescription: Modern web\n---\n"], "SKILL.md", {
+      type: "text/markdown",
+    });
+    const fileInput = container.querySelector('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    fireEvent.change(fileInput as HTMLInputElement, { target: { files: [file] } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Upload & Install" }));
+
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent(/Overwrite skill "modern-web-guidance"\?/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Overwrite" }));
+
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ overwrite: false }));
+      expect(uploadSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ overwrite: true }));
+      expect(refreshSpy).toHaveBeenCalled();
+    });
+    await screen.findByText(/Uploaded "modern-web-guidance" into global scope\./i);
   });
 
   it("browses skills.sh catalog, searches, previews, and installs into chosen scope", async () => {
@@ -150,14 +239,16 @@ describe("SkillsDialog", () => {
       name: "tdd-guide",
       description: "Test-driven development",
       scope: "workspace",
-      source_label: "Workspace",
-      path: "/repo/.agents/skills/tdd-guide",
+      source_label: ".agents/skills",
+      path: "/skills/tdd-guide/SKILL.md",
       deletable: true,
+      editable: true,
+      enabled: true,
     });
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" onClose={vi.fn()} />
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
       </Theme>,
     );
 
@@ -197,7 +288,7 @@ describe("SkillsDialog", () => {
     const { refreshSpy } = seedSkillsStore();
     const { rerender } = render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" onClose={vi.fn()} />
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
       </Theme>,
     );
 
@@ -208,7 +299,7 @@ describe("SkillsDialog", () => {
     useSkillsStore.setState({ installedSkills: [...DEFAULT_SKILLS] });
     rerender(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" onClose={vi.fn()} />
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
       </Theme>,
     );
 

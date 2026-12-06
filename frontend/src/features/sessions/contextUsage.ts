@@ -27,7 +27,7 @@ function isCjkChar(code: number): boolean {
   );
 }
 
-export function estimateTextTokens(text: string): number {
+function estimateTextTokens(text: string): number {
   if (!text) return 0;
   let cjk = 0;
   for (let i = 0; i < text.length; i += 1) {

@@ -598,6 +598,21 @@ export const workbenchTheme = {
         "--tree-list-indent": "16px"
       }
     },
+    "tab": {
+      "base": {
+        "transitionProperty": "none"
+      }
+    },
+    "tab-indicator": {
+      "base": {
+        "transitionProperty": "opacity"
+      }
+    },
+    "selector": {
+      "base": {
+        "transitionProperty": "transform, opacity, box-shadow"
+      }
+    },
     "banner": {
       "base": {
         "alignItems": "center"

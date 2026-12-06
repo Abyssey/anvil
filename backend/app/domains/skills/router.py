@@ -1,30 +1,65 @@
-"""Thin HTTP endpoints for installed skills and skills.sh catalog operations."""
+"""Thin HTTP endpoints for installed skills, offline uploads, and skills.sh catalog operations."""
 
 from __future__ import annotations
 
-from typing import Annotated
+import asyncio
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, File, Form, Query, UploadFile, status
 
 from backend.app.domains.skills import entities as e
+from backend.app.domains.skills.store import SkillUploadRequest
+from backend.app.domains.skills.upload_parser import MAX_UPLOAD_BYTES
 from backend.app.shared.dependencies import SkillStoreDep
+from backend.app.shared.errors import DomainError
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 
 @router.get("/installed")
 async def list_installed_skills(
-    store: SkillStoreDep, workspace_path: Annotated[str | None, Query()] = None
+    store: SkillStoreDep,
+    workspace_path: Annotated[str | None, Query()] = None,
+    project_id: Annotated[str | None, Query()] = None,
 ) -> list[e.InstalledSkill]:
-    return store.list_installed(workspace_path=workspace_path)
+    return await asyncio.to_thread(
+        store.list_installed, workspace_path=workspace_path, project_id=project_id
+    )
 
 
 @router.get("/installed/{scope}/{name}")
 async def get_installed_skill_detail(
     scope: e.SkillScope, name: str, store: SkillStoreDep,
     workspace_path: Annotated[str | None, Query()] = None,
+    project_id: Annotated[str | None, Query()] = None,
 ) -> e.InstalledSkillDetail:
-    return store.get_installed_detail(scope, name, workspace_path=workspace_path)
+    return await asyncio.to_thread(
+        store.get_installed_detail,
+        scope,
+        name,
+        workspace_path=workspace_path,
+        project_id=project_id,
+    )
+
+
+@router.put("/installed/{scope}/{name}")
+async def update_installed_skill_content(
+    scope: e.SkillScope, name: str, body: e.SkillContentUpdateRequest, store: SkillStoreDep,
+    project_id: Annotated[str | None, Query()] = None,
+) -> e.InstalledSkillDetail:
+    return await store.update_content(
+        scope, name, body.content, workspace_path=body.workspace_path, project_id=project_id
+    )
+
+
+@router.patch("/state")
+async def update_project_skill_state(
+    body: e.SkillStateUpdateRequest, store: SkillStoreDep
+) -> e.SkillStateResponse:
+    disabled = await asyncio.to_thread(
+        store.set_skill_enabled, body.project_id, body.name, body.enabled
+    )
+    return e.SkillStateResponse(project_id=body.project_id, disabled_skills=disabled)
 
 
 @router.get("/catalog")
@@ -54,6 +89,32 @@ async def preview_remote_skill(
 @router.post("/install", status_code=status.HTTP_201_CREATED)
 async def install_skill(body: e.SkillInstallRequest, store: SkillStoreDep) -> e.InstalledSkill:
     return await store.install(body)
+
+
+@router.post("/upload", status_code=status.HTTP_201_CREATED)
+async def upload_skill(
+    store: SkillStoreDep,
+    file: Annotated[UploadFile, File()],
+    scope: Annotated[Literal["global", "workspace"], Form()] = "global",
+    workspace_path: Annotated[str | None, Form()] = None,
+    overwrite: Annotated[bool, Form()] = False,
+    skill_id: Annotated[str | None, Form()] = None,
+) -> e.InstalledSkill:
+    buf = bytearray()
+    while chunk := await file.read(65536):
+        buf.extend(chunk)
+        if len(buf) > MAX_UPLOAD_BYTES:
+            raise DomainError("Uploaded file exceeds 10 MiB limit.", 413, "SKILL_TOO_LARGE")
+    return await store.upload(
+        SkillUploadRequest(
+            filename=file.filename or "upload.zip",
+            raw_bytes=bytes(buf),
+            scope=scope,
+            workspace_path=workspace_path,
+            overwrite=overwrite,
+            skill_id=skill_id,
+        )
+    )
 
 
 @router.delete("/{scope}/{name}", status_code=status.HTTP_204_NO_CONTENT)

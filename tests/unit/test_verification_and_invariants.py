@@ -13,13 +13,13 @@ from unittest.mock import MagicMock
 import pytest
 from langchain_core.messages import ToolMessage
 
-from backend.app.domains.agent.checkpoints import TurnCheckpointStore
 from backend.app.domains.agent.middleware.verification import (
     VerificationLoopMiddleware,
     VerificationTracker,
 )
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
+from backend.app.domains.agent.sandbox.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.sandbox.shell_guard import ShellAction, ShellGuard
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.domains.skills.store import SkillStore
 from backend.app.shared.config import AppConfig

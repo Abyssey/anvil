@@ -6,7 +6,8 @@ import {
   isLLMConfigured,
   type LLMSettings,
 } from "@/shared/settings";
-import { errMsg, ModalFrame } from "@/shared/ui";
+import { formatErrorMessage } from "@/shared/errors";
+import { ModalFrame } from "@/shared/ui";
 import { agentApi } from "../api";
 import { useAgentStore } from "../store";
 
@@ -51,7 +52,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
       const res = await agentApi.pingLLM(draft);
       setPingResult({ status: "success", text: `Connected to ${res.base_url} (${res.model}).` });
     } catch (err) {
-      setPingResult({ status: "error", text: errMsg(err, "Connection failed.") });
+      setPingResult({ status: "error", text: formatErrorMessage(err, "Connection failed.") });
     } finally {
       setIsTesting(false);
     }

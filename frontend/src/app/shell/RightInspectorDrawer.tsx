@@ -1,7 +1,7 @@
 import { IconButton, Text, Toolbar } from "@astryxdesign/core";
 import { XMarkIcon } from "@heroicons/react/24/outline";
-import { smIcon } from "@/shared/ui";
-import { ArtifactDrawer } from "@/features/artifacts";
+import { renderCompactIcon } from "@/shared/ui";
+import { ArtifactDrawer } from "@/features/agent";
 import { DiffDrawer, FileExplorerDrawer } from "@/features/workspace";
 import {
   jumpToDiffHunk,
@@ -9,7 +9,7 @@ import {
   revertDiffFiles,
   saveArtifactToWorkspace,
 } from "@/app/orchestration/workbenchActions";
-import type { RightDrawerTab } from "@/app/stores/workbenchUiStore";
+import type { RightDrawerTab } from "@/app/workbenchUiStore";
 
 type DrawerKey = Exclude<RightDrawerTab, null>;
 export const DRAWER_TITLES: Record<DrawerKey, string> = {
@@ -39,7 +39,7 @@ export function RightInspectorDrawer({
         label="Drawer header"
         dividers={["bottom"]}
         startContent={<Text type="label" weight="semibold">{DRAWER_TITLES[rightDrawerTab ?? "diff"]}</Text>}
-        endContent={<IconButton label="Close drawer" variant="ghost" size="sm" icon={smIcon(XMarkIcon)} onClick={onClose} />}
+        endContent={<IconButton label="Close drawer" variant="ghost" size="sm" icon={renderCompactIcon(XMarkIcon)} onClick={onClose} />}
       />
       {rightDrawerTab === "artifacts" && (
         <ArtifactDrawer

@@ -1,5 +1,5 @@
 import { downloadFromUrl } from "@/shared/download";
-import { buildQuery, enc, fetchJson, postJson } from "@/shared/http";
+import { buildQuery, del, enc, fetchJson, postJson, sendJson } from "@/shared/http";
 import type {
   DirectoryBrowseResponse,
   FilePreview,
@@ -20,6 +20,28 @@ export const workspaceApi = {
     fetchJson(`/api/workspace/tree${buildQuery({ path, rel_path: relPath, max_depth: maxDepth })}`),
   getWorkspaceFile: (path: string, relPath: string): Promise<FilePreview> =>
     fetchJson(`/api/workspace/file${buildQuery({ path, rel_path: relPath })}`),
+  writeWorkspaceFile: (
+    path: string,
+    relPath: string,
+    content: string,
+    createOnly = false,
+  ): Promise<FilePreview> =>
+    sendJson("PUT", "/api/workspace/file", {
+      path,
+      rel_path: relPath,
+      content,
+      create_only: createOnly,
+    }),
+  createWorkspaceFolder: (path: string, relPath: string): Promise<TreeNode> =>
+    postJson("/api/workspace/folder", { path, rel_path: relPath }),
+  moveWorkspaceEntry: (
+    path: string,
+    srcPath: string,
+    dstPath: string,
+  ): Promise<{ src_path: string; dst_path: string }> =>
+    postJson("/api/workspace/move", { path, src_path: srcPath, dst_path: dstPath }),
+  deleteWorkspaceEntry: (path: string, relPath: string): Promise<void> =>
+    del(`/api/workspace/file${buildQuery({ path, rel_path: relPath })}`),
   getWorkspaceDownloadUrl: (path: string, relPath: string): string =>
     `/api/workspace/download${buildQuery({ path, rel_path: relPath })}`,
   downloadWorkspaceFile: (path: string, relPath: string): Promise<void> =>

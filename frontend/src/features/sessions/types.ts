@@ -1,4 +1,6 @@
 export type RunMode = "ask" | "plan" | "auto";
+export type WorkspaceKind = "local" | "worktree";
+export type WorktreeDeleteChoice = "keep" | "remove";
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
 export type VerificationStamp = "passed" | "failed" | "none" | "not_needed";
 export type ResumeDecision = "approve" | "deny" | "revise" | "answer" | "skip";
@@ -97,11 +99,30 @@ export interface Session {
   project_id?: string | null;
   title: string;
   workspace_path: string;
+  workspace_kind?: WorkspaceKind;
+  source_workspace_path?: string | null;
+  worktree_branch?: string | null;
+  worktree_base_commit?: string | null;
   mode: RunMode;
   status: SessionStatus;
   pending_interrupt: PendingInterrupt | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface SessionNotice {
+  kind: "workspace_busy";
+  blocking_session_id?: string;
+  workspace_path?: string;
+}
+
+export interface PendingWorktreeDelete {
+  sessionId: string;
+  sessionTitle: string;
+  branch: string;
+  worktreePath: string;
+  changedFiles: number;
+  ahead: number;
 }
 
 export interface SessionDetail {
@@ -150,4 +171,10 @@ export interface StreamingAssistantDraft {
   startedAtMs?: number;
   textSplitAfterIndices?: number[];
   hasTrailingAssistantText?: boolean;
+}
+
+export interface SessionStreamEntry {
+  streamingAssistant: StreamingAssistantDraft;
+  localMessages: ChatMessage[];
+  startedAtMs: number;
 }

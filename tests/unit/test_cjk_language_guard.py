@@ -9,7 +9,9 @@ import pytest
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from backend.app.domains.agent.cjk_guard import (
+from backend.app.domains.agent.middleware.language_guard import LanguageGuardMiddleware
+from backend.app.domains.agent.run_context import RunCatalog, RunContext
+from backend.app.domains.agent.sandbox.cjk_guard import (
     CjkAllowance,
     CjkStreamSanitizer,
     detect_broken_grep_pattern,
@@ -17,9 +19,7 @@ from backend.app.domains.agent.cjk_guard import (
     extract_cjk_han_chars,
     is_cjk_han_char,
 )
-from backend.app.domains.agent.middleware.language_guard import LanguageGuardMiddleware
-from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 
 
 def _make_catalog(tmp_path: Path, *, allowance: CjkAllowance | None = None) -> RunCatalog:

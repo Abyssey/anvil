@@ -8,101 +8,138 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Literal
 
-from backend.app.domains.agent.harness import DeepAgentHarness
-from backend.app.domains.agent.stream_events import HarnessEvent
+from backend.app.domains.agent import DeepAgentHarness, HarnessEvent
 from backend.app.domains.sessions import entities as e
-from backend.app.domains.sessions.repository import SessionRepository
+from backend.app.domains.sessions.repository import SessionRepository, append_session_message
 
 logger = logging.getLogger(__name__)
-_STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
-_SKIP_TXT = "(건너뜀 — 추천안으로 진행)"
-_Stamp = Literal["passed", "failed", "none", "not_needed"]
+_VERIFICATION_STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
+_SKIP_ANSWER_TEXT = "(건너뜀 — 추천안으로 진행)"
+VerificationStamp = Literal["passed", "failed", "none", "not_needed"]
 
 
-def _uid() -> str:
-    return uuid.uuid4().hex[:12]
+@dataclass(frozen=True)
+class TurnFlushSnapshot:
+    """Turn-level metadata attached when persisting a flushed assistant message."""
+
+    checkpoint_id: str | None = None
+    changed_files: list[str] = field(default_factory=list)
+    verification_stamp: VerificationStamp | None = None
+    trace: e.TurnTrace | None = None
 
 
-def _ans_text(ans: e.QuestionAnswer | None) -> str:
-    if ans is None or ans.skipped:
-        return _SKIP_TXT
-    return (ans.custom_text or "").strip() or (ans.selected_option or "").strip() or _SKIP_TXT
+def _format_single_answer(answer: e.QuestionAnswer | None) -> str:
+    if answer is None or answer.skipped:
+        return _SKIP_ANSWER_TEXT
+    return (
+        (answer.custom_text or "").strip()
+        or (answer.selected_option or "").strip()
+        or _SKIP_ANSWER_TEXT
+    )
 
 
 def format_qa_answer(
-    qs: list[e.UserQuestionItem], dec: str, ans: list[e.QuestionAnswer], fb: str | None
+    questions: list[e.UserQuestionItem],
+    decision: str,
+    answers: list[e.QuestionAnswer],
+    feedback: str | None,
 ) -> str:
     """Render user_question HITL responses into a durable user chat message."""
-    if dec == "skip" and not ans and len(qs) > 1:
-        lines = (f"{i}. {q.question}" for i, q in enumerate(qs, 1))
+    if decision == "skip" and not answers and len(questions) > 1:
+        lines = (f"{index}. {question.question}" for index, question in enumerate(questions, 1))
         return "\n".join(["질문 건너뜀 (추천안으로 진행)", *lines])
-    by_q = {a.question.strip(): a for a in reversed(ans)}
+    answers_by_question = {answer.question.strip(): answer for answer in reversed(answers)}
     pairs = [
-        (q.question, _ans_text(ans[i] if i < len(ans) else by_q.get(q.question.strip())))
-        for i, q in enumerate(qs)
-    ] or [(a.question, _ans_text(a)) for a in ans]
-    txt = (
-        f"Q. {pairs[0][0]}\nA. {pairs[0][1]}" if len(pairs) == 1
-        else "\n".join(f"{i}. Q. {q}\n   A. {a}" for i, (q, a) in enumerate(pairs, 1))
+        (
+            question.question,
+            _format_single_answer(
+                answers[index]
+                if index < len(answers)
+                else answers_by_question.get(question.question.strip())
+            ),
+        )
+        for index, question in enumerate(questions)
+    ] or [(answer.question, _format_single_answer(answer)) for answer in answers]
+    rendered = (
+        f"Q. {pairs[0][0]}\nA. {pairs[0][1]}"
+        if len(pairs) == 1
+        else "\n".join(f"{index}. Q. {q}\n   A. {a}" for index, (q, a) in enumerate(pairs, 1))
     )
-    return f"{txt}\n\n추가 메모: {fb.strip()}" if fb and fb.strip() else txt
+    if feedback and feedback.strip():
+        return f"{rendered}\n\n추가 메모: {feedback.strip()}"
+    return rendered
 
 
-def _parse_stamp(raw: object) -> _Stamp | None:
-    return raw if isinstance(raw, str) and raw in _STAMPS else None  # type: ignore[return-value]
+def _parse_stamp(raw_value: object) -> VerificationStamp | None:
+    if isinstance(raw_value, str) and raw_value in _VERIFICATION_STAMPS:
+        return raw_value  # type: ignore[return-value]
+    return None
 
 
-def _str_list(raw: object) -> list[str]:
-    return [str(p) for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+def _extract_string_list(raw_value: object) -> list[str]:
+    if not isinstance(raw_value, list):
+        return []
+    return [str(path) for path in raw_value if isinstance(path, str)]
 
 
-def _build_trace(
-    raw: object, steps: list[e.ModelStepMetric], start: float
+def _build_turn_trace(
+    raw_trace: object, steps: list[e.ModelStepMetric], started_at: float
 ) -> e.TurnTrace | None:
-    if isinstance(raw, dict):
+    if isinstance(raw_trace, dict):
         with contextlib.suppress(ValueError):
-            return e.TurnTrace.model_validate(raw)
+            return e.TurnTrace.model_validate(raw_trace)
         return None
     if not steps:
         return None
-    dur = max(0, round((time.perf_counter() - start) * 1000))
+    duration_ms = max(0, round((time.perf_counter() - started_at) * 1000))
     return e.TurnTrace(
-        duration_ms=dur, input_tokens=sum(s.input_tokens for s in steps),
-        output_tokens=sum(s.output_tokens for s in steps), steps=list(steps),
+        duration_ms=duration_ms,
+        input_tokens=sum(step.input_tokens for step in steps),
+        output_tokens=sum(step.output_tokens for step in steps),
+        steps=list(steps),
     )
 
 
-def _apply_tool_ev(
-    ev: str, d: dict[str, object], t_map: dict[str, e.ToolCallRecord], t_start: dict[str, float]
+def _record_tool_event(
+    event_name: str,
+    payload: dict[str, object],
+    tool_records: dict[str, e.ToolCallRecord],
+    tool_started_at: dict[str, float],
 ) -> None:
-    if ev == "tool_start":
-        tid, rp = str(d.get("id") or uuid.uuid4().hex[:8]), d.get("parent_id")
-        t_start[tid] = time.perf_counter()
-        t_map[tid] = e.ToolCallRecord(
-            id=tid, name=str(d.get("name") or ""),
-            args=dict(a) if isinstance(a := d.get("args"), dict) else {},
-            subagent=s if isinstance(s := d.get("subagent"), str) else None,
-            parent_id=rp if isinstance(rp, str) and rp else None,
+    if event_name == "tool_start":
+        tool_id = str(payload.get("id") or uuid.uuid4().hex[:8])
+        raw_parent = payload.get("parent_id")
+        tool_started_at[tool_id] = time.perf_counter()
+        tool_records[tool_id] = e.ToolCallRecord(
+            id=tool_id,
+            name=str(payload.get("name") or ""),
+            args=dict(raw_args) if isinstance(raw_args := payload.get("args"), dict) else {},
+            subagent=sub if isinstance(sub := payload.get("subagent"), str) else None,
+            parent_id=raw_parent if isinstance(raw_parent, str) and raw_parent else None,
         )
         return
-    tid = str(d.get("id") or "")
-    t0 = t_start.get(tid)
-    dur = max(0, round((time.perf_counter() - t0) * 1000)) if t0 is not None else None
-    if dur is not None:
-        d["duration_ms"] = dur
-    if tc := t_map.get(tid):
-        if tc.parent_id and "parent_id" not in d:
-            d["parent_id"] = tc.parent_id
-        upd = {
-            "output": str(d.get("output") or ""),
-            "status": str(d.get("status") or "success"), "duration_ms": dur,
+    tool_id = str(payload.get("id") or "")
+    started = tool_started_at.get(tool_id)
+    duration_ms = (
+        max(0, round((time.perf_counter() - started) * 1000)) if started is not None else None
+    )
+    if duration_ms is not None:
+        payload["duration_ms"] = duration_ms
+    if existing := tool_records.get(tool_id):
+        if existing.parent_id and "parent_id" not in payload:
+            payload["parent_id"] = existing.parent_id
+        updates = {
+            "output": str(payload.get("output") or ""),
+            "status": str(payload.get("status") or "success"),
+            "duration_ms": duration_ms,
         }
-        t_map[tid] = tc.model_copy(update=upd)
+        tool_records[tool_id] = existing.model_copy(update=updates)
 
 
-async def _close_raw(raw_stream: object) -> None:
+async def _close_raw_stream(raw_stream: object) -> None:
     if callable(aclose := getattr(raw_stream, "aclose", None)):
         try:
             await aclose()
@@ -124,129 +161,185 @@ class SessionStreamOrchestrator:
         self._harness = harness
         self._sync_walkthrough = sync_walkthrough
 
-    async def _append_msg(
-        self, sid: str, role: Literal["user", "assistant"], txt: str, **kw: object
-    ) -> e.ChatMessage:
-        m = e.ChatMessage(id=_uid(), session_id=sid, role=role, content=txt, **kw)  # type: ignore[arg-type]
-        return await self._repo.append_message(m)
-
     async def run_stream(
         self, session: e.Session, raw_stream: AsyncIterator[HarnessEvent], model: str = ""
     ) -> AsyncIterator[e.StreamEvent]:
         """Translate HarnessEvents into StreamEvents and shield final persistence cleanup."""
-        thk_p, tok_p, steps = [], [], []
-        t_map: dict[str, e.ToolCallRecord] = {}
-        t_start: dict[str, float] = {}
-        p_int: e.PendingInterrupt | None = None
-        t_cid, t_stamp, t_trace = None, None, None
-        t_changed: list[str] = []
-        had_err = cancelled = False
-        start = time.perf_counter()
+        thinking_chunks: list[str] = []
+        token_chunks: list[str] = []
+        model_steps: list[e.ModelStepMetric] = []
+        tool_records: dict[str, e.ToolCallRecord] = {}
+        tool_started_at: dict[str, float] = {}
+        pending_interrupt: e.PendingInterrupt | None = None
+        turn_checkpoint_id: str | None = None
+        turn_stamp: VerificationStamp | None = None
+        turn_trace: e.TurnTrace | None = None
+        turn_changed_files: list[str] = []
+        had_error = False
+        was_cancelled = False
+        started_at = time.perf_counter()
         logger.info("sse.start", extra={"event": "sse.start", "model": model})
 
-        def _ms() -> float:
-            return round((time.perf_counter() - start) * 1000, 2)
+        def _elapsed_ms() -> float:
+            return round((time.perf_counter() - started_at) * 1000, 2)
 
-        async def _flush(
-            term: str, cid: str | None, cf: list[str],
-            st: _Stamp | None, tr: e.TurnTrace | None, *, on_tr: bool = False,
+        async def _flush_assistant_turn(
+            terminal_status: str,
+            snapshot: TurnFlushSnapshot,
+            *,
+            include_trace_only: bool = False,
         ) -> e.ChatMessage | None:
-            txt, thk = "".join(tok_p).strip(), "".join(thk_p).strip()
-            tools = [
-                tc.model_copy(update={"status": term}) if tc.status == "running" else tc
-                for tc in t_map.values()
+            content_text = "".join(token_chunks).strip()
+            thinking_text = "".join(thinking_chunks).strip()
+            finalized_tools = [
+                record.model_copy(update={"status": terminal_status})
+                if record.status == "running"
+                else record
+                for record in tool_records.values()
             ]
-            if txt or thk or tools or cid is not None or (on_tr and tr is not None):
-                return await self._append_msg(
-                    session.id, "assistant", txt, thinking=thk, tool_calls=tools,
-                    checkpoint_id=cid, changed_files=list(cf), verification_stamp=st, trace=tr,
-                )
-            return None
+            has_content = bool(
+                content_text
+                or thinking_text
+                or finalized_tools
+                or snapshot.checkpoint_id is not None
+                or (include_trace_only and snapshot.trace is not None)
+            )
+            if not has_content:
+                return None
+            return await append_session_message(
+                self._repo,
+                session.id,
+                "assistant",
+                content_text,
+                thinking=thinking_text,
+                tool_calls=finalized_tools,
+                checkpoint_id=snapshot.checkpoint_id,
+                changed_files=list(snapshot.changed_files),
+                verification_stamp=snapshot.verification_stamp,
+                trace=snapshot.trace,
+            )
 
         try:
-            async for h_ev in raw_stream:
-                d, ev = dict(h_ev.data), h_ev.event
-                if ev in ("thinking", "token"):
-                    (thk_p if ev == "thinking" else tok_p).append(str(d.get("text") or ""))
-                elif ev == "model_step":
+            async for harness_event in raw_stream:
+                payload, event_name = dict(harness_event.data), harness_event.event
+                if event_name in ("thinking", "token"):
+                    target_buffer = thinking_chunks if event_name == "thinking" else token_chunks
+                    target_buffer.append(str(payload.get("text") or ""))
+                elif event_name == "model_step":
                     with contextlib.suppress(ValueError):
-                        steps.append(e.ModelStepMetric.model_validate(d))
-                elif ev in ("tool_start", "tool_end"):
-                    _apply_tool_ev(ev, d, t_map, t_start)
-                elif ev == "interrupt":
-                    p_int = e.PendingInterrupt.model_validate(d)
+                        model_steps.append(e.ModelStepMetric.model_validate(payload))
+                elif event_name in ("tool_start", "tool_end"):
+                    _record_tool_event(event_name, payload, tool_records, tool_started_at)
+                elif event_name == "interrupt":
+                    pending_interrupt = e.PendingInterrupt.model_validate(payload)
                     logger.info(
-                        "sse.interrupt", extra={"event": "sse.interrupt", "kind": p_int.kind}
+                        "sse.interrupt",
+                        extra={"event": "sse.interrupt", "kind": pending_interrupt.kind},
                     )
-                elif ev == "steer_applied":
-                    scid = c if isinstance(c := d.get("segment_checkpoint_id"), str) and c else None
-                    pre = await _flush(
-                        "success", scid, _str_list(d.get("segment_changed_files")),
-                        _parse_stamp(d.get("segment_verification_stamp")),
-                        _build_trace(d.get("segment_trace"), steps, start), on_tr=True,
+                elif event_name == "steer_applied":
+                    raw_seg_cid = payload.get("segment_checkpoint_id")
+                    seg_cid = raw_seg_cid if isinstance(raw_seg_cid, str) and raw_seg_cid else None
+                    seg_trace = _build_turn_trace(
+                        payload.get("segment_trace"), model_steps, started_at
                     )
-                    for col in (thk_p, tok_p, t_map, t_start, steps):
-                        col.clear()
-                    rm = d.get("messages")
-                    um = [
-                        (await self._append_msg(session.id, "user", tv)).model_dump(mode="json")
-                        for it in (rm if isinstance(rm, list) else ())
-                        if isinstance(it, dict) and (tv := str(it.get("content") or "").strip())
+                    segment_snapshot = TurnFlushSnapshot(
+                        checkpoint_id=seg_cid,
+                        changed_files=_extract_string_list(payload.get("segment_changed_files")),
+                        verification_stamp=_parse_stamp(payload.get("segment_verification_stamp")),
+                        trace=seg_trace,
+                    )
+                    flushed_msg = await _flush_assistant_turn(
+                        "success", segment_snapshot, include_trace_only=True
+                    )
+                    for collection in (
+                        thinking_chunks, token_chunks, tool_records, tool_started_at, model_steps
+                    ):
+                        collection.clear()
+                    raw_messages = payload.get("messages")
+                    user_messages = [
+                        (
+                            await append_session_message(self._repo, session.id, "user", text_val)
+                        ).model_dump(mode="json")
+                        for entry in (raw_messages if isinstance(raw_messages, list) else ())
+                        if isinstance(entry, dict)
+                        and (text_val := str(entry.get("content") or "").strip())
                     ]
-                    flushed = pre.model_dump(mode="json") if pre else None
-                    d = {"flushed_assistant": flushed, "user_messages": um}
-                elif ev == "turn_meta":
-                    t_cid = c if isinstance(c := d.get("checkpoint_id"), str) and c else t_cid
-                    if isinstance(cf := d.get("changed_files"), list):
-                        t_changed = _str_list(cf)
-                    t_stamp = _parse_stamp(d.get("verification_stamp")) or t_stamp
-                    if isinstance(tr := d.get("trace"), dict):
-                        t_trace = _build_trace(tr, [], start)
-                elif ev == "diff_changed":
+                    flushed_payload = flushed_msg.model_dump(mode="json") if flushed_msg else None
+                    payload = {"flushed_assistant": flushed_payload, "user_messages": user_messages}
+                elif event_name == "turn_meta":
+                    raw_cid = payload.get("checkpoint_id")
+                    if isinstance(raw_cid, str) and raw_cid:
+                        turn_checkpoint_id = raw_cid
+                    if isinstance(raw_changed := payload.get("changed_files"), list):
+                        turn_changed_files = _extract_string_list(raw_changed)
+                    turn_stamp = _parse_stamp(payload.get("verification_stamp")) or turn_stamp
+                    if isinstance(raw_tr := payload.get("trace"), dict):
+                        turn_trace = _build_turn_trace(raw_tr, [], started_at)
+                elif event_name == "diff_changed":
                     await self._sync_walkthrough(session.id, session.workspace_path)
-                elif ev == "error":
-                    had_err = True
-                    code = str(d.get("code") or "AGENT_ERROR")
-                    logger.warning("sse.error", extra={"event": "sse.error", "error_code": code})
-                yield e.StreamEvent(event=ev, data=d)
+                elif event_name == "error":
+                    had_error = True
+                    error_code = str(payload.get("code") or "AGENT_ERROR")
+                    logger.warning(
+                        "sse.error", extra={"event": "sse.error", "error_code": error_code}
+                    )
+                yield e.StreamEvent(event=event_name, data=payload)
         except (asyncio.CancelledError, GeneratorExit):
-            cancelled = True
+            was_cancelled = True
             logger.info("sse.cancelled", extra={
-                "event": "sse.cancelled", "tool_count": len(t_map), "duration_ms": _ms(),
+                "event": "sse.cancelled",
+                "tool_count": len(tool_records),
+                "duration_ms": _elapsed_ms(),
             })
             raise
         except Exception:
-            had_err = True
+            had_error = True
             logger.error("sse.error", exc_info=True, extra={
-                "event": "sse.error", "tool_count": len(t_map), "duration_ms": _ms(),
+                "event": "sse.error",
+                "tool_count": len(tool_records),
+                "duration_ms": _elapsed_ms(),
             })
             raise
         finally:
-            async def _cleanup() -> e.SessionStatus:
-                await _close_raw(raw_stream)
-                cid, changed = t_cid, t_changed
-                if cid is None:
-                    rec_cid, rec_cf = await self._harness.finalize_pending_capture(session.id)
-                    if rec_cid is not None:
-                        cid, changed = rec_cid, rec_cf
-                term = "cancelled" if cancelled else ("error" if had_err else "success")
-                trace = t_trace or _build_trace(None, steps, start)
-                await _flush(term, cid, changed, t_stamp, trace)
-                for u in self._harness.pop_unconsumed_steers(session.id) or ():
-                    if txt := str(getattr(u, "raw_content", "") or "").strip():
-                        await self._append_msg(session.id, "user", txt)
-                nst = (
-                    e.SessionStatus.IDLE if cancelled
-                    else e.SessionStatus.AWAITING_APPROVAL if p_int
-                    else e.SessionStatus.ERROR if had_err else e.SessionStatus.IDLE
+            async def _finalize_stream() -> e.SessionStatus:
+                await _close_raw_stream(raw_stream)
+                checkpoint_id, changed_files = turn_checkpoint_id, turn_changed_files
+                if checkpoint_id is None:
+                    recovered_cid, recovered_files = await self._harness.finalize_pending_capture(
+                        session.id
+                    )
+                    if recovered_cid is not None:
+                        checkpoint_id, changed_files = recovered_cid, recovered_files
+                terminal_status = (
+                    "cancelled" if was_cancelled else ("error" if had_error else "success")
+                )
+                final_snapshot = TurnFlushSnapshot(
+                    checkpoint_id=checkpoint_id,
+                    changed_files=changed_files,
+                    verification_stamp=turn_stamp,
+                    trace=turn_trace or _build_turn_trace(None, model_steps, started_at),
+                )
+                await _flush_assistant_turn(terminal_status, final_snapshot)
+                for unconsumed in self._harness.pop_unconsumed_steers(session.id) or ():
+                    if text_val := str(getattr(unconsumed, "raw_content", "") or "").strip():
+                        await append_session_message(self._repo, session.id, "user", text_val)
+                next_status = (
+                    e.SessionStatus.IDLE if was_cancelled
+                    else e.SessionStatus.AWAITING_APPROVAL if pending_interrupt
+                    else e.SessionStatus.ERROR if had_error
+                    else e.SessionStatus.IDLE
                 )
                 await self._repo.patch_session(
-                    session.id, status=nst, pending_interrupt=None if cancelled else p_int
+                    session.id,
+                    status=next_status,
+                    pending_interrupt=None if was_cancelled else pending_interrupt,
                 )
-                return nst
+                return next_status
 
-            st = await asyncio.shield(_cleanup())
+            final_status = await asyncio.shield(_finalize_stream())
             logger.info("sse.complete", extra={
-                "event": "sse.complete", "status": st.value,
-                "tool_count": len(t_map), "duration_ms": _ms(),
+                "event": "sse.complete",
+                "status": final_status.value,
+                "tool_count": len(tool_records),
+                "duration_ms": _elapsed_ms(),
             })

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -16,6 +17,7 @@ from langgraph.runtime import Runtime
 
 from backend.app.domains.agent import run_context as rc
 from backend.app.domains.agent.run_context import RunContext
+from backend.app.domains.agent.sandbox.repo_map import build_compact_repo_map
 from backend.app.shared.config import APP_NAME
 
 logger = logging.getLogger(__name__)
@@ -28,8 +30,13 @@ PROJECT_MEMORY_SYSTEM_PROMPT = (
 )
 BASE_AGENT_GUIDANCE = (
     f"You are {APP_NAME}, a concise, evidence-driven coding agent.\n"
-    "- Inspect relevant files first; cite exact paths/symbols; use `ask_user` (`recommended=true` "
-    "first, no 'Other' option); `grep` uses literal matching (`rg -F`), NOT regexes.\n"
+    "- Virtual root `/` maps directly to the Active Workspace Path. Save ALL user-requested "
+    "files, scripts, notes, and project docs inside `/` (never under `/artifacts/`).\n"
+    "- `/artifacts/` is strictly an app-internal session store reserved ONLY for "
+    "`/artifacts/implementation_plan.md`, `/artifacts/task.md`, and `/artifacts/walkthrough.md`.\n"
+    "- Inspect relevant files first; cite exact paths under the Active Workspace Path and symbol "
+    "names in replies; use `ask_user` (`recommended=true` first, no 'Other' option); `grep` uses "
+    "literal matching (`rg -F`), NOT regexes.\n"
     "- Keep `<think>`, code, paths, and commands in English/verbatim; write ALL user-facing "
     "replies and `/artifacts/` docs in Korean (한국어) by default. NEVER output Chinese characters "
     "(CJK Han) unless quoting repository content or requested."
@@ -49,29 +56,38 @@ MODE_PROMPTS: dict[str, str] = {
         "- Before plan approval: workspace/memory edits, deletions, todos, and shell execution are "
         "locked; inspect via read-only tools/`explorer`, clarify via `ask_user`, and write ONLY "
         "`/artifacts/implementation_plan.md`.\n"
-        "- After user clicks Proceed: track `write_todos`, edit workspace files, verify per "
-        "`/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and write "
-        "`/artifacts/walkthrough.md`."
+        "- After user clicks Proceed: track `write_todos`, edit workspace files under `/`, verify "
+        "per `/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and update "
+        "`/artifacts/walkthrough.md` (on follow-up turns, read `/artifacts/walkthrough.md` first "
+        "and append a new turn section rather than erasing prior turn summaries)."
     ),
     "auto": (
         "## Auto mode (Autonomous Execution)\n"
-        "- Inspect, track `write_todos`, edit workspace files, verify per "
-        "`/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and write "
-        "`/artifacts/walkthrough.md` without upfront plan-review pause (destructive commands and "
-        "governance files still require user approval)."
+        "- Inspect, track `write_todos`, edit workspace files under `/`, verify per "
+        "`/skills/verify/SKILL.md` (max 3 strikes), run `reviewer`, and update "
+        "`/artifacts/walkthrough.md` (on follow-up turns, read `/artifacts/walkthrough.md` first "
+        "and append a new turn section rather than erasing prior turn summaries) without upfront "
+        "plan-review pause (destructive commands and governance files still require user approval)."
     ),
 }
 
 
 def build_assembled_system_prompt(
-    mode: str, workspace_path: str | Path, session_id: str = "<active-session>"
+    mode: str, workspace_path: str | Path, session_id: str = "<active-session>",
+    *, repo_map: str = "",
 ) -> str:
     norm = mode if mode in MODE_PROMPTS else "ask"
     hdr = (
-        f"## Active Workspace\n- Workspace Path: `{workspace_path}`\n"
+        f"## Active Workspace\n"
+        f"- Workspace Path: `{workspace_path}` (virtual root `/` — save ALL project files here)\n"
+        f"- Internal Session Artifacts: `/artifacts/` (strictly `implementation_plan.md`, "
+        f"`task.md`, `walkthrough.md` ONLY)\n"
         f"- Session ID: `{session_id}`\n- Mode: `{norm}`"
     )
-    return "\n\n".join((BASE_AGENT_GUIDANCE, MODE_PROMPTS[norm], hdr))
+    parts = [BASE_AGENT_GUIDANCE, MODE_PROMPTS[norm], hdr]
+    if repo_map.strip():
+        parts.append(repo_map.strip())
+    return "\n\n".join(parts)
 
 def _sys_text(msg: SystemMessage | None) -> str:
     if msg is None or not msg.content:
@@ -128,8 +144,17 @@ class RunPromptMiddleware(AgentMiddleware):
         cat = RunContext.current_or_none()
         mode = cat.mode if cat is not None else self._mode
         approved = bool((request.state or {}).get("plan_approved"))
+        repo_map = (
+            await asyncio.to_thread(build_compact_repo_map, cat.workspace_path)
+            if cat is not None
+            else ""
+        )
         tail = (
-            [build_assembled_system_prompt(mode, cat.workspace_path, cat.session_id)]
+            [
+                build_assembled_system_prompt(
+                    mode, cat.workspace_path, cat.session_id, repo_map=repo_map
+                )
+            ]
             if cat is not None
             else [BASE_AGENT_GUIDANCE, MODE_PROMPTS.get(mode, MODE_PROMPTS["ask"])]
         )

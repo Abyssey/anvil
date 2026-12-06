@@ -16,6 +16,8 @@ from backend.app.shared.llm_credentials import LLMCredentials
 logger = logging.getLogger(__name__)
 _THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"
 _HINTS = ("unsupported", "not supported", "unrecognized", "extra inputs", "invalid", "unknown")
+_HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=60.0)
+_HTTP_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
 
 
 def _extract_reasoning(obj: object) -> str | None:
@@ -108,12 +110,27 @@ class ReasoningChatOpenAI(ChatOpenAI):
                 changed = True
         return changed
 
+    def _param_snapshot(self) -> tuple[bool, bool, bool, bool]:
+        has_eb = isinstance(self.extra_body, Mapping) and "enable_thinking" in self.extra_body
+        return (
+            has_eb, self.temperature is not None, self.top_p is not None, self.stream_usage is True
+        )
+
+    def _should_retry_fallback(
+        self, exc: BaseException, before: tuple[bool, bool, bool, bool]
+    ) -> bool:
+        if self._disable_rejected_params(exc):
+            return True
+        now = self._param_snapshot()
+        return any(prev and not cur for prev, cur in zip(before, now, strict=True))
+
     async def _agenerate(self, *args: Any, **kwargs: Any) -> ChatResult:
         for attempt in range(5):
+            snap = self._param_snapshot()
             try:
                 return await super()._agenerate(*args, **kwargs)
             except openai.BadRequestError as exc:
-                if attempt == 4 or not self._disable_rejected_params(exc):
+                if attempt == 4 or not self._should_retry_fallback(exc, snap):
                     raise
         raise AssertionError("unreachable")
 
@@ -121,6 +138,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         self, *args: Any, stream_usage: bool | None = None, **kwargs: Any
     ) -> AsyncIterator[ChatGenerationChunk]:
         for attempt in range(5):
+            snap = self._param_snapshot()
             emitted, eff = False, (False if self.stream_usage is False else stream_usage)
             splitter, saw_native, last = _ThinkStreamSplitter(), False, None
             try:
@@ -136,7 +154,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
                     yield _chunk_from_segments(last, tail, clone=False)
                 return
             except openai.BadRequestError as exc:
-                if attempt == 4 or emitted or not self._disable_rejected_params(exc):
+                if attempt == 4 or emitted or not self._should_retry_fallback(exc, snap):
                     raise
 
     def _convert_chunk_to_generation_chunk(
@@ -179,12 +197,16 @@ class ModelFactory:
         self._async_client: httpx.AsyncClient | None = None
     def _get_sync_client(self) -> httpx.Client:
         if (c := getattr(self, "_sync_client", None)) is None or c.is_closed:
-            c = self._sync_client = httpx.Client(trust_env=False, timeout=120.0)
+            c = self._sync_client = httpx.Client(
+                trust_env=False, timeout=_HTTP_TIMEOUT, limits=_HTTP_LIMITS
+            )
         return c
     def _get_async_client(self) -> httpx.AsyncClient:
         if (c := getattr(self, "_async_client", None)) is None or c.is_closed:
             tr = getattr(self, "_http_transport", None)
-            c = self._async_client = httpx.AsyncClient(transport=tr, trust_env=False, timeout=120.0)
+            c = self._async_client = httpx.AsyncClient(
+                transport=tr, trust_env=False, timeout=_HTTP_TIMEOUT, limits=_HTTP_LIMITS
+            )
         return c
     async def aclose(self) -> None:
         if (ac := getattr(self, "_async_client", None)) is not None and not ac.is_closed:
@@ -192,8 +214,13 @@ class ModelFactory:
         if (sc := getattr(self, "_sync_client", None)) is not None and not sc.is_closed:
             sc.close()
 
-    def build(self, creds: LLMCredentials) -> BaseChatModel:
-        eb = {"enable_thinking": True} if creds.enable_thinking else None
+    def build(self, creds: LLMCredentials, *, disable_thinking: bool = False) -> BaseChatModel:
+        eb: dict[str, Any] | None = None
+        if disable_thinking:
+            if creds.enable_thinking:
+                eb = {"enable_thinking": False}
+        elif creds.enable_thinking:
+            eb = {"enable_thinking": True}
         return ReasoningChatOpenAI(
             model=creds.model, base_url=creds.base_url, api_key=creds.api_key,  # type: ignore[arg-type]
             temperature=0.2, top_p=0.85, max_retries=0, streaming=True, stream_usage=True,

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 
 import aiosqlite
 
@@ -16,7 +17,8 @@ from backend.app.shared.sqlite import SQLiteDatabase
 
 _STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
 _SESS_COLS = (
-    "(id,project_id,title,workspace_path,mode,status,pending_interrupt_json,created_at,updated_at)"
+    "(id,project_id,title,workspace_path,workspace_kind,source_workspace_path,"
+    "worktree_branch,worktree_base_commit,mode,status,pending_interrupt_json,created_at,updated_at)"
 )
 _MSG_COLS = "(id,session_id,role,content,thinking,tool_calls_json,metadata_json,created_at)"
 
@@ -40,6 +42,19 @@ class SessionRepository(Protocol):
     ) -> list[e.ChatMessage]: ...
 
 
+async def append_session_message(
+    repo: SessionRepository,
+    session_id: str,
+    role: Literal["user", "assistant"],
+    content: str,
+    **fields: object,
+) -> e.ChatMessage:
+    message = e.ChatMessage(
+        id=uuid.uuid4().hex[:12], session_id=session_id, role=role, content=content, **fields  # type: ignore[arg-type]
+    )
+    return await repo.append_message(message)
+
+
 class SQLiteSessionRepository:
     """Concrete SQLite repository for sessions and conversation messages."""
 
@@ -47,37 +62,43 @@ class SQLiteSessionRepository:
         self._db = db
 
     @staticmethod
-    async def _ensure_session(db: aiosqlite.Connection, sid: str) -> None:
-        async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)) as cur:
+    async def _ensure_session(db: aiosqlite.Connection, session_id: str) -> None:
+        async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as cur:
             if await cur.fetchone() is None:
-                raise SessionNotFoundError(sid)
+                raise SessionNotFoundError(session_id)
 
-    async def _anchor_rowid(self, db: aiosqlite.Connection, sid: str, mid: str) -> int | None:
-        await self._ensure_session(db, sid)
-        q = "SELECT rowid FROM messages WHERE session_id=? AND id=?"
-        async with db.execute(q, (sid, mid)) as c:
-            return int(r["rowid"]) if (r := await c.fetchone()) else None
+    async def _anchor_rowid(
+        self, db: aiosqlite.Connection, session_id: str, message_id: str
+    ) -> int | None:
+        await self._ensure_session(db, session_id)
+        query = "SELECT rowid FROM messages WHERE session_id=? AND id=?"
+        async with db.execute(query, (session_id, message_id)) as cur:
+            return int(row["rowid"]) if (row := await cur.fetchone()) else None
 
     async def list_sessions(self) -> list[e.Session]:
         rows = await self._db.fetch_all("SELECT * FROM sessions ORDER BY updated_at DESC")
-        return [self._to_session(r) for r in rows]
+        return [self._to_session(row) for row in rows]
 
     async def list_sessions_for_project(self, project_id: str) -> list[e.Session]:
         rows = await self._db.fetch_all(
             "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC", (project_id,)
         )
-        return [self._to_session(r) for r in rows]
+        return [self._to_session(row) for row in rows]
 
-    async def create_session(self, s: e.Session) -> e.Session:
-        p = s.pending_interrupt.model_dump_json() if s.pending_interrupt else None
-        vals = (
-            s.id, s.project_id, s.title, s.workspace_path, s.mode.value,
-            s.status.value, p, s.created_at.isoformat(), s.updated_at.isoformat(),
+    async def create_session(self, session: e.Session) -> e.Session:
+        pending_json = (
+            session.pending_interrupt.model_dump_json() if session.pending_interrupt else None
+        )
+        values = (
+            session.id, session.project_id, session.title, session.workspace_path,
+            session.workspace_kind, session.source_workspace_path, session.worktree_branch,
+            session.worktree_base_commit, session.mode.value, session.status.value,
+            pending_json, session.created_at.isoformat(), session.updated_at.isoformat(),
         )
         await self._db.execute(
-            f"INSERT INTO sessions {_SESS_COLS} VALUES (?,?,?,?,?,?,?,?,?)", vals
+            f"INSERT INTO sessions {_SESS_COLS} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", values
         )
-        return s
+        return session
 
     async def get_session(self, session_id: str) -> e.Session:
         r = await self._db.fetch_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
@@ -110,19 +131,25 @@ class SQLiteSessionRepository:
         if await self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,)) == 0:
             raise SessionNotFoundError(session_id)
 
-    async def append_message(self, m: e.ChatMessage) -> e.ChatMessage:
-        tools = json.dumps([tc.model_dump(mode="json") for tc in m.tool_calls])
-        tr = m.trace.model_dump(mode="json") if m.trace else None
-        cp = m.compaction.model_dump(mode="json") if m.compaction else None
+    async def append_message(self, message: e.ChatMessage) -> e.ChatMessage:
+        tools = json.dumps([tc.model_dump(mode="json") for tc in message.tool_calls])
+        trace_dict = message.trace.model_dump(mode="json") if message.trace else None
+        compaction_dict = message.compaction.model_dump(mode="json") if message.compaction else None
         pairs = (
-            ("checkpoint_id", m.checkpoint_id), ("changed_files", list(m.changed_files) or None),
-            ("verification_stamp", m.verification_stamp), ("trace", tr), ("compaction", cp),
+            ("checkpoint_id", message.checkpoint_id),
+            ("changed_files", list(message.changed_files) or None),
+            ("verification_stamp", message.verification_stamp),
+            ("trace", trace_dict),
+            ("compaction", compaction_dict),
         )
         meta = json.dumps({k: v for k, v in pairs if v is not None}, ensure_ascii=False)
-        ts = m.created_at.isoformat()
-        vals = (m.id, m.session_id, m.role, m.content, m.thinking, tools, meta, ts)
-        await self._db.execute(f"INSERT INTO messages {_MSG_COLS} VALUES (?,?,?,?,?,?,?,?)", vals)
-        return m
+        timestamp = message.created_at.isoformat()
+        values = (
+            message.id, message.session_id, message.role, message.content,
+            message.thinking, tools, meta, timestamp,
+        )
+        await self._db.execute(f"INSERT INTO messages {_MSG_COLS} VALUES (?,?,?,?,?,?,?,?)", values)
+        return message
 
     async def list_messages(self, session_id: str) -> list[e.ChatMessage]:
         async with self._db.connect() as db:
@@ -188,4 +215,5 @@ class SQLiteSessionRepository:
         d = dict(row)
         raw = d.pop("pending_interrupt_json", None)
         d["pending_interrupt"] = e.PendingInterrupt.model_validate_json(raw) if raw else None
+        d["workspace_kind"] = d.get("workspace_kind") or "local"
         return e.Session.model_validate(d)

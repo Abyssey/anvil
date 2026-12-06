@@ -1,6 +1,8 @@
-"""Workspace domain entities (stdlib + pydantic + shared diff schemas)."""
+"""Workspace & project domain entities (stdlib + pydantic + shared diff schemas)."""
 
 from __future__ import annotations
+
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
@@ -13,10 +15,36 @@ __all__ = [
     "DirectoryEntry",
     "FileDiff",
     "FilePreview",
+    "Project",
+    "ProjectMemory",
     "TreeNode",
     "WorkspaceDiffResponse",
     "WorkspaceInfo",
+    "WorktreeInfo",
+    "WorktreeStatus",
 ]
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class Project(BaseModel):
+    id: str
+    name: str
+    path: str
+    is_git_repo: bool = False
+    branch: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class ProjectMemory(BaseModel):
+    project_id: str
+    content: str = ""
+    updated_at: datetime | None = None
+    has_repo_agents_md: bool = False
+    max_bytes: int = 32 * 1024
 
 
 class WorkspaceInfo(BaseModel):
@@ -61,3 +89,15 @@ class DirectoryBrowseResponse(BaseModel):
     is_git_repo: bool = False
     branch: str = ""
     directories: list[DirectoryEntry] = Field(default_factory=list)
+
+
+class WorktreeInfo(BaseModel):
+    path: str
+    branch: str
+    base_commit: str
+
+
+class WorktreeStatus(BaseModel):
+    dirty: bool = False
+    changed_files: int = 0
+    ahead: int = 0

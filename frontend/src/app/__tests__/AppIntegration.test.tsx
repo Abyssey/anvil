@@ -512,12 +512,13 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     // Switch to Project B's session while Project A is still streaming
     fireEvent.click(screen.getByText("Beta Session"));
 
-    // AbortSignal for Project A MUST be aborted immediately
+    // Background stream for Project A MUST remain active (not aborted) on session switch
     await waitFor(() => {
-      expect(streamAbortSignal?.aborted).toBe(true);
+      expect(screen.getByText("Beta clean state ready.")).toBeInTheDocument();
     });
+    expect(streamAbortSignal?.aborted).toBe(false);
 
-    // Even if Project A's stream pushes late tokens & closes after switching, Project B MUST stay clean
+    // Even if Project A's stream pushes late tokens & closes in background, Project B MUST stay isolated & clean
     await act(async () => {
       streamController?.enqueue(
         enc.encode('event: token\ndata: {"text":"ALPHALEAKEDSECRET"}\n\n'),
@@ -526,7 +527,6 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       await Promise.resolve();
     });
 
-    await screen.findByText("Beta clean state ready.");
     expect(document.body.textContent).not.toContain("ALPHASTREAMTOKEN");
     expect(document.body.textContent).not.toContain("ALPHALEAKEDSECRET");
   });

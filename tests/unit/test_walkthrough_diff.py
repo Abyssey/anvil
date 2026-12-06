@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from backend.app.domains.artifacts.walkthrough_diff import (
-    ParsedWalkthroughChunk,
-    build_default_walkthrough_plan,
-    validate_walkthrough_chunks,
-)
+from backend.app.domains.agent.artifacts.walkthrough_diff import build_default_walkthrough_plan
 from backend.app.shared.diff_parser import parse_unified_diff
 
 SAMPLE_DIFF = """diff --git a/backend/app/main.py b/backend/app/main.py
@@ -45,21 +41,9 @@ def test_parse_unified_diff_extracts_hunks_and_first_changed_line_names() -> Non
     assert app_file.hunks[0].name == "+1"
 
 
-def test_build_and_validate_walkthrough_plan() -> None:
+def test_build_walkthrough_plan_groups_chunks_from_diff() -> None:
     files = parse_unified_diff(SAMPLE_DIFF)
     plan = build_default_walkthrough_plan(files, git_head="abc123")
     assert plan.git_head == "abc123"
     assert len(plan.chunks) >= 1
-    assert validate_walkthrough_chunks(plan.chunks, files) == []
-
-    bad = [
-        ParsedWalkthroughChunk(
-            id="bad-1",
-            title="Nonexistent hunk",
-            explanation="Invalid",
-            file_hunks={"backend/app/main.py": ["+999"]},
-        )
-    ]
-    errors = validate_walkthrough_chunks(bad, files)
-    assert len(errors) == 1
-    assert "+999" in errors[0]
+    assert any("backend/app/main.py" in c.file_hunks for c in plan.chunks)

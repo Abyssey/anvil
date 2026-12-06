@@ -1,3 +1,4 @@
+import type { ToolCallRecord } from "./types";
 import {
   firstToolStr,
   formatCompactDuration,
@@ -9,12 +10,22 @@ import {
   isReadExplorationTool,
   normTool,
   truncateShort,
-} from "./toolCallGroups";
-import type { ToolCallRecord } from "./types";
+} from "./toolActivityFormat";
 
-export type ExplorationGroupStatus = "running" | "completed";
+export {
+  computeAssistantTurnDurationMs,
+  formatExplorationLiveStatus,
+  formatExplorationSummary,
+  formatToolTarget,
+  formatWorkedDuration,
+  formatWorkingDuration,
+  isGroupedActivityTool,
+  isReadExplorationTool,
+} from "./toolActivityFormat";
+
+type ExplorationGroupStatus = "running" | "completed";
 export type SubagentRole = "explorer" | "reviewer" | "general";
-export type SubagentStatus = "running" | "completed" | "error";
+type SubagentStatus = "running" | "completed" | "error";
 
 export interface ExplorationGroupBlock {
   kind: "exploration_group";
@@ -26,8 +37,17 @@ export interface ExplorationGroupBlock {
   errorCount: number;
 }
 
-export interface SingleToolBlock { kind: "single_tool"; id: string; call: ToolCallRecord }
-export interface ReviewFindingCounts { important: number; nit: number; preExisting: number }
+interface SingleToolBlock {
+  kind: "single_tool";
+  id: string;
+  call: ToolCallRecord;
+}
+
+interface ReviewFindingCounts {
+  important: number;
+  nit: number;
+  preExisting: number;
+}
 
 export interface SubagentRunItem {
   id: string;
@@ -55,27 +75,33 @@ export interface SubagentGroupBlock {
 
 export type GroupedToolBlock = ExplorationGroupBlock | SubagentGroupBlock | SingleToolBlock;
 
-export interface GroupToolCallsOptions {
+interface GroupToolCallsOptions {
   isStreaming: boolean;
   hasAssistantTextStarted: boolean;
   groupKeyPrefix?: string;
   textSplitIndices?: readonly number[];
 }
 
+const ROLE_META: Record<SubagentRole, { fallbackDesc: string; activeMsg: string }> = {
+  reviewer: {
+    fallbackDesc: "독립 코드 리뷰 수행",
+    activeMsg: "독립 컨텍스트에서 변경 코드 검토 중...",
+  },
+  explorer: {
+    fallbackDesc: "코드베이스 탐색 수행",
+    activeMsg: "독립 컨텍스트에서 코드베이스 탐색 중...",
+  },
+  general: { fallbackDesc: "위임 작업 수행", activeMsg: "독립 컨텍스트에서 작업 수행 중..." },
+};
+
 const stableCallToken = (call: ToolCallRecord, index: number): string =>
   call.id.trim() || `${normTool(call.name) || "tool"}-${index}`;
 
-export const parseReviewFindingCounts = (output: string): ReviewFindingCounts => ({
+const parseReviewFindingCounts = (output: string): ReviewFindingCounts => ({
   important: (output.match(/\[\s*important\s*\]/gi) ?? []).length,
   nit: (output.match(/\[\s*nit\s*\]/gi) ?? []).length,
   preExisting: (output.match(/\[\s*pre-existing\s*\]/gi) ?? []).length,
 });
-
-const ROLE_META: Record<SubagentRole, { fallbackDesc: string; activeMsg: string }> = {
-  reviewer: { fallbackDesc: "독립 코드 리뷰 수행", activeMsg: "독립 컨텍스트에서 변경 코드 검토 중..." },
-  explorer: { fallbackDesc: "코드베이스 탐색 수행", activeMsg: "독립 컨텍스트에서 코드베이스 탐색 중..." },
-  general: { fallbackDesc: "위임 작업 수행", activeMsg: "독립 컨텍스트에서 작업 수행 중..." },
-};
 
 function buildSubagentRunItem(
   taskCall: ToolCallRecord,
@@ -87,17 +113,20 @@ function buildSubagentRunItem(
   const subagentType = firstToolStr(taskCall.args, ["subagent_type", "agent", "type"]) ?? "subagent";
   const lowered = subagentType.trim().toLowerCase();
   const role: SubagentRole = lowered === "reviewer" ? "reviewer" : lowered === "explorer" ? "explorer" : "general";
-  const roleLabel = role === "reviewer" ? "Code Reviewer" : role === "explorer" ? "Explorer" : subagentType.trim() || "Subagent";
+  const roleLabel =
+    role === "reviewer" ? "Code Reviewer" : role === "explorer" ? "Explorer" : subagentType.trim() || "Subagent";
   const rawDesc = firstToolStr(taskCall.args, ["description", "prompt", "task"]);
   const firstLine = rawDesc?.split(/\r?\n/).map((l) => l.replace(/^#+\s*/, "").trim()).find(Boolean);
   const description = firstLine ? truncateShort(firstLine, 84) : ROLE_META[role].fallbackDesc;
 
   const isError = taskCall.status === "error" || taskCall.status === "cancelled";
-  const isRunning = options.isStreaming && (isInProgressCall(taskCall) || nestedCalls.some(isInProgressCall));
+  const isRunning =
+    options.isStreaming && (isInProgressCall(taskCall) || nestedCalls.some(isInProgressCall));
   const status: SubagentStatus = isError ? "error" : isRunning ? "running" : "completed";
-  const durationMs = typeof taskCall.duration_ms === "number" && Number.isFinite(taskCall.duration_ms) && taskCall.duration_ms >= 0
-    ? taskCall.duration_ms
-    : null;
+  const durationMs =
+    typeof taskCall.duration_ms === "number" && Number.isFinite(taskCall.duration_ms) && taskCall.duration_ms >= 0
+      ? taskCall.duration_ms
+      : null;
   const activeLabel = nestedCalls.length > 0
     ? `${formatExplorationLiveStatus(nestedCalls)} · 도구 ${nestedCalls.length}회 호출`
     : ROLE_META[role].activeMsg;
@@ -119,7 +148,10 @@ function buildSubagentRunItem(
   };
 }
 
-export function groupToolCalls(records: readonly ToolCallRecord[], options: GroupToolCallsOptions): GroupedToolBlock[] {
+export function groupToolCalls(
+  records: readonly ToolCallRecord[],
+  options: GroupToolCallsOptions,
+): GroupedToolBlock[] {
   if (records.length === 0) return [];
   const prefix = options.groupKeyPrefix?.trim() || "turn";
   const splitSet = new Set<number>(options.textSplitIndices ?? []);
@@ -147,7 +179,8 @@ export function groupToolCalls(records: readonly ToolCallRecord[], options: Grou
         const preceding = taskIndices.filter((t) => t < i);
         if (preceding.length > 0) {
           const sub = call.subagent.trim().toLowerCase();
-          const owner = [...preceding].reverse().find((t) => firstToolStr(records[t].args, ["subagent_type"])?.toLowerCase() === sub)
+          const owner =
+            [...preceding].reverse().find((t) => firstToolStr(records[t].args, ["subagent_type"])?.toLowerCase() === sub)
             ?? preceding[preceding.length - 1];
           childrenByTask.get(owner)?.push(call);
           consumed.add(i);
@@ -171,7 +204,10 @@ export function groupToolCalls(records: readonly ToolCallRecord[], options: Grou
       kind: "exploration_group",
       id: `${prefix}:exploration:${idx}:${stableCallToken(calls[0], idx)}`,
       calls,
-      status: trailing && options.isStreaming && !options.hasAssistantTextStarted && calls.some(isInProgressCall) ? "running" : "completed",
+      status:
+        trailing && options.isStreaming && !options.hasAssistantTextStarted && calls.some(isInProgressCall)
+          ? "running"
+          : "completed",
       activeLabel: formatExplorationLiveStatus(calls),
       summaryLabel: formatExplorationSummary(calls),
       errorCount: calls.filter(isErroredCall).length,

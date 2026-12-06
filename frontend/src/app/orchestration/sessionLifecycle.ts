@@ -1,14 +1,22 @@
 import { ApiError } from "@/shared/http";
 import { isLLMConfigured } from "@/shared/settings";
-import { errMsg } from "@/shared/ui";
+import { formatErrorMessage } from "@/shared/errors";
 import { useAgentStore } from "@/features/agent";
-import { artifactsApi, useArtifactsStore } from "@/features/artifacts";
-import { type Project, useProjectsStore } from "@/features/projects";
-import { mergeMessagePage, type RunMode, type Session, sessionsApi, useSessionsStore } from "@/features/sessions";
+import { artifactsApi, useArtifactsStore } from "@/features/agent";
+import { type Project, useProjectsStore } from "@/features/workspace";
+import {
+  mergeMessagePage,
+  type RunMode,
+  type Session,
+  sessionsApi,
+  useSessionsStore,
+  type WorkspaceKind,
+  type WorktreeDeleteChoice,
+} from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
-import { useWorkbenchUiStore } from "@/app/stores/workbenchUiStore";
-import { abortActiveStream } from "./streamCoordinator";
+import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
+import { abortSessionStream } from "./streamCoordinator";
 
 let loadSeq = 0;
 let loadingOlder = false;
@@ -16,21 +24,19 @@ let loadingOlder = false;
 export const sessionMatchesProject = (s: Session, p: Pick<Project, "id" | "path">): boolean =>
   s.project_id === p.id || (!s.project_id && s.workspace_path === p.path);
 
-export const sessionsMatchingProject = (list: Session[], p: Pick<Project, "id" | "path">): Session[] =>
+const sessionsMatchingProject = (list: Session[], p: Pick<Project, "id" | "path">): Session[] =>
   list.filter((s) => sessionMatchesProject(s, p));
 
 export const projectForSession = (projects: Project[], s: Session): Project | undefined =>
   projects.find((p) => (s.project_id ? p.id === s.project_id : p.path === s.workspace_path));
 
 export function resetActiveSessionView(): void {
-  abortActiveStream();
   loadSeq += 1;
   loadingOlder = false;
   useSessionsStore.getState().resetActiveView();
   useArtifactsStore.getState().reset();
   useWorkspaceStore.getState().setDiff(null);
   useWorkspaceStore.getState().setDiffFocus(null);
-  useSkillsStore.getState().clearPinnedSkills();
 }
 
 export function resetLifecycleCounters(): void {
@@ -50,10 +56,19 @@ export async function loadSessionDetail(sessionId: string, knownProjects?: Proje
   if (seq !== loadSeq) return;
 
   const sess = useSessionsStore.getState();
-  sess.setActiveSession(detail.session);
-  sess.setMessages(detail.messages);
+  const activeRun = sess.streamingBySession[sessionId];
+  const effectiveSession =
+    activeRun && detail.session.status !== "running"
+      ? { ...detail.session, status: "running" as const }
+      : detail.session;
+  sess.setActiveSession(effectiveSession);
+  const tailSlice = detail.messages.slice(-Math.max(1, activeRun?.localMessages.length ?? 0));
+  const pendingLocals = (activeRun?.localMessages ?? []).filter(
+    (lm) => !tailSlice.some((m) => m.role === lm.role && m.content === lm.content),
+  );
+  sess.setMessages([...detail.messages, ...pendingLocals]);
   sess.setHasMoreMessages(Boolean(detail.has_more_messages));
-  sess.setMode(detail.session.mode);
+  sess.setMode(effectiveSession.mode);
 
   useWorkspaceStore.getState().setWorkspace(detail.session.workspace_path, useWorkspaceStore.getState().workspaceInfo);
   useWorkspaceStore.getState().setWorkspaceError(null);
@@ -63,7 +78,10 @@ export async function loadSessionDetail(sessionId: string, knownProjects?: Proje
   const matched = projectForSession(projs, detail.session);
   if (matched) useProjectsStore.getState().setActiveProjectId(matched.id);
 
-  void useSkillsStore.getState().refreshInstalledSkills(detail.session.workspace_path || undefined);
+  const effectivePid = matched?.id ?? detail.session.project_id ?? undefined;
+  void useSkillsStore
+    .getState()
+    .refreshInstalledSkills(detail.session.workspace_path || undefined, effectivePid);
 
   try {
     const [info, diffData] = await Promise.all([
@@ -76,7 +94,7 @@ export async function loadSessionDetail(sessionId: string, knownProjects?: Proje
   } catch (err) {
     if (seq !== loadSeq) return;
     useWorkspaceStore.getState().setWorkspace(detail.session.workspace_path, null);
-    useWorkspaceStore.getState().setWorkspaceError(errMsg(err, "Invalid workspace"));
+    useWorkspaceStore.getState().setWorkspaceError(formatErrorMessage(err, "Invalid workspace"));
   }
 }
 
@@ -117,10 +135,64 @@ export async function selectSession(sessionId: string): Promise<void> {
   await loadSessionDetail(sessionId);
 }
 
-export async function removeSession(sessionId: string): Promise<void> {
+export async function setSessionWorkspaceMode(sessionId: string, kind: WorkspaceKind): Promise<void> {
+  const sess = useSessionsStore.getState();
+  const cur = sess.activeSession;
+  if (!cur || cur.id !== sessionId || sess.isStreaming || sess.streamingBySession[sessionId]) return;
+  if (sess.messages.length > 0 || cur.pending_interrupt) return;
+  if ((cur.workspace_kind ?? "local") === kind) return;
+  sess.setStreamError(null);
+  try {
+    const updated =
+      kind === "worktree"
+        ? await sessionsApi.enableWorktree(sessionId)
+        : await sessionsApi.disableWorktree(sessionId);
+    const latest = useSessionsStore.getState();
+    if (latest.activeSession?.id === updated.id) latest.applyActiveSession(updated);
+    else latest.upsertSession(updated);
+    useWorkspaceStore.getState().bumpTreeRevision();
+    const [info, diffData] = await Promise.all([
+      workspaceApi.validateWorkspace(updated.workspace_path),
+      workspaceApi.getWorkspaceDiff(updated.workspace_path),
+    ]);
+    if (useSessionsStore.getState().activeSession?.id === updated.id) {
+      useWorkspaceStore.getState().setWorkspace(updated.workspace_path, info);
+      useWorkspaceStore.getState().setDiff(diffData);
+    }
+  } catch (err) {
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to change workspace mode"));
+  }
+}
+
+export async function removeSession(
+  sessionId: string,
+  worktreeChoice?: WorktreeDeleteChoice,
+): Promise<void> {
   const isRemovingActive = useSessionsStore.getState().activeSession?.id === sessionId;
-  try { await sessionsApi.deleteSession(sessionId); }
-  catch (err) { useSessionsStore.getState().setStreamError(errMsg(err, "Failed to delete session")); throw err; }
+  await abortSessionStream(sessionId, { forDelete: true });
+  try {
+    await sessionsApi.deleteSession(sessionId, worktreeChoice);
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "WORKTREE_HAS_CHANGES" && !worktreeChoice) {
+      const target = useSessionsStore.getState().sessions.find((s) => s.id === sessionId);
+      const det = err.details ?? {};
+      useWorkbenchUiStore.getState().setPendingWorktreeDelete({
+        sessionId,
+        sessionTitle: target?.title ?? sessionId,
+        branch: typeof det.branch === "string" ? det.branch : (target?.worktree_branch ?? ""),
+        worktreePath:
+          typeof det.worktree_path === "string"
+            ? det.worktree_path
+            : (target?.workspace_path ?? ""),
+        changedFiles: typeof det.changed_files === "number" ? det.changed_files : 0,
+        ahead: typeof det.ahead === "number" ? det.ahead : 0,
+      });
+      return;
+    }
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to delete session"));
+    throw err;
+  }
+  useWorkbenchUiStore.getState().setPendingWorktreeDelete(null);
   if (isRemovingActive) resetActiveSessionView();
   const remaining = useSessionsStore.getState().sessions.filter((s) => s.id !== sessionId);
   useSessionsStore.getState().setSessions(remaining);
@@ -154,7 +226,7 @@ export async function setMode(nextMode: RunMode): Promise<void> {
     else useSessionsStore.getState().upsertSession(updated);
   } catch (err) {
     if (useSessionsStore.getState().activeSession?.id === cur.id) useSessionsStore.getState().setMode(cur.mode ?? prevMode);
-    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to update execution mode"));
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to update execution mode"));
   }
 }
 
@@ -172,7 +244,7 @@ export async function loadOlderMessages(): Promise<void> {
     useSessionsStore.getState().setHasMoreMessages(page.has_more);
   } catch (err) {
     if (useSessionsStore.getState().activeSession?.id === session.id) {
-      useSessionsStore.getState().setStreamError(errMsg(err, "Failed to load older messages"));
+      useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to load older messages"));
     }
   } finally {
     loadingOlder = false;
@@ -204,7 +276,7 @@ export async function revertFromMessage(messageId: string): Promise<void> {
     if (artBundle) useArtifactsStore.getState().setArtifacts(artBundle);
     if (diffData) useWorkspaceStore.getState().setDiff(diffData);
   } catch (err) {
-    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to revert turn"));
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to revert turn"));
     throw err;
   }
 }
@@ -235,7 +307,7 @@ export async function compactSession(focus?: string): Promise<void> {
     if (err instanceof ApiError && err.code === "LLM_SETTINGS_REQUIRED") {
       useWorkbenchUiStore.getState().openSettings();
     }
-    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to compact conversation"));
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to compact conversation"));
   } finally {
     useSessionsStore.getState().setIsCompacting(false);
   }

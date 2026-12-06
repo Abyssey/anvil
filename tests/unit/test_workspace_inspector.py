@@ -199,3 +199,130 @@ async def test_resolve_download_file_validates_files_and_blocks_escapes(tmp_path
         await inspector.resolve_download_file(str(ws), "../secret.txt")
     with pytest.raises(PathEscapeError):
         await inspector.resolve_download_file(str(ws), "leak.txt")
+
+
+@pytest.mark.asyncio
+async def test_workspace_file_crud_confinement_git_protection_and_lease_conflict(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "crud_repo"
+    ws.mkdir()
+    _init_git_repo(ws)
+
+    busy = False
+
+    def _check_busy(path: str) -> None:
+        if busy:
+            raise DomainError("busy", status_code=409, code="WORKSPACE_BUSY")
+
+    inspector = WorkspaceInspector(assert_workspace_writable=_check_busy)
+
+    # Create folder + create file + edit file
+    folder = await inspector.create_folder(str(ws), "docs/notes")
+    assert folder.is_dir is True
+    assert (ws / "docs" / "notes").is_dir()
+
+    created = await inspector.write_file(
+        str(ws), "docs/notes/todo.md", "# Todo\n", create_only=True
+    )
+    assert created.path == "docs/notes/todo.md"
+    assert created.content == "# Todo\n"
+
+    # Duplicate create_only fails with 409 PATH_CONFLICT; edit succeeds
+    with pytest.raises(DomainError) as exc_dup:
+        await inspector.write_file(str(ws), "docs/notes/todo.md", "dup", create_only=True)
+    assert exc_dup.value.status_code == 409
+
+    updated = await inspector.write_file(str(ws), "docs/notes/todo.md", "# Todo\n- Item 1\n")
+    assert "- Item 1" in updated.content
+
+    # Move / rename file & reject moving folder into itself
+    src_n, dst_n = await inspector.move_entry(str(ws), "docs/notes/todo.md", "docs/done.md")
+    assert (src_n, dst_n) == ("docs/notes/todo.md", "docs/done.md")
+    assert not (ws / "docs" / "notes" / "todo.md").exists()
+    assert (ws / "docs" / "done.md").read_text(encoding="utf-8") == "# Todo\n- Item 1\n"
+
+    with pytest.raises(DomainError) as exc_self:
+        await inspector.move_entry(str(ws), "docs", "docs/notes/sub")
+    assert exc_self.value.status_code == 400
+
+    # Protect .git internals and reject path escapes
+    with pytest.raises(DomainError) as exc_git:
+        await inspector.write_file(str(ws), ".git/HEAD", "ref: refs/heads/evil")
+    assert exc_git.value.status_code == 403
+
+    with pytest.raises(PathEscapeError):
+        await inspector.delete_entry(str(ws), "../outside.txt")
+
+    # Delete file and recursive folder
+    await inspector.delete_entry(str(ws), "docs/done.md")
+    assert not (ws / "docs" / "done.md").exists()
+    await inspector.delete_entry(str(ws), "docs")
+    assert not (ws / "docs").exists()
+
+    # Active agent lease raises 409 WORKSPACE_BUSY across mutating operations
+    busy = True
+    with pytest.raises(DomainError) as exc_busy:
+        await inspector.write_file(str(ws), "blocked.txt", "hi")
+    assert exc_busy.value.code == "WORKSPACE_BUSY"
+
+
+@pytest.mark.asyncio
+async def test_workspace_crud_http_routes_and_agent_lease_conflict(tmp_path: Path) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.app.main import create_app
+    from backend.app.shared.config import AppConfig
+
+    ws = tmp_path / "api_repo"
+    ws.mkdir()
+    _init_git_repo(ws)
+    cfg = AppConfig.for_data_dir(tmp_path / ".data", default_workspace_path=ws)
+    app = create_app(config=cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            f_res = await client.post(
+                "/api/workspace/folder", json={"path": str(ws), "rel_path": "docs"}
+            )
+            assert f_res.status_code == 201
+
+            w_res = await client.put(
+                "/api/workspace/file",
+                json={
+                    "path": str(ws),
+                    "rel_path": "docs/guide.md",
+                    "content": "# V1\n",
+                    "create_only": True,
+                },
+            )
+            assert w_res.status_code == 200
+            assert w_res.json()["path"] == "docs/guide.md"
+
+            m_res = await client.post(
+                "/api/workspace/move",
+                json={"path": str(ws), "src_path": "docs/guide.md", "dst_path": "docs/readme.md"},
+            )
+            assert m_res.status_code == 200
+            assert m_res.json() == {"src_path": "docs/guide.md", "dst_path": "docs/readme.md"}
+
+            # Active agent lease on workspace blocks drawer edits with 409 WORKSPACE_BUSY
+            harness = app.state.container.harness
+            assert harness.try_acquire_workspace(ws, "agent-sess-1") is None
+            try:
+                busy_res = await client.put(
+                    "/api/workspace/file",
+                    json={"path": str(ws), "rel_path": "docs/readme.md", "content": "conflict"},
+                )
+                assert busy_res.status_code == 409
+                assert busy_res.json()["error"]["code"] == "WORKSPACE_BUSY"
+            finally:
+                await harness.release_workspace("agent-sess-1")
+
+            d_res = await client.delete(
+                "/api/workspace/file",
+                params={"path": str(ws), "rel_path": "docs/readme.md"},
+            )
+            assert d_res.status_code == 204
+            assert not (ws / "docs" / "readme.md").exists()

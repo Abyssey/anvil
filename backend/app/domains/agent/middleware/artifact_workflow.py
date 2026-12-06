@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -13,10 +15,10 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from backend.app.domains.agent import run_context as rc
-from backend.app.domains.agent.cjk_guard import CjkAllowance
-from backend.app.domains.agent.shell_guard import ShellAction
-from backend.app.domains.artifacts.entities import ArtifactKind
-from backend.app.domains.artifacts.store import ArtifactStore
+from backend.app.domains.agent.artifacts.entities import ArtifactKind
+from backend.app.domains.agent.artifacts.store import ArtifactStore
+from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
+from backend.app.domains.agent.sandbox.shell_guard import ShellAction
 from backend.app.shared import fs
 
 
@@ -52,14 +54,20 @@ _VERIFY_LABELS: dict[str, str] = {
 def render_fallback_walkthrough(
     summary: str, changed_files: Sequence[str], verification_stamp: str | None
 ) -> str:
-    """Build a concise Korean walkthrough when file edits completed without an explicit write."""
+    """Build a concise timestamped Korean turn section for `walkthrough.md`."""
     clean = summary.strip() or "워크스페이스 파일 변경 및 작업이 완료되었습니다."
-    lines = ["# Walkthrough", "", "## 작업 요약", clean]
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [f"## 작업 요약 ({stamp})", clean]
     if changed_files:
-        lines.extend(["", "## 변경된 파일", *(f"- `{fp}`" for fp in changed_files)])
+        lines.extend(["", "### 변경된 파일", *(f"- `{fp}`" for fp in changed_files)])
     if verification_stamp and (lbl := _VERIFY_LABELS.get(verification_stamp)):
-        lines.extend(["", "## 검증 상태", f"- {lbl}"])
+        lines.extend(["", "### 검증 상태", f"- {lbl}"])
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _read_plan_text(cat: rc.RunCatalog) -> str | None:
+    p = cat.artifacts_dir / "implementation_plan.md"
+    return p.read_text("utf-8", errors="replace") if p.is_file() else None
 
 
 class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any]):
@@ -106,13 +114,24 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
             res = await handler(request)
             if isinstance(todos := args.get("todos"), list):
                 md = self._store.render_todos_markdown([t for t in todos if isinstance(t, Mapping)])
-                self._store.write_artifact(cat.session_id, ArtifactKind.TASK, md)
+                await asyncio.to_thread(
+                    self._store.write_artifact, cat.session_id, ArtifactKind.TASK, md
+                )
             return res
+        prev_plan_snapshot: str | None = None
         if tname in rc.WS_MUTATING_TOOLS:
             raw_fp = str(args.get("file_path") or "")
             norm = fs.normalize_virtual_path(raw_fp)
             is_art = fs.has_virtual_prefix(norm, "artifacts")
             is_mem = fs.has_virtual_prefix(norm, "memories/project")
+            if is_art and (tname == "delete" or norm not in fs.CANONICAL_ARTIFACT_PATHS):
+                return rc.tool_err(
+                    request,
+                    "Only canonical workflow artifacts (/artifacts/implementation_plan.md, "
+                    "/artifacts/task.md, /artifacts/walkthrough.md) may be updated under "
+                    "/artifacts/. Save user/project files inside the workspace root '/' "
+                    f"(Active Workspace Path: {cat.workspace_path}) instead.",
+                )
             if cat.mode == "plan" and not approved and (
                 tname == "delete" or norm != "/artifacts/implementation_plan.md"
             ):
@@ -125,6 +144,8 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                     return rc.tool_err(request, f"Modification of governance file denied: {norm}")
             if cat.checkpoint_capture is not None and cat.mode in {"plan", "auto"} and raw_fp:
                 await cat.checkpoint_capture.snapshot_before_write(raw_fp)
+            if is_art and norm == "/artifacts/implementation_plan.md" and tname != "delete":
+                prev_plan_snapshot = await asyncio.to_thread(_read_plan_text, cat)
         elif tname == "execute":
             cmd = str(args.get("command") or "")
             if cat.mode == "plan" and not approved:
@@ -139,6 +160,12 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
             ):
                 return rc.tool_err(request, f"Shell command denied by user: {cmd}")
         res = await handler(request)
+        if prev_plan_snapshot is not None:
+            new_plan_text = await asyncio.to_thread(_read_plan_text, cat)
+            if new_plan_text is not None and new_plan_text != prev_plan_snapshot:
+                await asyncio.to_thread(
+                    self._store.archive_plan_snapshot, cat.session_id, prev_plan_snapshot
+                )
         if tname in rc.ALL_MUTATING_TOOLS and cat.git_tracker is not None:
             await cat.git_tracker.refresh()
         return res
@@ -150,9 +177,13 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
         if (cat := rc.RunContext.current_or_none()) is None:
             return None
         if cat.mode == "plan" and not state.get("plan_approved", False):
-            if not (cat.artifacts_dir / "implementation_plan.md").is_file():
+            plan_path = cat.artifacts_dir / "implementation_plan.md"
+            if not await asyncio.to_thread(plan_path.is_file):
                 fb = _last_ai_text(state, cat.cjk_allowance) or "# Implementation Plan\nPending."
-                self._store.write_artifact(cat.session_id, ArtifactKind.IMPLEMENTATION_PLAN, fb)
+                await asyncio.to_thread(
+                    self._store.write_artifact,
+                    cat.session_id, ArtifactKind.IMPLEMENTATION_PLAN, fb,
+                )
             res = interrupt({
                 "kind": "plan_review", "artifact_kind": ArtifactKind.IMPLEMENTATION_PLAN.value,
                 "summary": "Review implementation_plan.md and click Proceed or request changes.",
@@ -160,6 +191,8 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
             if (dec := res.get("decision") if isinstance(res, Mapping) else None) == "deny":
                 return None
             approved = dec == "approve"
+            if dec == "revise":
+                await asyncio.to_thread(self._store.archive_plan_version, cat.session_id)
             fb = str(res.get("feedback") or "") if isinstance(res, Mapping) else ""
             msg = (
                 "Plan approved. Implement, verify, and update /artifacts/walkthrough.md "

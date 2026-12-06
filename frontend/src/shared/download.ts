@@ -22,7 +22,7 @@ export function extractFilenameFromDisposition(header: string | null): string | 
   return plain || null;
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
+function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;

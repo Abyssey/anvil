@@ -12,13 +12,16 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
-from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 
 if TYPE_CHECKING:
-    from backend.app.domains.agent.checkpoints import CheckpointCapture
-    from backend.app.domains.agent.cjk_guard import CjkAllowance
-    from backend.app.domains.agent.middleware.git_evidence import GitEvidenceTracker
+    from backend.app.domains.agent.middleware.loop_guard import LoopTracker
     from backend.app.domains.agent.middleware.verification import VerificationTracker
+    from backend.app.domains.agent.sandbox.checkpoints import CheckpointCapture
+    from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
+    from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
+    from backend.app.domains.agent.sandbox.git_evidence import GitEvidenceTracker
+    from backend.app.domains.agent.sandbox.workspace_lease import WorkspaceLeaseRegistry
 
 WS_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete"})
 ALL_MUTATING_TOOLS = WS_MUTATING_TOOLS | {"execute"}
@@ -60,13 +63,23 @@ class RunCatalog:
     project_memory_dir: Path | None = None
     secret_values: tuple[str, ...] = ()
     extra_skills_dirs: tuple[Path, ...] = ()
+    disabled_skills: frozenset[str] = frozenset()
     git_tracker: GitEvidenceTracker | None = field(default=None, compare=False)
     checkpoint_capture: CheckpointCapture | None = field(default=None, compare=False)
     verification_tracker: VerificationTracker | None = field(default=None, compare=False)
     steering_inbox: Any = field(default=None, compare=False)
     cjk_allowance: CjkAllowance | None = field(default=None, compare=False)
-    soft_step_limit: int = 450
+    loop_tracker: LoopTracker | None = field(default=None, compare=False)
+    read_tracker: FileReadTracker | None = field(default=None, compare=False)
+    lease_registry: WorkspaceLeaseRegistry | None = field(default=None, compare=False)
+    lease_wait_s: float = 30.0
+    notices: list[dict[str, object]] = field(default_factory=list, compare=False)
+    soft_step_limit: int = 300
     root_model_calls: list[int] = field(default_factory=lambda: [0], compare=False)
+
+
+def is_tool_error(result: object) -> bool:
+    return isinstance(result, ToolMessage) and getattr(result, "status", None) == "error"
 
 
 _CURRENT_RUN: ContextVar[RunCatalog | None] = ContextVar("current_run", default=None)

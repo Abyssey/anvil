@@ -12,7 +12,8 @@ import {
 } from "@astryxdesign/core";
 import { ArrowDownTrayIcon, ArrowUturnLeftIcon, TrashIcon } from "@heroicons/react/24/outline";
 import { inferCodeLanguage } from "@/shared/codeLanguage";
-import { ConfirmAlert, errMsg, smIcon } from "@/shared/ui";
+import { formatErrorMessage } from "@/shared/errors";
+import { ConfirmAlert, renderCompactIcon } from "@/shared/ui";
 import { workspaceApi } from "../api";
 import { useWorkspaceStore } from "../store";
 import type { FileDiff } from "../types";
@@ -99,7 +100,7 @@ export function DiffDrawer({
       try {
         await workspaceApi.downloadWorkspaceFile(workspacePath, relPath);
       } catch (err) {
-        setDownloadError(errMsg(err, "Failed to download file"));
+        setDownloadError(formatErrorMessage(err, "Failed to download file"));
       }
     },
     [workspacePath],
@@ -125,7 +126,7 @@ export function DiffDrawer({
                 label="Discard All"
                 size="sm"
                 variant="ghost"
-                icon={smIcon(TrashIcon)}
+                icon={renderCompactIcon(TrashIcon)}
                 isDisabled={isStreaming || isReverting}
                 onClick={() => setConfirmTarget({ scope: "all" })}
               />
@@ -167,7 +168,7 @@ export function DiffDrawer({
                       items={[
                         {
                           label: "Download",
-                          icon: smIcon(ArrowDownTrayIcon),
+                          icon: renderCompactIcon(ArrowDownTrayIcon),
                           isDisabled: file.status === "deleted",
                           onClick: () => void handleDownloadFile(file.path),
                         },
@@ -199,7 +200,7 @@ export function DiffDrawer({
                     label="Revert File"
                     size="sm"
                     variant="ghost"
-                    icon={smIcon(ArrowUturnLeftIcon)}
+                    icon={renderCompactIcon(ArrowUturnLeftIcon)}
                     isDisabled={isStreaming || isReverting}
                     onClick={() => setConfirmTarget({ scope: "file", path: activeFile.path })}
                   />

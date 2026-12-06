@@ -53,7 +53,7 @@ export function loadLLMSettings(): LLMSettings {
   }
 }
 
-export function normalizeBaseUrl(raw: string): string {
+function normalizeBaseUrl(raw: string): string {
   const url = raw.trim().replace(/\/+$/, "");
   const match = /\/(chat\/completions|models)$/i.exec(url);
   return match ? url.slice(0, -match[0].length).replace(/\/+$/, "") : url;

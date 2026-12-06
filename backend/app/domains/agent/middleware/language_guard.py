@@ -13,8 +13,8 @@ from langgraph.errors import GraphBubbleUp, NodeCancelledError
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
-from backend.app.domains.agent import cjk_guard as cg
 from backend.app.domains.agent import run_context as rc
+from backend.app.domains.agent.sandbox import cjk_guard as cg
 from backend.app.shared import fs
 from backend.app.shared.errors import PathEscapeError
 

@@ -64,8 +64,22 @@ async def update_session(session_id: str, body: _UpdateReq, svc: SessionServiceD
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_session(session_id: str, svc: SessionServiceDep) -> None:
-    await svc.delete_session(session_id)
+async def delete_session(
+    session_id: str,
+    svc: SessionServiceDep,
+    worktree: Annotated[Literal["keep", "remove"] | None, Query()] = None,
+) -> None:
+    await svc.delete_session(session_id, worktree=worktree)
+
+
+@router.post("/{session_id}/worktree")
+async def enable_session_worktree(session_id: str, svc: SessionServiceDep) -> e.Session:
+    return await svc.enable_worktree(session_id)
+
+
+@router.delete("/{session_id}/worktree")
+async def disable_session_worktree(session_id: str, svc: SessionServiceDep) -> e.Session:
+    return await svc.disable_worktree(session_id)
 
 
 @router.post("/{session_id}/revert")
@@ -92,8 +106,13 @@ async def steer_session_run(
     return await svc.steer_session(session_id, content, pinned_skills=pinned_skills)
 
 
-async def _val_start(session_id: str, _c: LLMCredentialsDep, svc: SessionServiceDep) -> None:
-    await svc.validate_stream_start(session_id)
+async def _val_start(
+    session_id: str,
+    _c: LLMCredentialsDep,
+    svc: SessionServiceDep,
+    mode: Annotated[e.RunMode | None, Body(embed=True)] = None,
+) -> None:
+    await svc.validate_stream_start(session_id, mode=mode)
 
 
 async def _val_resume(session_id: str, decision: _Decision, svc: SessionServiceDep) -> None:

@@ -127,3 +127,55 @@ def test_delete_project_blocks_protected_paths_symlinks_and_nested_projects(
         assert res_sym.status_code == 400
         assert res_sym.json()["error"]["code"] == "WORKSPACE_DELETE_FORBIDDEN"
         assert real_ws.is_dir()
+
+
+def test_delete_project_cleans_up_worktree_dirs_and_branches(tmp_path: Path) -> None:
+    default_ws = tmp_path / "default_ws"
+    _init_git_repo(default_ws)
+    repo = tmp_path / "wt_repo"
+    _init_git_repo(repo)
+
+    cfg = AppConfig.for_data_dir(tmp_path / ".data", default_workspace_path=default_ws)
+    app = create_app(config=cfg)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"path": str(repo)}).json()
+        s_clean = client.post(
+            "/api/sessions", json={"project_id": proj["id"], "mode": "auto"}
+        ).json()
+        wt_clean = client.post(f"/api/sessions/{s_clean['id']}/worktree").json()
+        wt_clean_dir = Path(wt_clean["workspace_path"])
+        assert wt_clean_dir.is_dir()
+
+        s_dirty = client.post(
+            "/api/sessions", json={"project_id": proj["id"], "mode": "auto"}
+        ).json()
+        wt_dirty = client.post(f"/api/sessions/{s_dirty['id']}/worktree").json()
+        wt_dirty_dir = Path(wt_dirty["workspace_path"])
+        (wt_dirty_dir / "unmerged.py").write_text("X = 1\n", encoding="utf-8")
+
+        res_del = client.delete(f"/api/projects/{proj['id']}?delete_workspace=true")
+        assert res_del.status_code == 204
+        assert not repo.exists()
+        assert not wt_clean_dir.exists()
+        assert not wt_dirty_dir.exists()
+
+        # Re-check clean worktree removal without deleting workspace keeps source branches clean
+        repo_keep = tmp_path / "wt_repo_keep"
+        _init_git_repo(repo_keep)
+        proj_k = client.post("/api/projects", json={"path": str(repo_keep)}).json()
+        s_k = client.post("/api/sessions", json={"project_id": proj_k["id"], "mode": "auto"}).json()
+        wt_k = client.post(f"/api/sessions/{s_k['id']}/worktree").json()
+        wt_k_dir = Path(wt_k["workspace_path"])
+        res_k = client.delete(f"/api/projects/{proj_k['id']}")
+        assert res_k.status_code == 204
+        assert repo_keep.is_dir()
+        assert not wt_k_dir.exists()
+        branches = subprocess.run(
+            ["git", "branch", "--list", "worktree-*"],
+            cwd=repo_keep,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert branches == ""

@@ -9,7 +9,7 @@ import {
   VStack,
   type ChatToolCallItem,
 } from "@astryxdesign/core";
-import { formatToolTarget, type ExplorationGroupBlock } from "../toolCallGroups";
+import { formatToolTarget, type ExplorationGroupBlock } from "../toolCallGrouping";
 import type { ToolCallRecord } from "../types";
 
 export function toChatToolCallItem(tc: ToolCallRecord, index: number): ChatToolCallItem {

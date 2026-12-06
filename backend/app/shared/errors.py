@@ -80,10 +80,6 @@ class PathEscapeError(_KeyedError):
     _fmt, _key = "Path escapes workspace boundary: {}", "path"
 
 
-class CommandBlockedError(DomainError):
-    status_code, code = 403, "COMMAND_BLOCKED"
-
-
 class InvalidInterruptResumeError(DomainError):
     status_code, code = 409, "INVALID_INTERRUPT_RESUME"
 

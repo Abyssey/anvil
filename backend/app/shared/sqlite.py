@@ -19,7 +19,9 @@ _DDL = (
     "path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, "
     "project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, "
-    "workspace_path TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, "
+    "workspace_path TEXT NOT NULL, workspace_kind TEXT NOT NULL DEFAULT 'local', "
+    "source_workspace_path TEXT, worktree_branch TEXT, worktree_base_commit TEXT, "
+    "mode TEXT NOT NULL, status TEXT NOT NULL, "
     "pending_interrupt_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, "
     "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, "
@@ -40,7 +42,12 @@ class SQLiteDatabase:
         self._busy_ms = max(1_000, busy_timeout_ms)
         self._sync = "FULL" if self._journal_mode == "DELETE" else "NORMAL"
         self._conn: aiosqlite.Connection | None = None
-        self._lock: asyncio.Lock | None = None
+        self._lock: asyncio.Lock = asyncio.Lock()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Shared asyncio lock serializing SQLite writes across the checkpointer."""
+        return self._lock
 
     async def _raw_open(self) -> aiosqlite.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,18 +60,18 @@ class SQLiteDatabase:
     async def open(self) -> None:
         """Open the persistent serialized connection if not already opened."""
         if self._conn is None:
-            self._conn, self._lock = await self._raw_open(), asyncio.Lock()
+            self._conn = await self._raw_open()
 
     async def close(self) -> None:
         """Close the persistent connection cleanly."""
         if self._conn is not None:
-            conn, self._conn, self._lock = self._conn, None, None
+            conn, self._conn = self._conn, None
             await conn.close()
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[aiosqlite.Connection]:
         """Yield an exclusive connection locked against concurrent writers."""
-        if self._conn is not None and self._lock is not None:
+        if self._conn is not None:
             async with self._lock:
                 yield self._conn
             return
@@ -109,6 +116,10 @@ class SQLiteDatabase:
                 await db.execute(ddl)
             for tbl, col, col_def in (
                 ("sessions", "project_id", "project_id TEXT"),
+                ("sessions", "workspace_kind", "workspace_kind TEXT NOT NULL DEFAULT 'local'"),
+                ("sessions", "source_workspace_path", "source_workspace_path TEXT"),
+                ("sessions", "worktree_branch", "worktree_branch TEXT"),
+                ("sessions", "worktree_base_commit", "worktree_base_commit TEXT"),
                 ("messages", "metadata_json", "metadata_json TEXT NOT NULL DEFAULT '{}'"),
             ):
                 async with db.execute(f"PRAGMA table_info({tbl})") as cur:

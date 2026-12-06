@@ -15,13 +15,19 @@ from langchain_core.tools import tool
 from langgraph.errors import GraphInterrupt
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from backend.app.domains.agent.artifacts.store import ArtifactStore
+from backend.app.domains.agent.middleware.artifact_workflow import ArtifactWorkflowMiddleware
 from backend.app.domains.agent.middleware.model_retries import ModelRetryMiddleware
 from backend.app.domains.agent.middleware.read_only_guard import ReadOnlyToolGuardMiddleware
-from backend.app.domains.agent.middleware.run_prompt import RunPromptMiddleware
+from backend.app.domains.agent.middleware.run_prompt import (
+    RunPromptMiddleware,
+    build_assembled_system_prompt,
+)
 from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
 from backend.app.domains.agent.middleware.tool_errors import ToolErrorMiddleware
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.sandbox_mounts import GuardedLocalShellSandbox
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 
 
 @tool
@@ -255,3 +261,123 @@ async def test_read_only_guard_middleware_strips_and_blocks_mutations() -> None:
     assert isinstance(blocked, ToolMessage)
     assert blocked.status == "error"
     assert "read-only" in str(blocked.content).lower()
+
+
+@pytest.mark.asyncio
+async def test_artifacts_three_file_guard_plan_versioning_and_prompt_clarity(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    artifacts_dir = tmp_path / ".data" / "artifacts" / "sess-art"
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    art_store = ArtifactStore(tmp_path / ".data" / "artifacts")
+
+    assembled = build_assembled_system_prompt("auto", workspace, "sess-art")
+    assert str(workspace) in assembled
+    assert "virtual root `/`" in assembled
+    assert "/artifacts/" in assembled
+
+    sandbox = GuardedLocalShellSandbox(skills_dir)
+    catalog = RunCatalog(
+        session_id="sess-art",
+        workspace_path=workspace,
+        mode="auto",
+        artifacts_dir=artifacts_dir,
+        shell_guard=ShellGuard(),
+    )
+
+    async with RunContext.activate(catalog):
+        # Backend rejects arbitrary filenames under /artifacts/ with active workspace hint
+        denied = await sandbox.awrite("/artifacts/study_note.md", "# Note\n")
+        assert denied.error is not None
+        assert str(workspace) in denied.error
+        assert not (artifacts_dir / "study_note.md").exists()
+
+        # Framework internal offload prefixes still work cleanly
+        offload = await sandbox.awrite("/artifacts/large_tool_results/tc1", "big")
+        assert offload.error is None
+
+        # Middleware blocks LLM tool writes to non-canonical paths AND archives plan edits
+        mw = ArtifactWorkflowMiddleware(artifact_store=art_store)
+
+        async def _never(_req: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("Should not execute blocked write")
+
+        bad_req = ToolCallRequest(
+            tool_call={
+                "name": "write_file",
+                "args": {"file_path": "/artifacts/user_export.md", "content": "x"},
+                "id": "tc-bad",
+            },
+            tool=write_file,
+            state={"messages": []},
+            runtime=_StubRuntime(),  # type: ignore[arg-type]
+        )
+        res_bad = await mw.awrap_tool_call(bad_req, _never)
+        assert isinstance(res_bad, ToolMessage)
+        assert res_bad.status == "error"
+        assert str(workspace) in str(res_bad.content)
+
+        # Updating /artifacts/implementation_plan.md via tool archives prior version automatically
+        (artifacts_dir).mkdir(parents=True, exist_ok=True)
+        (artifacts_dir / "implementation_plan.md").write_text("# Plan v1\nInitial", "utf-8")
+
+        async def _write_v2(_req: ToolCallRequest) -> ToolMessage:
+            (artifacts_dir / "implementation_plan.md").write_text("# Plan v2\nRevised", "utf-8")
+            return ToolMessage(content="ok", tool_call_id="tc-ok", name="write_file")
+
+        ok_req = ToolCallRequest(
+            tool_call={
+                "name": "write_file",
+                "args": {"file_path": "/artifacts/implementation_plan.md", "content": "# Plan v2"},
+                "id": "tc-ok",
+            },
+            tool=write_file,
+            state={"messages": []},
+            runtime=_StubRuntime(),  # type: ignore[arg-type]
+        )
+        await mw.awrap_tool_call(ok_req, _write_v2)
+        versions = art_store.list_plan_versions("sess-art")
+        assert [v.version for v in versions] == [1]
+        assert "Plan v1" in versions[0].content
+
+
+@pytest.mark.asyncio
+async def test_skill_settings_json_write_edit_delete_blocked_for_agent(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    mem_dir = tmp_path / ".data" / "memories" / "projects" / "proj-1"
+    mem_dir.mkdir(parents=True)
+    settings_path = mem_dir / "skill-settings.json"
+    settings_path.write_text('{"disabled_skills": ["verify"]}', encoding="utf-8")
+
+    sandbox = GuardedLocalShellSandbox(tmp_path / "skills")
+    catalog = RunCatalog(
+        session_id="sess-skill-guard",
+        workspace_path=ws,
+        mode="auto",
+        artifacts_dir=tmp_path / ".data" / "artifacts" / "sess-skill-guard",
+        project_memory_dir=mem_dir,
+        shell_guard=ShellGuard(),
+    )
+
+    async with RunContext.activate(catalog):
+        w_res = await sandbox.awrite(
+            "/memories/project/skill-settings.json", '{"disabled_skills": []}'
+        )
+        assert w_res.error is not None
+        assert "skill settings" in w_res.error.lower()
+
+        e_res = await sandbox.aedit("/memories/project/skill-settings.json", '["verify"]', "[]")
+        assert e_res.error is not None
+
+        d_res = await sandbox.adelete("/memories/project/skill-settings.json")
+        assert d_res.error is not None
+
+        assert settings_path.read_text(encoding="utf-8") == '{"disabled_skills": ["verify"]}'
+
+        ok_mem = await sandbox.awrite("/memories/project/AGENTS.md", "# Project Notes\n")
+        assert ok_mem.error is None
+        assert (mem_dir / "AGENTS.md").is_file()

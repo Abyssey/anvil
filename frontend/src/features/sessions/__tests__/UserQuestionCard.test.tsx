@@ -27,8 +27,6 @@ function renderComposerWithInterrupt(pendingInterrupt: PendingInterrupt | null) 
   const rendered = render(
     <Theme theme={themes[defaultThemeSlug]}>
       <Composer
-        pinnedSkills={[]}
-        onUnpinSkill={vi.fn()}
         onSetMode={vi.fn().mockResolvedValue(undefined)}
         onSendMessage={vi.fn().mockResolvedValue(undefined)}
         onEnqueueMessage={vi.fn().mockResolvedValue(undefined)}

@@ -7,15 +7,20 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { ArrowUturnLeftIcon } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
 import { MARKDOWN_PLUGINS } from "@/shared/markdown";
-import { ConfirmAlert, PlanReviewBanner } from "@/shared/ui";
+import { ConfirmAlert } from "@/shared/ui";
 import { formatCompactTokenCount } from "../contextUsage";
 import { formatRevertDescription, summarizeRevertImpact } from "../revertSummary";
 import { useSessionsStore } from "../store";
-import { computeAssistantTurnDurationMs, formatWorkedDuration, formatWorkingDuration, groupToolCalls } from "../toolCallGroups";
-import type { QuestionAnswer, ResumeDecision, RunMode } from "../types";
+import {
+  computeAssistantTurnDurationMs,
+  formatWorkedDuration,
+  formatWorkingDuration,
+  groupToolCalls,
+} from "../toolCallGrouping";
+import type { SessionNotice, WorkspaceKind } from "../types";
 import { AssistantTurnMessage } from "./AssistantTurnMessage";
-import { Composer } from "./Composer";
-import { ShellApprovalCard } from "./ShellApprovalCard";
+import type { ComposerProps } from "./Composer";
+import { SessionApprovalBanners, SessionComposerDock } from "./SessionInteractionFooter";
 
 const ONBOARDING_PROMPT = "이 프로젝트 구조와 핵심 의존성을 파악해서 온보딩 문서로 정리해줘";
 
@@ -23,33 +28,24 @@ export interface MessageStreamProps {
   workspacePath: string;
   isLlmConfigured: boolean;
   isArtifactsDrawerOpen: boolean;
-  pinnedSkills: readonly string[];
-  availableSkills?: readonly { name: string; description: string }[];
-  contextWindowLimit?: number;
-  onUnpinSkill: (name: string) => void;
-  onSetMode: (mode: RunMode) => Promise<void>;
-  onSendMessage: (content: string, explicitPinnedSkills?: string[]) => Promise<void>;
-  onCompactSession?: (focus?: string) => Promise<void>;
-  onEnqueueMessage: (content: string) => Promise<void>;
-  onSteerMessage: (content: string) => Promise<void>;
-  onSteerQueuedMessage: (queueId: string) => Promise<void>;
-  onSendQueuedMessageNow: (queueId: string) => Promise<void>;
-  onEditQueuedMessage: (queueId: string) => void;
-  onRemoveQueuedMessage: (queueId: string) => void;
-  onStopStream: () => void;
-  onResumeInterrupt: (decision: ResumeDecision, feedback?: string, answers?: QuestionAnswer[]) => Promise<void>;
+  composerProps: ComposerProps;
   onLoadOlderMessages: () => Promise<void>;
   onRevertFromMessage: (messageId: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenPlanArtifact: () => void;
+  workspaceKind?: WorkspaceKind;
+  showWorkspaceModePicker?: boolean;
+  isSwitchingWorkspaceMode?: boolean;
+  onSetWorkspaceMode?: (kind: WorkspaceKind) => Promise<void>;
+  sessionNotice?: SessionNotice | null;
+  onDismissNotice?: () => void;
 }
 
 export function MessageStream({
-  workspacePath, isLlmConfigured, isArtifactsDrawerOpen, pinnedSkills, availableSkills,
-  contextWindowLimit, onUnpinSkill, onSetMode, onSendMessage, onCompactSession, onEnqueueMessage,
-  onSteerMessage, onSteerQueuedMessage, onSendQueuedMessageNow, onEditQueuedMessage,
-  onRemoveQueuedMessage, onStopStream, onResumeInterrupt, onLoadOlderMessages,
+  workspacePath, isLlmConfigured, isArtifactsDrawerOpen, composerProps, onLoadOlderMessages,
   onRevertFromMessage, onOpenSettings, onOpenPlanArtifact,
+  workspaceKind = "local", showWorkspaceModePicker = false, isSwitchingWorkspaceMode = false,
+  onSetWorkspaceMode, sessionNotice = null, onDismissNotice,
 }: MessageStreamProps) {
   const activeSession = useSessionsStore((s) => s.activeSession);
   const messages = useSessionsStore((s) => s.messages);
@@ -73,7 +69,6 @@ export function MessageStream({
   const lastMsgId = messages[messages.length - 1]?.id ?? "";
   const toolSig = streamingAssistant?.toolCalls.map((tc) => `${tc.id}:${tc.status}:${tc.output.length}`).join(",") ?? "";
   const pending = activeSession?.pending_interrupt;
-  const showInlinePlan = pending?.kind === "plan_review" && !isArtifactsDrawerOpen;
   const hasContent = messages.length > 0 || streamingAssistant !== null || Boolean(pending);
 
   const guardsRef = useRef({ armed: false, hasMore: false, loading: false, firstId: "", persisted: false });
@@ -178,14 +173,14 @@ export function MessageStream({
       <ChatLayout
         key={sessionKey} ref={chatScrollRef} density="balanced" scrollButton={null}
         composer={
-          <Composer
-            pinnedSkills={pinnedSkills} availableSkills={availableSkills}
-            contextWindowLimit={contextWindowLimit} onUnpinSkill={onUnpinSkill} onSetMode={onSetMode}
-            onSendMessage={onSendMessage} onCompactSession={onCompactSession}
-            onEnqueueMessage={onEnqueueMessage} onSteerMessage={onSteerMessage}
-            onSteerQueuedMessage={onSteerQueuedMessage} onSendQueuedMessageNow={onSendQueuedMessageNow}
-            onEditQueuedMessage={onEditQueuedMessage} onRemoveQueuedMessage={onRemoveQueuedMessage}
-            onStopStream={onStopStream} onResumeInterrupt={onResumeInterrupt}
+          <SessionComposerDock
+            composerProps={composerProps}
+            sessionNotice={sessionNotice}
+            onDismissNotice={onDismissNotice}
+            workspaceKind={workspaceKind}
+            showWorkspaceModePicker={showWorkspaceModePicker}
+            isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
+            onSetWorkspaceMode={onSetWorkspaceMode}
           />
         }
         emptyState={!hasContent ? (
@@ -201,7 +196,7 @@ export function MessageStream({
                 endContent={<Button label="Open Settings" variant="primary" size="sm" onClick={onOpenSettings} />}
               />
             )}
-            <Button label={ONBOARDING_PROMPT} variant="secondary" onClick={() => void onSendMessage(ONBOARDING_PROMPT)} />
+            <Button label={ONBOARDING_PROMPT} variant="secondary" onClick={() => void composerProps.onSendMessage(ONBOARDING_PROMPT)} />
           </VStack>
         ) : undefined}
       >
@@ -284,14 +279,14 @@ export function MessageStream({
                 blocks={streamingBlocks} isStreaming openOverrides={openOverrides} onToggleGroup={toggleGroup}
               />
             )}
-            {showInlinePlan && pending && (
-              <PlanReviewBanner
-                description={pending.summary ?? "Open the implementation plan to review or proceed."}
-                isBusy={isStreaming} onCancel={() => void onResumeInterrupt("deny")} onApprove={() => void onResumeInterrupt("approve")}
-                startAction={<Button label="Open Plan" variant="secondary" size="sm" onClick={onOpenPlanArtifact} />}
-              />
-            )}
-            <ShellApprovalCard workspacePath={workspacePath} onResumeInterrupt={(d) => onResumeInterrupt(d)} />
+            <SessionApprovalBanners
+              pendingInterrupt={pending}
+              isArtifactsDrawerOpen={isArtifactsDrawerOpen}
+              isStreaming={isStreaming}
+              workspacePath={workspacePath}
+              onResumeInterrupt={(d) => composerProps.onResumeInterrupt(d)}
+              onOpenPlanArtifact={onOpenPlanArtifact}
+            />
           </ChatMessageList>
         ) : null}
       </ChatLayout>

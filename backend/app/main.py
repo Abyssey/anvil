@@ -1,4 +1,4 @@
-"""Application entrypoint assembling the 6-domain Modular Monolith container."""
+"""Application entrypoint assembling the 4-slice Modular Monolith container."""
 
 from __future__ import annotations
 
@@ -8,27 +8,32 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from backend.app.domains.agent.harness import DeepAgentHarness, open_checkpointer
-from backend.app.domains.agent.model_adapter import ModelFactory
-from backend.app.domains.agent.prompt_inspector import PromptInspector
-from backend.app.domains.agent.router import router as agent_router
-from backend.app.domains.artifacts.router import router as artifacts_router
-from backend.app.domains.artifacts.store import ArtifactStore
-from backend.app.domains.projects.memory_store import ProjectMemoryStore
-from backend.app.domains.projects.repository import SQLiteProjectRepository
-from backend.app.domains.projects.router import router as projects_router
-from backend.app.domains.projects.service import ProjectService, WorkspaceGitMeta
-from backend.app.domains.sessions.repository import SQLiteSessionRepository
-from backend.app.domains.sessions.router import router as sessions_router
-from backend.app.domains.sessions.service import SessionService
-from backend.app.domains.skills.registry_client import SkillsShClient
-from backend.app.domains.skills.router import router as skills_router
-from backend.app.domains.skills.store import SkillStore
-from backend.app.domains.workspace.inspector import WorkspaceInspector
-from backend.app.domains.workspace.router import router as workspace_router
+from backend.app.domains.agent import (
+    ArtifactStore,
+    DeepAgentHarness,
+    ModelFactory,
+    PromptInspector,
+    artifacts_router,
+    open_checkpointer,
+)
+from backend.app.domains.agent import router as agent_router
+from backend.app.domains.sessions import SessionService, SQLiteSessionRepository
+from backend.app.domains.sessions import router as sessions_router
+from backend.app.domains.skills import SkillsShClient, SkillStore
+from backend.app.domains.skills import router as skills_router
+from backend.app.domains.workspace import (
+    GitWorktreeStore,
+    ProjectMemoryStore,
+    ProjectService,
+    SQLiteProjectRepository,
+    WorkspaceInspector,
+    projects_router,
+)
+from backend.app.domains.workspace import router as workspace_router
 from backend.app.shared import http as sh_http
 from backend.app.shared.config import APP_NAME, AppConfig
 from backend.app.shared.dependencies import AppContainer
+from backend.app.shared.errors import DomainError
 from backend.app.shared.logging import configure_logging
 from backend.app.shared.sqlite import SQLiteDatabase
 
@@ -49,45 +54,44 @@ def create_app(
         cfg.ensure_directories()
         cfg.verify_storage_writable()
         jm = cfg.sqlite_journal_mode
-        async with open_checkpointer(cfg.sqlite_path, journal_mode=jm) as cp:
-            db = SQLiteDatabase(cfg.sqlite_path, journal_mode=jm)
+        db = SQLiteDatabase(cfg.sqlite_path, journal_mode=jm)
+        async with open_checkpointer(cfg.sqlite_path, journal_mode=jm, lock=db.lock) as cp:
             await db.open()
             await db.initialize()
             project_repo = SQLiteProjectRepository(db)
             session_repo = SQLiteSessionRepository(db)
             artifacts = ArtifactStore(cfg.artifacts_root)
-            inspector = WorkspaceInspector()
             prompt_inspector = PromptInspector()
             factory = model_factory or ModelFactory()
             skills = SkillStore(
                 bundled_dir=cfg.bundled_skills_dir, global_dir=cfg.skills_root,
                 registry_client=SkillsShClient(),
+                project_settings_root=cfg.memories_root / "projects",
             )
             harness = DeepAgentHarness(
                 config=cfg, artifact_store=artifacts, model_factory=factory, checkpointer=cp,
                 global_skills_dir=cfg.skills_root, memories_root=cfg.memories_root,
+                get_disabled_skills=skills.get_disabled_skills,
             )
 
-            async def _validate_ws_meta(path: str) -> WorkspaceGitMeta:
-                info = await inspector.validate_workspace(path)
-                return WorkspaceGitMeta(
-                    path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
-                )
+            def _assert_ws_writable(ws_path: str) -> None:
+                if (owner := harness.workspace_owner(ws_path)) is not None:
+                    raise DomainError(
+                        "에이전트가 현재 이 워크스페이스를 수정 중입니다. "
+                        "완료 후 다시 시도해주세요.",
+                        status_code=409,
+                        code="WORKSPACE_BUSY",
+                        details={"workspace_path": ws_path, "blocking_session_id": owner},
+                    )
 
-            async def _on_delete_check(_pid: str) -> None:
-                await sessions.assert_project_idle(_pid)
-
-            async def _on_purge_session(sid: str) -> None:
-                await sessions.purge_session_storage(sid)
-
+            inspector = WorkspaceInspector(assert_workspace_writable=_assert_ws_writable)
+            worktree_store = GitWorktreeStore(cfg.worktrees_root)
             projects = ProjectService(
                 default_workspace_path=cfg.default_workspace_path,
                 repo=project_repo,
                 memory_store=ProjectMemoryStore(cfg.memories_root),
-                validate_workspace=_validate_ws_meta,
+                validate_workspace=inspector.validate_workspace,
                 data_dir=cfg.data_dir,
-                on_delete_project_check=_on_delete_check,
-                on_purge_session=_on_purge_session,
             )
 
             async def _resolve_project(project_id: str | None, ws_path: str | None):
@@ -98,13 +102,23 @@ def create_app(
             sessions = SessionService(
                 config=cfg, repo=session_repo, artifact_store=artifacts,
                 workspace_inspector=inspector, harness=harness, resolve_project=_resolve_project,
+                worktree_store=worktree_store,
+            )
+            projects.bind_session_hooks(
+                on_delete_project_check=sessions.assert_project_idle,
+                on_purge_project_sessions=sessions.purge_project_sessions,
             )
             await sessions.recover_interrupted_runs()
             fastapi_app.state.container = AppContainer(
-                config=cfg, db=db, project_repo=project_repo, session_repo=session_repo,
-                artifact_store=artifacts, workspace_inspector=inspector,
-                prompt_inspector=prompt_inspector, model_factory=factory, harness=harness,
-                project_service=projects, session_service=sessions, skill_store=skills,
+                config=cfg,
+                artifact_store=artifacts,
+                workspace_inspector=inspector,
+                prompt_inspector=prompt_inspector,
+                model_factory=factory,
+                harness=harness,
+                project_service=projects,
+                session_service=sessions,
+                skill_store=skills,
             )
             logger.info("app.startup", extra={
                 "event": "app.startup", "version": APP_VERSION, "data_dir": str(cfg.data_dir),

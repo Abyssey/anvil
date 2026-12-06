@@ -17,8 +17,6 @@ from langgraph.checkpoint.base import empty_checkpoint
 
 from backend.app.domains.agent.harness import open_checkpointer
 from backend.app.domains.agent.model_adapter import ModelFactory
-from backend.app.domains.projects.entities import Project
-from backend.app.domains.projects.repository import SQLiteProjectRepository
 from backend.app.domains.sessions.entities import (
     ChatMessage,
     RunMode,
@@ -26,6 +24,8 @@ from backend.app.domains.sessions.entities import (
     SessionStatus,
 )
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
+from backend.app.domains.workspace.entities import Project
+from backend.app.domains.workspace.project_repository import SQLiteProjectRepository
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
@@ -37,7 +37,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 
@@ -144,6 +146,11 @@ def test_shared_volume_delete_journal_mode_restart_and_checkpoint_recovery(
                 ],
             ),
             ScriptedTurn(content="Plan ready for approval."),
+            ScriptedTurn(
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "/app.py"}},
+                ]
+            ),
             ScriptedTurn(
                 tool_calls=[
                     {

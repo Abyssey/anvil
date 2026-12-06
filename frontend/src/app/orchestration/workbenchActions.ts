@@ -1,11 +1,12 @@
-import { errMsg } from "@/shared/ui";
+import { formatErrorMessage } from "@/shared/errors";
 import { useAgentStore } from "@/features/agent";
-import { artifactsApi, type ArtifactKind, useArtifactsStore } from "@/features/artifacts";
-import { projectsApi, useProjectsStore } from "@/features/projects";
+import { artifactsApi, type ArtifactKind, useArtifactsStore } from "@/features/agent";
+import { projectsApi, useProjectsStore } from "@/features/workspace";
 import { sessionsApi, useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
+import { useTrailStore } from "@/features/trail";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
-import { useWorkbenchUiStore } from "@/app/stores/workbenchUiStore";
+import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
 import {
   ensureProjectSession,
   loadSessionDetail,
@@ -14,11 +15,14 @@ import {
   resetLifecycleCounters,
   sessionMatchesProject,
 } from "./sessionLifecycle";
-import { abortActiveStream } from "./streamCoordinator";
+import { abortActiveStream, abortAllStreams, abortSessionStream } from "./streamCoordinator";
 
 export * from "./queueActions";
 export * from "./sessionLifecycle";
-export { abortActiveStream, dispatchTurnForSession, resumeInterrupt, sendMessage, stopStream } from "./streamCoordinator";
+export {
+  abortActiveStream, abortAllStreams, abortSessionStream, dispatchTurnForSession,
+  resumeInterrupt, sendMessage, stopStream,
+} from "./streamCoordinator";
 
 export async function bootstrapWorkbench(isMounted: () => boolean = () => true): Promise<void> {
   useAgentStore.getState().hydrateSettings();
@@ -49,7 +53,7 @@ export async function bootstrapWorkbench(isMounted: () => boolean = () => true):
       await loadSessionDetail(createdSess.id, [createdProj]);
     }
   } catch (err) {
-    if (isMounted()) useSessionsStore.getState().setStreamError(errMsg(err, "Failed to initialize workspace"));
+    if (isMounted()) useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to initialize workspace"));
   }
 }
 
@@ -83,9 +87,13 @@ export async function removeProject(projectId: string, deleteWorkspace = false):
   const targetProj = projs.find((p) => p.id === projectId);
   const cur = useSessionsStore.getState().activeSession;
   const isRemovingActive = pid === projectId || Boolean(cur && (cur.project_id === projectId || (targetProj && sessionMatchesProject(cur, targetProj))));
+  const matchingIds = ss
+    .filter((s) => s.project_id === projectId || (targetProj && !s.project_id && s.workspace_path === targetProj.path))
+    .map((s) => s.id);
+  await Promise.all(matchingIds.map((sid) => abortSessionStream(sid, { forDelete: true })));
 
   try { await projectsApi.deleteProject(projectId, { deleteWorkspace }); }
-  catch (err) { useSessionsStore.getState().setStreamError(errMsg(err, "Failed to remove project")); throw err; }
+  catch (err) { useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to remove project")); throw err; }
   if (isRemovingActive) resetActiveSessionView();
   const remProj = projs.filter((p) => p.id !== projectId);
   const remSess = ss.filter((s) => s.project_id !== projectId && !(targetProj && !s.project_id && s.workspace_path === targetProj.path));
@@ -119,7 +127,7 @@ export async function revertDiffFiles(files?: string[]): Promise<void> {
       }
     }
   } catch (err) {
-    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to revert workspace diff"));
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to revert workspace diff"));
     throw err;
   }
 }
@@ -140,12 +148,14 @@ export async function saveArtifactToWorkspace(kind: ArtifactKind, relativePath: 
 }
 
 export function resetAllStores(): void {
+  abortAllStreams();
   abortActiveStream();
   resetLifecycleCounters();
   useProjectsStore.getState().reset();
   useWorkspaceStore.getState().reset();
   useSessionsStore.getState().reset();
   useAgentStore.getState().reset();
+  useTrailStore.getState().reset();
   useArtifactsStore.getState().reset();
   useSkillsStore.getState().reset();
   useWorkbenchUiStore.getState().reset();

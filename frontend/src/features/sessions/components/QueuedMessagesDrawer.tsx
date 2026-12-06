@@ -7,16 +7,14 @@ import {
   Kbd,
   StackItem,
   Text,
-  Token,
   VStack,
 } from "@astryxdesign/core";
 import { PaperAirplaneIcon, PencilSquareIcon, XMarkIcon } from "@heroicons/react/24/outline";
-import { smIcon } from "@/shared/ui";
+import { renderCompactIcon } from "@/shared/ui";
 import type { QueuedPrompt } from "../types";
 
 export interface QueuedMessagesDrawerProps {
   queuedMessages: readonly QueuedPrompt[];
-  pinnedSkills: readonly string[];
   isStreaming: boolean;
   isQueuePaused: boolean;
   isNarrow: boolean;
@@ -25,12 +23,10 @@ export interface QueuedMessagesDrawerProps {
   onSendQueuedMessageNow: (queueId: string) => Promise<void>;
   onEditQueuedMessage: (queueId: string) => void;
   onRemoveQueuedMessage: (queueId: string) => void;
-  onUnpinSkill: (name: string) => void;
 }
 
 export function QueuedMessagesDrawer({
   queuedMessages,
-  pinnedSkills,
   isStreaming,
   isQueuePaused,
   isNarrow,
@@ -39,7 +35,6 @@ export function QueuedMessagesDrawer({
   onSendQueuedMessageNow,
   onEditQueuedMessage,
   onRemoveQueuedMessage,
-  onUnpinSkill,
 }: QueuedMessagesDrawerProps) {
   const contentMaxWidth =
     containerWidth && containerWidth > 48
@@ -62,7 +57,7 @@ export function QueuedMessagesDrawer({
             tooltip="지금 전송"
             variant="primary"
             size="sm"
-            icon={smIcon(PaperAirplaneIcon)}
+            icon={renderCompactIcon(PaperAirplaneIcon)}
             onClick={() => void onSendQueuedMessageNow(item.id)}
           />
         )}
@@ -71,7 +66,7 @@ export function QueuedMessagesDrawer({
           tooltip="입력창에서 수정"
           variant="ghost"
           size="sm"
-          icon={smIcon(PencilSquareIcon)}
+          icon={renderCompactIcon(PencilSquareIcon)}
           onClick={() => onEditQueuedMessage(item.id)}
         />
         <IconButton
@@ -79,7 +74,7 @@ export function QueuedMessagesDrawer({
           tooltip="대기열에서 제거"
           variant="ghost"
           size="sm"
-          icon={smIcon(XMarkIcon)}
+          icon={renderCompactIcon(XMarkIcon)}
           onClick={() => onRemoveQueuedMessage(item.id)}
         />
       </HStack>
@@ -150,19 +145,6 @@ export function QueuedMessagesDrawer({
                 ),
               )}
             </VStack>
-          )}
-          {pinnedSkills.length > 0 && (
-            <HStack gap={1.5} vAlign="center" wrap="wrap">
-              {pinnedSkills.map((s) => (
-                <Token
-                  key={s}
-                  label={`/${s}`}
-                  size="sm"
-                  color="purple"
-                  onRemove={() => onUnpinSkill(s)}
-                />
-              ))}
-            </HStack>
           )}
         </VStack>
       </StackItem>

@@ -19,7 +19,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 
@@ -84,6 +86,12 @@ def test_multi_turn_checkpoint_revert_preserves_prior_turn_and_rehydrates_langgr
 
     model = ScriptedReasoningChatModel(
         turns=[
+            # Read app.py first per strict read-before-edit
+            ScriptedTurn(
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "/app.py"}},
+                ]
+            ),
             # Turn 1: edit app.py -> 'v1', create helper.py, run pytest -> PASS
             ScriptedTurn(
                 tool_calls=[

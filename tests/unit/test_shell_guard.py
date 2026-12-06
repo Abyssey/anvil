@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.app.domains.agent.shell_guard import ShellAction, ShellGuard
+from backend.app.domains.agent.sandbox.shell_guard import ShellAction, ShellGuard
 
 
 def test_ask_mode_blocks_all_commands() -> None:
@@ -53,8 +53,19 @@ def test_auto_mode_allows_safe_and_gates_destructive() -> None:
         "git diff",
         "ruff check backend",
         "mv a.py b.py",
+        "cp a.py b.py",
+        "mkdir -p docs/notes",
         "chmod 755 script.sh",
+        "cd frontend",
         "cd frontend && npm test -- --run",
+        "git reset HEAD app.py",
+        "git reset --soft HEAD~1",
+        "git checkout main",
+        "git checkout -b feat/ui",
+        "git restore --staged README.md",
+        "git branch -d merged-branch",
+        "git stash push -m wip",
+        "git stash pop",
         "pkill -f uvicorn || true",
     ):
         assert guard.evaluate(safe_cmd, mode="auto").action == ShellAction.ALLOW, (
@@ -64,18 +75,25 @@ def test_auto_mode_allows_safe_and_gates_destructive() -> None:
     for destructive in (
         "rm old_file.py",
         "rmdir stale_dir",
+        "unlink temp_link",
         "git push origin main",
         "git reset --hard HEAD~1",
+        "git reset --merge ORIG_HEAD",
         "git clean -fd",
         "git rebase main",
         "git checkout -- README.md",
+        "git checkout -f main",
         "git restore README.md",
+        "git branch -D unmerged-branch",
+        "git stash drop",
+        "git stash clear",
         "chown root:root script.sh",
     ):
         verdict = guard.evaluate(destructive, mode="auto")
         assert verdict.action == ShellAction.REQUIRE_APPROVAL, (
             f"{destructive} should require approval"
         )
+    assert guard.is_verifier_rule_path("/frontend/src/__tests__/architectureBoundaries.test.ts")
 
 
 def test_scrub_output_masks_known_secret_patterns_and_extra_keys() -> None:
@@ -94,3 +112,40 @@ def test_scrub_output_masks_known_secret_patterns_and_extra_keys() -> None:
     assert "ghp_1234567890abcdef123456" not in cleaned
     assert "my-custom-secret-key-999" not in cleaned
     assert "[REDACTED]" in cleaned
+
+
+def test_is_read_only_command_classifies_safely() -> None:
+    for ro_cmd in (
+        "ls -la",
+        "cat backend/app/main.py",
+        "rg -n ShellGuard backend | head -20",
+        "git status",
+        "git diff --stat",
+        "git log -n 5 --oneline",
+        "git branch --show-current",
+        "git -C frontend status",
+        "cd frontend && git status",
+        "cd backend && ls -la",
+        "find backend -name '*.py'",
+    ):
+        assert ShellGuard.is_read_only_command(ro_cmd) is True, f"Expected read-only: {ro_cmd}"
+
+    for mut_cmd in (
+        "",
+        "ls > out.txt",
+        "git status >> status.log",
+        "find . -delete",
+        "find . -exec rm {} +",
+        ".venv/bin/pytest -q",
+        "npm run build",
+        "sed -i 's/a/b/' file.py",
+        "echo $(rm -rf tmp)",
+        "git branch feat/new",
+        "git checkout main",
+        "rm -f temp.txt",
+        "sort -o sorted.txt data.txt",
+        "if (((",
+    ):
+        assert ShellGuard.is_read_only_command(mut_cmd) is False, (
+            f"Expected non-read-only: {mut_cmd}"
+        )

@@ -19,7 +19,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 

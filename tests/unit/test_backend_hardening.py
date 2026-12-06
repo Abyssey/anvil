@@ -20,20 +20,20 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
-from backend.app.domains.agent import checkpoints as checkpoints_mod
-from backend.app.domains.agent.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.artifacts.store import ArtifactStore
 from backend.app.domains.agent.harness import DeepAgentHarness, open_checkpointer
-from backend.app.domains.agent.middleware import git_evidence as git_evidence_mod
-from backend.app.domains.agent.middleware.git_evidence import GitEvidenceTracker
 from backend.app.domains.agent.model_adapter import ModelFactory, ReasoningChatOpenAI
-from backend.app.domains.artifacts.store import ArtifactStore
-from backend.app.domains.projects.memory_store import ProjectMemoryStore
-from backend.app.domains.projects.repository import SQLiteProjectRepository
-from backend.app.domains.projects.service import ProjectService, WorkspaceGitMeta
+from backend.app.domains.agent.sandbox import checkpoints as checkpoints_mod
+from backend.app.domains.agent.sandbox import git_evidence as git_evidence_mod
+from backend.app.domains.agent.sandbox.checkpoints import TurnCheckpointStore
+from backend.app.domains.agent.sandbox.git_evidence import GitEvidenceTracker
 from backend.app.domains.sessions.entities import RunMode, SessionStatus
 from backend.app.domains.sessions.repository import SQLiteSessionRepository
 from backend.app.domains.sessions.service import SessionService
 from backend.app.domains.workspace.inspector import WorkspaceInspector
+from backend.app.domains.workspace.project_memory_store import ProjectMemoryStore
+from backend.app.domains.workspace.project_repository import SQLiteProjectRepository
+from backend.app.domains.workspace.project_service import ProjectService
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
@@ -232,7 +232,7 @@ async def test_stream_message_skips_list_messages_when_langgraph_checkpoint_exis
     )
 
     class _Factory(ModelFactory):
-        def build(self, creds: LLMCredentials) -> BaseChatModel:
+        def build(self, creds: LLMCredentials, *, disable_thinking: bool = False) -> BaseChatModel:
             return model
 
     async with open_checkpointer(cfg.sqlite_path) as checkpointer:
@@ -242,17 +242,11 @@ async def test_stream_message_skips_list_messages_when_langgraph_checkpoint_exis
         project_repo = SQLiteProjectRepository(db)
         inspector = WorkspaceInspector()
 
-        async def _val_ws(p: str) -> WorkspaceGitMeta:
-            info = await inspector.validate_workspace(p)
-            return WorkspaceGitMeta(
-                path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
-            )
-
         projects = ProjectService(
             default_workspace_path=cfg.default_workspace_path,
             repo=project_repo,
             memory_store=ProjectMemoryStore(cfg.memories_root),
-            validate_workspace=_val_ws,
+            validate_workspace=inspector.validate_workspace,
         )
         artifacts = ArtifactStore(cfg.artifacts_root)
         harness = DeepAgentHarness(
@@ -270,7 +264,6 @@ async def test_stream_message_skips_list_messages_when_langgraph_checkpoint_exis
             resolve_project=lambda pid, ws: projects.resolve_or_create_project(
                 project_id=pid, workspace_path=ws
             ),
-            on_delete_session_thread=harness.delete_thread,
         )
         sess = await service.create_session(workspace_path=str(workspace), mode=RunMode.ASK)
 
@@ -397,7 +390,7 @@ async def test_concurrent_same_session_stream_returns_http_409_and_startup_recov
     gate_model = _GateChatModel(entered=entered, release=release)
 
     class _GateFactory(ModelFactory):
-        def build(self, creds: LLMCredentials) -> BaseChatModel:
+        def build(self, creds: LLMCredentials, *, disable_thinking: bool = False) -> BaseChatModel:
             return gate_model
 
     app = create_app(config=cfg, model_factory=_GateFactory())
@@ -462,6 +455,9 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
     model = ScriptedReasoningChatModel(
         turns=[
             ScriptedTurn(
+                tool_calls=[{"name": "read_file", "args": {"file_path": "/target.py"}}]
+            ),
+            ScriptedTurn(
                 tool_calls=[
                     {
                         "name": "write_file",
@@ -477,7 +473,7 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
     )
 
     class _Factory(ModelFactory):
-        def build(self, creds: LLMCredentials) -> BaseChatModel:
+        def build(self, creds: LLMCredentials, *, disable_thinking: bool = False) -> BaseChatModel:
             return model
 
     async with open_checkpointer(cfg.sqlite_path) as checkpointer:
@@ -487,17 +483,11 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
         project_repo = SQLiteProjectRepository(db)
         inspector = WorkspaceInspector()
 
-        async def _val_ws(p: str) -> WorkspaceGitMeta:
-            info = await inspector.validate_workspace(p)
-            return WorkspaceGitMeta(
-                path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
-            )
-
         projects = ProjectService(
             default_workspace_path=cfg.default_workspace_path,
             repo=project_repo,
             memory_store=ProjectMemoryStore(cfg.memories_root),
-            validate_workspace=_val_ws,
+            validate_workspace=inspector.validate_workspace,
         )
         artifacts = ArtifactStore(cfg.artifacts_root)
         harness = DeepAgentHarness(
@@ -515,7 +505,6 @@ async def test_aborted_stream_recovers_file_checkpoint_for_clean_revert(
             resolve_project=lambda pid, ws: projects.resolve_or_create_project(
                 project_id=pid, workspace_path=ws
             ),
-            on_delete_session_thread=harness.delete_thread,
         )
         sess = await service.create_session(workspace_path=str(workspace), mode=RunMode.AUTO)
 

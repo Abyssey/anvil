@@ -1,33 +1,16 @@
 export { sessionsApi } from "./api";
 export { Composer, type ComposerProps } from "./components/Composer";
-export { ContextUsageMeter, type ContextUsageMeterProps } from "./components/ContextUsageMeter";
-export { ExplorationGroupView, toChatToolCallItem } from "./components/ExplorationGroupView";
 export { MessageStream, type MessageStreamProps } from "./components/MessageStream";
-export { QueuedMessagesDrawer, type QueuedMessagesDrawerProps } from "./components/QueuedMessagesDrawer";
-export { ShellApprovalCard, type ShellApprovalCardProps } from "./components/ShellApprovalCard";
-export { SlashCommandMenu, type SlashCommandMenuProps } from "./components/SlashCommandMenu";
-export { SubagentGroupView } from "./components/SubagentCardView";
-export { UserQuestionCard, type UserQuestionCardProps } from "./components/UserQuestionCard";
-export { useSessionsStore, type RewoundDraft, type SessionsStoreState } from "./store";
 export {
-  computeContextUsage,
-  estimateTextTokens,
-  formatCompactTokenCount,
-  type ContextUsageSnapshot,
-} from "./contextUsage";
+  SessionApprovalBanners,
+  SessionComposerDock,
+  type SessionApprovalBannersProps,
+  type SessionComposerDockProps,
+} from "./components/SessionInteractionFooter";
+export { WorktreeBadge, type WorktreeBadgeProps } from "./components/WorktreeBadge";
+export { WorktreeDeleteDialog, type WorktreeDeleteDialogProps } from "./components/WorktreeDeleteDialog";
+export { useSessionsStore } from "./store";
 export {
-  BUILT_IN_SLASH_COMMANDS,
-  buildSlashCommandList,
-  filterSlashCommands,
-  getSlashQuery,
-  GRILL_ME_DEFAULT_PROMPT,
-  parseSlashCommandInvocation,
-  type ParsedSlashCommand,
-  type SlashCommandItem,
-} from "./slashCommands";
-export {
-  applyStreamEvent,
-  createInitialStreamingState,
   formatOptimisticQaSummary,
   makeLocalUserMessage,
   makeQueuedPrompt,
@@ -35,27 +18,6 @@ export {
   mergeMessagePage,
   parseLeadingSkillMentions,
 } from "./streamReducer";
-export {
-  computeAssistantTurnDurationMs,
-  formatExplorationLiveStatus,
-  formatExplorationSummary,
-  formatToolTarget,
-  formatWorkedDuration,
-  formatWorkingDuration,
-  getActivityToolCategory,
-  getExplorationToolCategory,
-  groupToolCalls,
-  isGroupedActivityTool,
-  isReadExplorationTool,
-  MAX_DERIVED_TURN_DURATION_MS,
-  parseReviewFindingCounts,
-  type ExplorationGroupBlock,
-  type GroupedToolBlock,
-  type ReviewFindingCounts,
-  type SingleToolBlock,
-  type SubagentGroupBlock,
-  type SubagentRunItem,
-} from "./toolCallGroups";
 export type {
   ChatMessage,
   CompactionMetadata,
@@ -63,6 +25,7 @@ export type {
   MessagePageResponse,
   ModelStepMetric,
   PendingInterrupt,
+  PendingWorktreeDelete,
   QuestionAnswer,
   QuestionOption,
   QueuedPrompt,
@@ -71,7 +34,9 @@ export type {
   RunMode,
   Session,
   SessionDetail,
+  SessionNotice,
   SessionStatus,
+  SessionStreamEntry,
   SteerSessionResponse,
   StreamEvent,
   StreamingAssistantDraft,
@@ -79,4 +44,6 @@ export type {
   TurnTrace,
   UserQuestionItem,
   VerificationStamp,
+  WorkspaceKind,
+  WorktreeDeleteChoice,
 } from "./types";

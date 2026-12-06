@@ -5,6 +5,8 @@ import type {
   QueuedPrompt,
   RunMode,
   Session,
+  SessionNotice,
+  SessionStreamEntry,
   StreamEvent,
   StreamingAssistantDraft,
 } from "./types";
@@ -24,6 +26,9 @@ export interface SessionsStoreState {
   streamingAssistant: StreamingAssistantDraft | null;
   isStreaming: boolean;
   isCompacting: boolean;
+  streamingBySession: Record<string, SessionStreamEntry>;
+  errorsBySession: Record<string, string | null>;
+  noticeBySession: Record<string, SessionNotice | null>;
   mode: RunMode;
   streamError: string | null;
   composerDraft: string;
@@ -33,6 +38,11 @@ export interface SessionsStoreState {
 
   setSessions: (sessions: Session[]) => void;
   upsertSession: (session: Session) => void;
+  setSessionStatus: (
+    sessionId: string,
+    status: Session["status"],
+    pendingInterrupt?: Session["pending_interrupt"],
+  ) => void;
   setActiveSession: (session: Session | null) => void;
   applyActiveSession: (session: Session) => void;
   setMessages: (messages: ChatMessage[]) => void;
@@ -41,6 +51,23 @@ export interface SessionsStoreState {
   setHasMoreMessages: (hasMore: boolean) => void;
   setIsLoadingOlderMessages: (loading: boolean) => void;
   recordTurnDuration: (messageId: string, durationMs: number) => void;
+  startSessionStreaming: (
+    sessionId: string,
+    startedAtMs: number,
+    localMessages?: readonly ChatMessage[],
+  ) => void;
+  applySessionStreamingEvent: (
+    sessionId: string,
+    event: StreamEvent,
+    options?: { nowMs?: number; toolStartedAt?: Map<string, number> },
+  ) => void;
+  stopSessionStreamingState: (
+    sessionId: string,
+    finalStatus?: Session["status"],
+  ) => void;
+  setSessionStreamError: (sessionId: string, error: string | null) => void;
+  setSessionNotice: (sessionId: string, notice: SessionNotice) => void;
+  clearSessionNotice: (sessionId: string) => void;
   startStreaming: (startedAtMs: number) => void;
   applyStreamingEvent: (
     event: StreamEvent,
@@ -58,7 +85,25 @@ export interface SessionsStoreState {
   reset: () => void;
 }
 
-export const useSessionsStore = create<SessionsStoreState>((set) => ({
+const syncActiveFields = (
+  s: SessionsStoreState,
+  session: Session | null,
+): Pick<SessionsStoreState, "activeSession" | "isStreaming" | "streamingAssistant" | "streamError"> => {
+  const activeRun = session ? s.streamingBySession[session.id] : undefined;
+  const err = session ? (s.errorsBySession[session.id] ?? null) : null;
+  const normalized =
+    session && activeRun && session.status !== "running"
+      ? { ...session, status: "running" as const }
+      : session;
+  return {
+    activeSession: normalized,
+    isStreaming: Boolean(activeRun),
+    streamingAssistant: activeRun?.streamingAssistant ?? null,
+    streamError: err,
+  };
+};
+
+export const useSessionsStore = create<SessionsStoreState>((set, get) => ({
   sessions: [],
   activeSession: null,
   messages: [],
@@ -68,6 +113,9 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
   streamingAssistant: null,
   isStreaming: false,
   isCompacting: false,
+  streamingBySession: {},
+  errorsBySession: {},
+  noticeBySession: {},
   mode: "ask",
   streamError: null,
   composerDraft: "",
@@ -75,17 +123,43 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
   queuedBySession: {},
   queuePausedBySession: {},
 
-  setSessions: (sessions) => set({ sessions }),
+  setSessions: (sessions) =>
+    set((s) => ({
+      sessions: sessions.map((item) =>
+        s.streamingBySession[item.id] && item.status !== "running"
+          ? { ...item, status: "running" as const }
+          : item,
+      ),
+    })),
   upsertSession: (session) =>
     set((s) => ({
       sessions: [session, ...s.sessions.filter((x) => x.id !== session.id)],
     })),
-  setActiveSession: (activeSession) => set({ activeSession }),
+  setSessionStatus: (sessionId, status, pendingInterrupt) =>
+    set((s) => {
+      const updateItem = (item: Session): Session =>
+        item.id === sessionId
+          ? {
+              ...item,
+              status,
+              ...(pendingInterrupt !== undefined ? { pending_interrupt: pendingInterrupt } : {}),
+            }
+          : item;
+      return {
+        sessions: s.sessions.map(updateItem),
+        activeSession: s.activeSession ? updateItem(s.activeSession) : null,
+      };
+    }),
+  setActiveSession: (session) => set((s) => syncActiveFields(s, session)),
   applyActiveSession: (updated) =>
-    set((s) => ({
-      activeSession: updated,
-      sessions: s.sessions.map((item) => (item.id === updated.id ? updated : item)),
-    })),
+    set((s) => {
+      const synced = syncActiveFields(s, updated);
+      const effective = synced.activeSession ?? updated;
+      return {
+        ...synced,
+        sessions: s.sessions.map((item) => (item.id === updated.id ? effective : item)),
+      };
+    }),
   setMessages: (messages) => set({ messages }),
   appendMessages: (items) =>
     set((s) => (items.length > 0 ? { messages: [...s.messages, ...items] } : s)),
@@ -100,20 +174,134 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
     set((s) => ({
       turnDurationsMs: { ...s.turnDurationsMs, [messageId]: durationMs },
     })),
-  startStreaming: (startedAtMs) =>
+  startSessionStreaming: (sessionId, startedAtMs, localMessages = []) =>
+    set((s) => {
+      const draft = createInitialStreamingState(startedAtMs);
+      const nextBy = {
+        ...s.streamingBySession,
+        [sessionId]: { streamingAssistant: draft, localMessages: [...localMessages], startedAtMs },
+      };
+      const nextErrs = { ...s.errorsBySession, [sessionId]: null };
+      const nextNotices = { ...s.noticeBySession, [sessionId]: null };
+      const nextSessions = s.sessions.map((item) =>
+        item.id === sessionId ? { ...item, status: "running" as const, pending_interrupt: null } : item,
+      );
+      const isCur = s.activeSession?.id === sessionId;
+      return {
+        streamingBySession: nextBy,
+        errorsBySession: nextErrs,
+        noticeBySession: nextNotices,
+        sessions: nextSessions,
+        ...(isCur
+          ? {
+              isStreaming: true,
+              streamingAssistant: draft,
+              streamError: null,
+              activeSession: s.activeSession
+                ? { ...s.activeSession, status: "running" as const, pending_interrupt: null }
+                : null,
+              messages: localMessages.length > 0 ? [...s.messages, ...localMessages] : s.messages,
+            }
+          : {}),
+      };
+    }),
+  applySessionStreamingEvent: (sessionId, event, options) =>
+    set((s) => {
+      const entry = s.streamingBySession[sessionId];
+      if (!entry) return s;
+      const nextDraft =
+        applyStreamEvent(entry.streamingAssistant, event, options) ?? entry.streamingAssistant;
+      const nextEntry: SessionStreamEntry = {
+        ...entry,
+        streamingAssistant: nextDraft,
+        localMessages: event.event === "steer_applied" ? [] : entry.localMessages,
+        startedAtMs: event.event === "steer_applied" ? (options?.nowMs ?? entry.startedAtMs) : entry.startedAtMs,
+      };
+      const nextBy = { ...s.streamingBySession, [sessionId]: nextEntry };
+      return s.activeSession?.id === sessionId
+        ? { streamingBySession: nextBy, streamingAssistant: nextDraft }
+        : { streamingBySession: nextBy };
+    }),
+  stopSessionStreamingState: (sessionId, finalStatus) =>
+    set((s) => {
+      const nextBy = { ...s.streamingBySession };
+      delete nextBy[sessionId];
+      const nextNotices = { ...s.noticeBySession };
+      delete nextNotices[sessionId];
+      const nextSessions = finalStatus
+        ? s.sessions.map((item) => (item.id === sessionId ? { ...item, status: finalStatus } : item))
+        : s.sessions;
+      const isCur = s.activeSession?.id === sessionId;
+      return {
+        streamingBySession: nextBy,
+        noticeBySession: nextNotices,
+        sessions: nextSessions,
+        ...(isCur
+          ? {
+              isStreaming: false,
+              streamingAssistant: null,
+              activeSession:
+                finalStatus && s.activeSession
+                  ? { ...s.activeSession, status: finalStatus }
+                  : s.activeSession,
+            }
+          : {}),
+      };
+    }),
+  setSessionStreamError: (sessionId, error) =>
+    set((s) => ({
+      errorsBySession: { ...s.errorsBySession, [sessionId]: error },
+      ...(s.activeSession?.id === sessionId ? { streamError: error } : {}),
+    })),
+  setSessionNotice: (sessionId, notice) =>
+    set((s) => ({
+      noticeBySession: { ...s.noticeBySession, [sessionId]: notice },
+    })),
+  clearSessionNotice: (sessionId) =>
+    set((s) => {
+      const next = { ...s.noticeBySession };
+      delete next[sessionId];
+      return { noticeBySession: next };
+    }),
+  startStreaming: (startedAtMs) => {
+    const sid = get().activeSession?.id;
+    if (sid) {
+      get().startSessionStreaming(sid, startedAtMs);
+      return;
+    }
     set({
       isStreaming: true,
       streamError: null,
       streamingAssistant: createInitialStreamingState(startedAtMs),
-    }),
-  applyStreamingEvent: (event, options) =>
+    });
+  },
+  applyStreamingEvent: (event, options) => {
+    const sid = get().activeSession?.id;
+    if (sid && get().streamingBySession[sid]) {
+      get().applySessionStreamingEvent(sid, event, options);
+      return;
+    }
     set((s) => ({
       streamingAssistant: applyStreamEvent(s.streamingAssistant, event, options),
-    })),
-  stopStreamingState: () => set({ isStreaming: false, streamingAssistant: null }),
+    }));
+  },
+  stopStreamingState: () => {
+    const sid = get().activeSession?.id;
+    if (sid && get().streamingBySession[sid]) {
+      get().stopSessionStreamingState(sid);
+      return;
+    }
+    set({ isStreaming: false, streamingAssistant: null });
+  },
   setIsCompacting: (isCompacting) => set({ isCompacting }),
   setMode: (mode) => set({ mode }),
-  setStreamError: (streamError) => set({ streamError }),
+  setStreamError: (streamError) =>
+    set((s) => ({
+      streamError,
+      ...(s.activeSession
+        ? { errorsBySession: { ...s.errorsBySession, [s.activeSession.id]: streamError } }
+        : {}),
+    })),
   setComposerDraft: (composerDraft) => set({ composerDraft }),
   setRewoundDraft: (rewoundDraft) => set({ rewoundDraft }),
   updateSessionQueue: (sessionId, updater) =>
@@ -152,6 +340,9 @@ export const useSessionsStore = create<SessionsStoreState>((set) => ({
       streamingAssistant: null,
       isStreaming: false,
       isCompacting: false,
+      streamingBySession: {},
+      errorsBySession: {},
+      noticeBySession: {},
       mode: "ask",
       streamError: null,
       composerDraft: "",

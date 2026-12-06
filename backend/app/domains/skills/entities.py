@@ -15,6 +15,8 @@ class InstalledSkill(BaseModel):
     source_label: str
     path: str
     deletable: bool
+    editable: bool = False
+    enabled: bool = True
     license: str | None = None
     compatibility: str | None = None
     origin_source: str | None = None
@@ -24,6 +26,16 @@ class InstalledSkill(BaseModel):
 class InstalledSkillDetail(InstalledSkill):
     content: str
     files: list[str] = []
+class SkillContentUpdateRequest(BaseModel):
+    content: str = Field(min_length=1)
+    workspace_path: str | None = None
+class SkillStateUpdateRequest(BaseModel):
+    project_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    enabled: bool
+class SkillStateResponse(BaseModel):
+    project_id: str
+    disabled_skills: list[str] = Field(default_factory=list)
 class RemoteSkillSummary(BaseModel):
     id: str
     source: str

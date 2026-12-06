@@ -1,17 +1,7 @@
 import { ApiError } from "@/shared/http";
-import { errMsg } from "@/shared/ui";
-import { makeQueuedPrompt, parseLeadingSkillMentions, sessionsApi, useSessionsStore } from "@/features/sessions";
-import { useSkillsStore } from "@/features/skills";
-import { dispatchTurnForSession, sendMessage } from "./streamCoordinator";
-
-export function resolveSkillPins(trimmed: string, explicitPins?: string[]) {
-  const skills = useSkillsStore.getState();
-  const names = skills.installedSkills.map((s) => s.name);
-  const { cleanedContent, mentionedSkills } = parseLeadingSkillMentions(trimmed, names);
-  const effectivePins = Array.from(new Set([...(explicitPins ?? skills.pinnedSkills), ...mentionedSkills]));
-  if (explicitPins === undefined && skills.pinnedSkills.length > 0) skills.clearPinnedSkills();
-  return { cleanedContent, effectivePins };
-}
+import { formatErrorMessage } from "@/shared/errors";
+import { makeQueuedPrompt, sessionsApi, useSessionsStore } from "@/features/sessions";
+import { dispatchTurnForSession, resolveSkillPins, sendMessage } from "./streamCoordinator";
 
 export async function enqueueMessage(content: string): Promise<void> {
   const trimmed = content.trim();
@@ -34,7 +24,7 @@ export async function steerMessage(content: string, explicitPinnedSkills?: strin
   try {
     await sessionsApi.steerSession(cur.id, { content: cleanedContent, pinned_skills: effectivePins });
   } catch (err) {
-    if (err instanceof ApiError && err.status === 409) {
+    if (err instanceof ApiError && err.status === 409 && err.code !== "WORKSPACE_BUSY") {
       if (useSessionsStore.getState().isStreaming && cur) {
         sess.setSessionQueuePaused(cur.id, false);
         sess.updateSessionQueue(cur.id, (p) => [makeQueuedPrompt(trimmed, effectivePins), ...p]);
@@ -43,7 +33,7 @@ export async function steerMessage(content: string, explicitPinnedSkills?: strin
       }
       return;
     }
-    useSessionsStore.getState().setStreamError(errMsg(err, "Failed to steer active session"));
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to steer active session"));
   }
 }
 
@@ -72,12 +62,17 @@ export async function sendQueuedMessageNow(queueId: string): Promise<void> {
 export function editQueuedMessage(queueId: string): void {
   const popped = popQueuedItem(queueId);
   if (!popped) return;
-  if (popped.item.pinnedSkills.length > 0) {
-    for (const name of popped.item.pinnedSkills) useSkillsStore.getState().pinSkill(name);
+  let draft = popped.item.content;
+  const trimmed = draft.trimStart();
+  const missingPrefix = popped.item.pinnedSkills
+    .filter((name) => !trimmed.startsWith(`/${name}`))
+    .map((name) => `/${name}`);
+  if (missingPrefix.length > 0) {
+    draft = `${missingPrefix.join(" ")} ${draft}`.trim();
   }
   const sess = useSessionsStore.getState();
-  sess.setComposerDraft(popped.item.content);
-  sess.setRewoundDraft({ text: popped.item.content, seq: Date.now() });
+  sess.setComposerDraft(draft);
+  sess.setRewoundDraft({ text: draft, seq: Date.now() });
 }
 
 export function removeQueuedMessage(queueId: string): void { void popQueuedItem(queueId); }

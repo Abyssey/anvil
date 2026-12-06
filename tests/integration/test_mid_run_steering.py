@@ -19,7 +19,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 
@@ -240,6 +242,12 @@ async def test_mid_run_steer_rotates_checkpoint_for_granular_segment_revert(
         turns=[
             ScriptedTurn(
                 tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "/app.py"}},
+                    {"name": "read_file", "args": {"file_path": "/auth.py"}},
+                ],
+            ),
+            ScriptedTurn(
+                tool_calls=[
                     {
                         "name": "write_file",
                         "args": {"file_path": "/app.py", "content": "STEP_1 = True\n"},
@@ -283,7 +291,7 @@ async def test_mid_run_steer_rotates_checkpoint_for_granular_segment_revert(
                 mode=None,
                 creds=creds,
             ):
-                if ev.event == "tool_end" and not steered:
+                if ev.event == "tool_end" and ev.data.get("name") == "write_file" and not steered:
                     steered = True
                     steer_res = await client.post(
                         f"/api/sessions/{sid}/steer",

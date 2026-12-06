@@ -21,6 +21,7 @@ import type {
   SessionDetail,
   SteerSessionResponse,
   StreamEvent,
+  WorktreeDeleteChoice,
 } from "./types";
 
 export const sessionsApi = {
@@ -49,7 +50,12 @@ export const sessionsApi = {
     sessionId: string,
     patch: { title?: string; workspace_path?: string; mode?: RunMode },
   ): Promise<Session> => sendJson("PATCH", `/api/sessions/${enc(sessionId)}`, patch),
-  deleteSession: (sessionId: string): Promise<void> => del(`/api/sessions/${enc(sessionId)}`),
+  deleteSession: (sessionId: string, worktree?: WorktreeDeleteChoice): Promise<void> =>
+    del(`/api/sessions/${enc(sessionId)}${buildQuery({ worktree })}`),
+  enableWorktree: (sessionId: string): Promise<Session> =>
+    postJson(`/api/sessions/${enc(sessionId)}/worktree`, {}),
+  disableWorktree: (sessionId: string): Promise<Session> =>
+    del(`/api/sessions/${enc(sessionId)}/worktree`),
   revertSessionTurn: (sessionId: string, messageId: string): Promise<RevertSessionResponse> =>
     postJson(`/api/sessions/${enc(sessionId)}/revert`, { message_id: messageId }),
   compactSession: (

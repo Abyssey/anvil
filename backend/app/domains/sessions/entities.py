@@ -111,6 +111,10 @@ class Session(BaseModel):
     project_id: str | None = None
     title: str
     workspace_path: str
+    workspace_kind: Literal["local", "worktree"] = "local"
+    source_workspace_path: str | None = None
+    worktree_branch: str | None = None
+    worktree_base_commit: str | None = None
     mode: RunMode = RunMode.ASK
     status: SessionStatus = SessionStatus.IDLE
     pending_interrupt: PendingInterrupt | None = None

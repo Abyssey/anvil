@@ -27,7 +27,7 @@ _STRIKE_NOTICE = (
 
 
 def _succeeded(res: ToolMessage) -> bool:
-    if getattr(res, "status", None) == "error":
+    if rc.is_tool_error(res):
         return False
     art = getattr(res, "artifact", None)
     if isinstance(art, dict) and type(c := art.get("exit_code")) is int:
@@ -72,7 +72,7 @@ class VerificationLoopMiddleware(AgentMiddleware):
             return res
         tr, tname = cat.verification_tracker, str(request.tool_call.get("name") or "")
         args = request.tool_call.get("args") or {}
-        is_err = isinstance(res, ToolMessage) and getattr(res, "status", None) == "error"
+        is_err = rc.is_tool_error(res)
         if tname in rc.WS_MUTATING_TOOLS:
             fp = str(args.get("file_path") or "")
             if not is_err and not fs.is_non_workspace_virtual_path(fp):

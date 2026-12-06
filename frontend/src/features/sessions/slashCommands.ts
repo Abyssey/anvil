@@ -14,7 +14,7 @@ export type ParsedSlashCommand =
 export const GRILL_ME_DEFAULT_PROMPT =
   "현재 작업의 요구사항과 핵심 설계 결정을 `ask_user` 인터뷰로 먼저 명확히 정리해줘.";
 
-export const BUILT_IN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
+const BUILT_IN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   {
     name: "compact",
     command: "/compact",

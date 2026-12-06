@@ -183,6 +183,21 @@ export const workbenchTheme = defineTheme({
         transitionProperty: 'transform, opacity, box-shadow',
       },
     },
+    tab: {
+      base: {
+        transitionProperty: 'none',
+      },
+    },
+    'tab-indicator': {
+      base: {
+        transitionProperty: 'opacity',
+      },
+    },
+    selector: {
+      base: {
+        transitionProperty: 'transform, opacity, box-shadow',
+      },
+    },
     banner: {
       base: {
         alignItems: 'center',

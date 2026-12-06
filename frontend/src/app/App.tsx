@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { AppErrorBoundary } from "@/shared/ui";
 import { SettingsDialog } from "@/features/agent";
-import { AddProjectDialog, ProjectMemoryDialog } from "@/features/projects";
+import { AddProjectDialog, ProjectMemoryDialog, useProjectsStore } from "@/features/workspace";
 import { useSessionsStore } from "@/features/sessions";
 import { SkillsDialog } from "@/features/skills";
 import { useWorkspaceStore } from "@/features/workspace";
@@ -11,7 +11,7 @@ import {
   selectProject,
 } from "@/app/orchestration/workbenchActions";
 import { WorkspaceShell } from "@/app/shell/WorkspaceShell";
-import { useWorkbenchUiStore } from "@/app/stores/workbenchUiStore";
+import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
 
 export function App() {
   const settingsOpen = useWorkbenchUiStore((s) => s.settingsOpen);
@@ -25,6 +25,7 @@ export function App() {
 
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
   const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
+  const activeProjectId = useProjectsStore((s) => s.activeProjectId);
   const setStreamError = useSessionsStore((s) => s.setStreamError);
 
   useEffect(() => {
@@ -53,6 +54,7 @@ export function App() {
       <SkillsDialog
         isOpen={skillsOpen}
         workspacePath={workspacePath}
+        projectId={activeProjectId}
         onClose={closeSkills}
       />
       <ProjectMemoryDialog

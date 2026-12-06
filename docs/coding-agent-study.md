@@ -588,10 +588,11 @@ flowchart LR
 
 - **`TodoListMiddleware`** *(LangChain 제공)*: `write_todos` 체크리스트 상태 관리
 - **`SteeringQueueMiddleware`** *(`steering_queue.py`, 직접 구현)*: 실행 도중 들어온 사용자 방향 전환 메시지(`SteeringInbox`)를 다음 모델 호출 직전(`abefore_model`)에 주입
-- **`RunPromptMiddleware`** *(`run_prompt.py`, 직접 구현)*: Prefix Cache 친화적 시스템 프롬프트 조립 및 소프트 스텝 제한 가드
+- **`RunPromptMiddleware`** *(`run_prompt.py`, 직접 구현)*: Prefix Cache 친화적 시스템 프롬프트 조립, 경량 2레벨 `<workspace_layout>` 맵(`workspace_search.py`), 소프트 스텝 제한(`300`) 가드
 - **`DynamicMemoryMiddleware`** *(`run_prompt.py`, 확장 구현)*: 매 턴 루트 `/AGENTS.md` 및 프로젝트 메모리 디스크 재로드
 - **`SubdirAgentsReadMiddleware`** *(`subdir_agents.py`, 직접 구현)*: 하위 디렉터리 파일 열람 시 로컬 `AGENTS.md` 지연 주입
 - **`LanguageGuardMiddleware`** *(`language_guard.py`, 직접 구현)*: 비허용 CJK 한자 누출 및 잘못된 `\uXXXX` `grep`/`sed` 차단 및 이력 정화
+- **`LoopGuardMiddleware`** *(`loop_guard.py`, 직접 구현)*: 동일 도구·인자 반복(3회 경고/5회 중단), `A↔B` 교차 루프, 연속 빈 탐색을 감지하는 행동 기반 루프 브레이커(`explorer` 비추론 고속 분리 + `PrunedFilesystemBackend` `node_modules`/`.venv` 가지치기와 함께 지능 저하 없이 지연과 루프를 억제)
 - **`ToolErrorMiddleware`** *(`tool_errors.py`, 직접 구현)*: 일반 도구 오류는 모델 자가 복구용 `ToolMessage`로 변환하되, LangGraph `GraphBubbleUp`(`interrupt`)과 `CancelledError`는 삼키지 않고 즉시 전파
 - **`ModelRetryMiddleware`** *(`model_retries.py`, 직접 구현)*: 일시적 네트워크 오류 백오프 재시도
 - **`GitEvidenceMiddleware`** *(`git_evidence.py`, 직접 구현)*: 턴 전 파일 스냅샷 캡처 및 변경 직후 단일 프로세스(`git status --porcelain=v2 --branch -z`)로 Git diff 추적
@@ -614,7 +615,7 @@ async with RunContext.activate(catalog):
         ...
 ```
 
-동일 세션에 동시에 중복 스트림 요청이 들어오는 경우는 FastAPI `EventSourceResponse`가 열리기 전 라우터 `Depends` 단계에서 인메모리 활성 셋으로 검사해 즉시 `409 SESSION_RUNNING`을 반환합니다.
+동일 세션에 동시에 중복 스트림 요청이 들어오는 경우는 `409 SESSION_RUNNING`으로 막되, 서로 다른 세션은 `Auto` 모드를 포함해 시작부터 모두 병렬로 실행됩니다. 대신 첫 워크스페이스 쓰기·비조회 `execute` 도구 호출 시점에만 `WorkspaceLeaseRegistry`에서 폴더 쓰기 리스를 최대 30초 대기로 지연 획득해 턴 종료(`finally`)까지 보유합니다(대기 초과 시 해당 도구 호출만 `ToolMessage(status="error")` + `workspace_busy` SSE 알림 반환; 동일 폴더 `Revert` 경합 시에만 `409 WORKSPACE_BUSY`). 또한 `FileReadTracker`가 세션 내 미열람·외부 수정 파일을 거부해 덮어쓰기를 방지하며, 빈 Git 세션은 `Local | Worktree`(`DATA_DIR/worktrees/<session_id>/`) 격리 모드로 전환해 같은 저장소에서도 완전히 분리된 파일트리·브랜치 위에서 작업할 수 있습니다. DB 동시성은 `SQLiteDatabase.lock` 공유 락과 `asyncio.to_thread` 오프로드로 보장하고, 프론트엔드는 세션별 `AbortController` · `streamingBySession` · `noticeBySession` 맵으로 화면 전환 시에도 백그라운드 스트림을 유지합니다.
 
 ### 6-3. 스트림 중단(`Abort`) 복구, 보안, AST 도메인 경계 (직접 구현)
 
@@ -645,7 +646,14 @@ async with RunContext.activate(catalog):
 
 ## Lessons Learned
 
-구현 초기의 단순한 가정과 실제로 부딪히며 검증한 엔지니어링 교훈을 정리합니다.
+구현 초기의 단순한 가정과 실제로 부딪히며 검증한 엔지니어링 교훈을 정리합니다. 멀티 세션 중단 버그와 코드/웹 점검 지연 원인의 세부 분석·벤치마크·회귀 테스트 매핑은 **[멀티 세션 멈춤 · 탐색 지연 상세 오답노트 (`docs/lessons-learned.md`)](lessons-learned.md)**에 별도 정리했습니다.
+
+- **화면 전환과 백그라운드 스트림 수명주기를 분리하고, 쓰기 리스·Read-before-Edit·Worktree를 결합해야 합니다**
+  - 프론트엔드 단일 `AbortController`가 뷰 전환(`resetActiveSessionView`) 시 백그라운드 SSE까지 끊고 있었으며, 백엔드는 `SQLiteDatabase.lock`과 LangGraph 체크포인터 락이 분리되어 있었습니다. 세션별 스트림 상태 맵과 공유 SQLite 락을 도입하고, 실행 시작 시점 `409` 대신 **도구 호출 단위 30초 지연 쓰기 리스(`WorkspaceLeaseRegistry`) + 엄격한 `Read-before-Edit`(`FileReadTracker`) + `ShellGuard.is_read_only_command` + `Local | Worktree` 격리**를 결합해 병렬성과 덮어쓰기 안전성을 모두 확보했습니다.
+- **에이전트가 느릴 때는 스텝 상한을 깎기 전에 도구 I/O 노이즈(`node_modules` 스캔)와 반복 루프 패턴부터 차단해야 합니다**
+  - 재귀 상한(`2500`) 자체가 아니라 `FilesystemBackend`의 `node_modules`/`.venv` 전수 스캔(`glob` `3.8s`, `grep` `15s` 타임아웃)과 잘린 결과로 인한 2차 루프가 진짜 병목이었습니다. `PrunedFilesystemBackend`로 탐색 대상을 `131x~154x` 가속하고, 2단계 `<workspace_layout>` Repo Map 선주입과 행동 기반 `LoopGuardMiddleware`로 불필요한 재탐색 루프만 선별 차단했습니다.
+- **`async def` 내부 동기 디스크 I/O 오프로드(`to_thread`)와 서브에이전트 역할별 `Thinking` 차등 배분이 체감 응답성을 좌우합니다**
+  - 비동기 함수 내부의 동기 파일 읽기/쓰기, 프로젝트 순차 스캔, 미승인 `Plan` 1단계 `capture_baseline()` 호출은 이벤트 루프를 직접 막습니다. 디스크 I/O를 `asyncio.to_thread` / `asyncio.gather`로 오프로드하고, 빠른 파일 검색 전용 `explorer` 서브에이전트에만 `disable_thinking=True`를 적용해 정확도 손실 없이 응답 지연을 줄였습니다.
 
 - **프롬프트 제약 대신 백엔드 권한을 물리적으로 분리해야 합니다**
   - 컨텍스트가 길어지면 모델은 *"수정하지 마라"*는 프롬프트 지시를 종종 어깁니다. 읽기 전용 모드에서는 `execute` 도구가 없는 백엔드를 마운트하고, 검증 규칙 파일은 미들웨어에서 물리적으로 쓰기 승인을 걸어야 오작동을 원천 차단할 수 있습니다.
@@ -668,9 +676,10 @@ async with RunContext.activate(catalog):
 
 ## 한계점 및 후속 과제
 
-이전 과제였던 **초장기 세션 문맥 압축(`Context Compaction`)**은 모델 `profile["max_input_tokens"]` 기반 85% 자동 요약·오프로드(`deepagents` `SummarizationMiddleware`)와 수동 `/compact [focus]` 요약 압축·컨텍스트 점유율 미터(`ContextUsageMeter`)로 구현을 마쳤습니다. 남은 확장 과제는 아래와 같습니다.
+이전 과제였던 **초장기 세션 문맥 압축(`Context Compaction`)**과 **Git Worktree 기반 병렬 에이전트 세션 격리**는 모두 구현을 완료했습니다:
+- **문맥 압축**: 모델 `profile["max_input_tokens"]` 기반 85% 자동 요약·오프로드(`deepagents` `SummarizationMiddleware`)와 수동 `/compact [focus]` 요약 압축·컨텍스트 점유율 미터(`ContextUsageMeter`).
+- **Git Worktree 병렬 격리**: 빈 Git 세션에서 `Local | Worktree` 단일 선택(`DATA_DIR/worktrees/<session_id>/`, `worktree-<id8>`, `.worktreeinclude` 미추적 파일 복사, clean 자동 정리, 변경 잔존 시 `Keep | Remove` 삭제 다이얼로그)을 제공하며, Local 세션 간 공존은 도구 호출 단위 30초 지연 쓰기 리스와 엄격한 Read-before-Edit로 보호합니다.
 
-### 1. Git Worktree 기반 병렬 에이전트 세션 격리
+### 향후 검토 과제: Worktree 반자동 병합 보조
 
-- 현재는 같은 로컬 저장소에 연결된 두 세션을 동시에 수정 모드로 돌리면 워킹 트리 파일이 서로 덮어쓰일 수 있어 세션별 순차 실행을 기본으로 합니다.
-- 세션마다 독립된 `git worktree` 브랜치를 자동 마운트해 여러 기능을 병렬로 구현·검증한 뒤 메인 브랜치로 병합하는 구조를 다음 확장 방향으로 구상하고 있습니다.
+- 현재는 Claude Code·Codex·Antigravity와 동일하게 worktree 변경 사항을 메인 브랜치에 반영하는 **병합(Merge)** 단계를 사용자 수동 제어로 둡니다. 추후 필요 시 충돌 해결 + 테스트 검증 + HITL 최종 승인을 거치는 선택적 병합 보조 흐름을 검토할 수 있습니다.

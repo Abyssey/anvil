@@ -2,9 +2,9 @@ import { ChatMessage, ChatMessageBubble, ChatToolCalls, Collapsible, Markdown, T
 import type { ReactNode } from "react";
 import { APP_NAME } from "@/shared/constants";
 import { MARKDOWN_PLUGINS, STREAMING_MARKDOWN_PLUGINS } from "@/shared/markdown";
-import type { GroupedToolBlock } from "../toolCallGroups";
+import type { GroupedToolBlock } from "../toolCallGrouping";
 import { ExplorationGroupView, toChatToolCallItem } from "./ExplorationGroupView";
-import { SubagentGroupView } from "./SubagentCardView";
+import { SubagentGroupView } from "./SubagentGroupView";
 
 export interface AssistantTurnMessageProps {
   metadata?: ReactNode;

@@ -3,13 +3,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { SettingsDialog, useAgentStore } from "@/features/agent";
-import { useArtifactsStore } from "@/features/artifacts";
-import { AddProjectDialog, useProjectsStore } from "@/features/projects";
+import { useArtifactsStore } from "@/features/agent";
+import { AddProjectDialog, useProjectsStore } from "@/features/workspace";
 import { useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { WorkspaceShell } from "../shell/WorkspaceShell";
-import { useWorkbenchUiStore, type RightDrawerTab } from "../stores/workbenchUiStore";
+import { useWorkbenchUiStore, type RightDrawerTab } from "../workbenchUiStore";
 
 const mockedActions = vi.hoisted(() => ({
   addProject: vi.fn().mockResolvedValue(undefined),
@@ -422,7 +422,28 @@ describe("Workspace UI (Astryx + HITL)", () => {
 
   it("renders 1x4 icon-only Skills, Memory, LLM Settings, and theme dock in SideNav footer while keeping pure view and Right inspector panels controls in header", () => {
     seedStores({
-      skills: { pinnedSkills: ["react-patterns"] },
+      skills: {
+        installedSkills: [
+          {
+            name: "react-patterns",
+            description: "React patterns",
+            scope: "global",
+            source_label: "global",
+            path: "/skills/react-patterns/SKILL.md",
+            deletable: true,
+            enabled: true,
+          },
+          {
+            name: "hidden-skill",
+            description: "Hidden when disabled",
+            scope: "global",
+            source_label: "global",
+            path: "/skills/hidden-skill/SKILL.md",
+            deletable: true,
+            enabled: false,
+          },
+        ],
+      },
       agent: { settings: { baseUrl: "", model: "", apiKey: "", enableThinking: true } },
     });
     renderWorkspace();
@@ -463,9 +484,12 @@ describe("Workspace UI (Astryx + HITL)", () => {
 
     expect(screen.queryByText("main")).not.toBeInTheDocument();
 
+    // Only enabled skills appear in the composer "/" slash command menu (zero legacy Pin chips)
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    input.textContent = "/";
+    fireEvent.input(input);
     expect(screen.getByText("/react-patterns")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Remove \/react-patterns/i }));
-    expect(useSkillsStore.getState().pinnedSkills).toEqual([]);
+    expect(screen.queryByText("/hidden-skill")).not.toBeInTheDocument();
   });
 
   it("highlights only the active SideNav footer icon tile when its modal is open", () => {

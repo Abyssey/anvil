@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { Badge, Banner, Button, CodeBlock, HStack, IconButton, StackItem, Tab, TabList, Text, VStack } from "@astryxdesign/core";
+import {
+  Badge, Banner, Button, CodeBlock, HStack, IconButton, StackItem,
+  Switch, Tab, TabList, Text, TextArea, VStack,
+} from "@astryxdesign/core";
 import { Heading } from "@astryxdesign/core/Heading";
-import { ArrowDownTrayIcon, ArrowLeftIcon, BookmarkIcon, TrashIcon } from "@heroicons/react/24/outline";
-import { ConfirmAlert, errMsg, ModalFrame, smIcon } from "@/shared/ui";
+import { ArrowDownTrayIcon, ArrowLeftIcon, PencilSquareIcon, TrashIcon } from "@heroicons/react/24/outline";
+import { formatErrorMessage } from "@/shared/errors";
+import { ConfirmAlert, ModalFrame, renderCompactIcon } from "@/shared/ui";
 import { skillsApi } from "../api";
 import { parseDirectSource } from "../skillSourceParser";
 import { useSkillsStore } from "../store";
 import type { CatalogTab, InstalledSkill, RemoteSkillSummary, SkillCatalogPage } from "../types";
 import { SkillsDiscoverPane, SkillsInstalledList } from "./SkillsTabs";
+import { SkillUploadPane } from "./SkillUploadPane";
 
-type MainSkillsTab = "installed" | "discover";
+type MainSkillsTab = "installed" | "upload" | "discover";
 type InstallScope = "global" | "workspace";
 type PreviewTarget = { kind: "installed"; skill: InstalledSkill } | { kind: "remote"; skill: RemoteSkillSummary };
 
@@ -17,14 +22,17 @@ interface PreviewState {
   title: string; subtitle: string; content: string; files: string[]; target: PreviewTarget;
 }
 
-export interface SkillsDialogProps { isOpen: boolean; workspacePath: string; onClose: () => void; }
+export interface SkillsDialogProps {
+  isOpen: boolean;
+  workspacePath: string;
+  projectId?: string | null;
+  onClose: () => void;
+}
 
-export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogProps) {
+export function SkillsDialog({ isOpen, workspacePath, projectId, onClose }: SkillsDialogProps) {
   const installedSkills = useSkillsStore((s) => s.installedSkills);
-  const pinnedSkills = useSkillsStore((s) => s.pinnedSkills);
-  const pinSkill = useSkillsStore((s) => s.pinSkill);
-  const unpinSkill = useSkillsStore((s) => s.unpinSkill);
   const refreshInstalledSkills = useSkillsStore((s) => s.refreshInstalledSkills);
+  const toggleSkillEnabled = useSkillsStore((s) => s.toggleSkillEnabled);
 
   const baseId = useId();
   const [mainTab, setMainTab] = useState<MainSkillsTab>("installed");
@@ -36,24 +44,37 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
   const [searchResults, setSearchResults] = useState<RemoteSkillSummary[] | null>(null);
   const [isLoadingDiscover, setIsLoadingDiscover] = useState(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [isEditingSkill, setIsEditingSkill] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [isSavingSkill, setIsSavingSkill] = useState(false);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<InstalledSkill | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
+  const [togglingName, setTogglingName] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const wsPath = workspacePath || undefined;
+  const pid = projectId || undefined;
 
   useEffect(() => {
     setPendingDelete(null);
-    if (isOpen) { setError(null); setNotice(null); void refreshInstalledSkills(wsPath); }
-    else setPreview(null);
-  }, [isOpen, wsPath, refreshInstalledSkills]);
+    if (isOpen) {
+      setError(null);
+      setNotice(null);
+      void refreshInstalledSkills(wsPath, pid);
+    } else {
+      setPreview(null);
+      setIsEditingSkill(false);
+    }
+  }, [isOpen, wsPath, pid, refreshInstalledSkills]);
 
   const runDiscover = useCallback(async (fallback: string, fn: () => Promise<void>) => {
     setIsLoadingDiscover(true);
     setError(null);
-    try { await fn(); } catch (err) { setError(errMsg(err, fallback)); } finally { setIsLoadingDiscover(false); }
+    try { await fn(); } catch (err) {
+      setError(`${formatErrorMessage(err, fallback)} (You can upload skills offline via the Upload tab.)`);
+    } finally { setIsLoadingDiscover(false); }
   }, []);
 
   const loadCatalog = useCallback((tab: CatalogTab, page = 0, append = false) =>
@@ -97,14 +118,16 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
   const openPreview = async (target: PreviewTarget) => {
     setIsLoadingPreview(true);
     setError(null);
+    setIsEditingSkill(false);
     try {
       const d = target.kind === "installed"
-        ? await skillsApi.getInstalledSkillDetail(target.skill.scope, target.skill.name, wsPath)
+        ? await skillsApi.getInstalledSkillDetail(target.skill.scope, target.skill.name, wsPath, pid)
         : await skillsApi.previewRemoteSkill(target.skill.source, target.skill.skill_id);
       const subtitle = "scope" in d ? `${d.scope} · ${d.source_label}` : `${d.source} (${d.skill_id})`;
       setPreview({ title: d.name, subtitle, content: d.content, files: d.files, target });
+      setEditDraft(d.content);
     } catch (err) {
-      setError(errMsg(err, target.kind === "installed" ? "Failed to load skill preview" : "Failed to preview remote skill"));
+      setError(formatErrorMessage(err, target.kind === "installed" ? "Failed to load skill preview" : "Failed to preview remote skill"));
     } finally {
       setIsLoadingPreview(false);
     }
@@ -115,10 +138,42 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
     setNotice(null);
     try {
       const msg = await fn();
-      await refreshInstalledSkills(wsPath);
+      await refreshInstalledSkills(wsPath, pid);
       setNotice(msg);
     } catch (err) {
-      setError(errMsg(err, fallback));
+      setError(formatErrorMessage(err, fallback));
+    }
+  };
+
+  const handleToggleEnabled = async (name: string, enabled: boolean) => {
+    if (!pid || togglingName) return;
+    setTogglingName(name);
+    setError(null);
+    try {
+      await toggleSkillEnabled(pid, name, enabled, wsPath);
+    } catch (err) {
+      setError(formatErrorMessage(err, "Failed to update skill state"));
+    } finally {
+      setTogglingName(null);
+    }
+  };
+
+  const handleSaveEditedSkill = async () => {
+    if (!preview || preview.target.kind !== "installed" || isSavingSkill) return;
+    const sk = preview.target.skill;
+    setIsSavingSkill(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await skillsApi.updateSkillContent(sk.scope, sk.name, editDraft, wsPath, pid);
+      await refreshInstalledSkills(wsPath, pid);
+      setPreview({ ...preview, content: updated.content, files: updated.files, target: { kind: "installed", skill: updated } });
+      setIsEditingSkill(false);
+      setNotice(`Saved changes to "${updated.name}".`);
+    } catch (err) {
+      setError(formatErrorMessage(err, "Failed to save SKILL.md"));
+    } finally {
+      setIsSavingSkill(false);
     }
   };
 
@@ -146,22 +201,11 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
     setIsDeleting(true);
     await runMutation("Failed to delete skill", async () => {
       await skillsApi.deleteSkill(s.scope, s.name, wsPath);
-      if (pinnedSkills.includes(s.name)) unpinSkill(s.name);
       if (preview?.title === s.name) setPreview(null);
       return `Removed "${s.name}" from ${s.scope} scope.`;
     });
     setPendingDelete(null);
     setIsDeleting(false);
-  };
-
-  const pinButton = (name: string) => {
-    const pinned = pinnedSkills.includes(name);
-    return (
-      <Button
-        label={pinned ? "Pinned" : "Pin"} variant={pinned ? "secondary" : "primary"} size="sm"
-        icon={smIcon(BookmarkIcon)} onClick={() => { pinSkill(name); onClose(); }}
-      />
-    );
   };
 
   const installControl = (s: RemoteSkillSummary) => {
@@ -170,7 +214,7 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
     return (
       <IconButton
         label="Install" tooltip={`Install ${s.name}`} variant="primary" size="sm"
-        icon={smIcon(ArrowDownTrayIcon)} isLoading={installingKey === key}
+        icon={renderCompactIcon(ArrowDownTrayIcon)} isLoading={installingKey === key}
         onClick={() => void handleInstallRemote(s.source, s.skill_id, key)}
       />
     );
@@ -178,14 +222,22 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
 
   const banners = (<>{error && <Banner status="error" title={error} />}{notice && <Banner status="success" title={notice} />}</>);
   const discoverSkills = searchQuery.trim().length >= 2 ? (searchResults ?? []) : (catalogPage?.skills ?? []);
+  const installedTarget = preview?.target.kind === "installed" ? preview.target.skill : null;
+  const previewSkill = installedTarget
+    ? (installedSkills.find((i) => i.name === installedTarget.name && i.scope === installedTarget.scope) ?? installedTarget)
+    : null;
 
   return (
     <>
       <ModalFrame
-        isOpen={isOpen} onClose={onClose} width={720} maxHeight="88dvh" title="Skills" isScrollable
+        isOpen={isOpen} onClose={onClose} width={740} maxHeight="88dvh" title="Skills" isScrollable
         footer={
           <HStack hAlign="between" vAlign="center" gap={2} width="100%">
-            <StackItem size="fill"><Text type="supporting" color="secondary">Tip: Pin a skill or type /skill-name at the start of a message.</Text></StackItem>
+            <StackItem size="fill">
+              <Text type="supporting" color="secondary">
+                Toggle skills per project. Active skills load on-demand or via /skill-name in chat.
+              </Text>
+            </StackItem>
             <StackItem size="static"><Button label="Done" variant="secondary" onClick={onClose} /></StackItem>
           </HStack>
         }
@@ -193,8 +245,19 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
         {preview ? (
           <VStack gap={3}>
             <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-              <Button label="Back to list" variant="ghost" size="sm" icon={smIcon(ArrowLeftIcon)} onClick={() => setPreview(null)} />
-              {preview.target.kind === "installed" ? pinButton(preview.target.skill.name) : installControl(preview.target.skill)}
+              <Button label="Back to list" variant="ghost" size="sm" icon={renderCompactIcon(ArrowLeftIcon)} onClick={() => { setPreview(null); setIsEditingSkill(false); }} />
+              {previewSkill ? (
+                <HStack gap={2} vAlign="center">
+                  <Switch
+                    size="sm" label={previewSkill.enabled === false ? "Disabled" : "Enabled"}
+                    value={previewSkill.enabled !== false} isDisabled={!pid || togglingName === previewSkill.name}
+                    onChange={(checked) => void handleToggleEnabled(previewSkill.name, checked)}
+                  />
+                  {(previewSkill.editable || previewSkill.deletable) && !isEditingSkill && (
+                    <Button label="Edit" variant="secondary" size="sm" icon={renderCompactIcon(PencilSquareIcon)} onClick={() => { setEditDraft(preview.content); setIsEditingSkill(true); }} />
+                  )}
+                </HStack>
+              ) : preview.target.kind === "remote" ? installControl(preview.target.skill) : null}
             </HStack>
             {banners}
             <VStack gap={0.5}>
@@ -204,38 +267,63 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
               </HStack>
               <Text type="supporting" color="secondary">{preview.subtitle}</Text>
             </VStack>
-            <CodeBlock code={preview.content} language="markdown" title="SKILL.md" width="100%" maxHeight="42dvh" isWrapped hasCopyButton />
+            {isEditingSkill ? (
+              <VStack gap={2} width="100%">
+                <TextArea label="SKILL.md content" isLabelHidden rows={14} width="100%" hasSpellCheck={false} value={editDraft} onChange={setEditDraft} />
+                <HStack hAlign="end" gap={2}>
+                  <Button label="Cancel" variant="ghost" size="sm" onClick={() => { setIsEditingSkill(false); setEditDraft(preview.content); }} />
+                  <Button label="Save Changes" variant="primary" size="sm" isLoading={isSavingSkill} onClick={() => void handleSaveEditedSkill()} />
+                </HStack>
+              </VStack>
+            ) : (
+              <CodeBlock code={preview.content} language="markdown" title="SKILL.md" width="100%" maxHeight="42dvh" isWrapped hasCopyButton />
+            )}
           </VStack>
         ) : (
           <VStack gap={3}>
             <TabList role="tablist" value={mainTab} size="sm" hasDivider onChange={(val) => { setMainTab(val as MainSkillsTab); setError(null); setNotice(null); }}>
               <Tab value="installed" panelId={`${baseId}-installed`} label={`Installed (${installedSkills.length})`} />
+              <Tab value="upload" panelId={`${baseId}-upload`} label="Upload" />
               <Tab value="discover" panelId={`${baseId}-discover`} label="Discover (skills.sh)" />
             </TabList>
             {banners}
             {mainTab === "installed" ? (
               <VStack id={`${baseId}-installed`} role="tabpanel" gap={2} height={320} isScrollable>
                 <SkillsInstalledList
-                  installedSkills={installedSkills} pinnedSkills={pinnedSkills} isLoadingPreview={isLoadingPreview}
+                  installedSkills={installedSkills} projectId={pid} togglingName={togglingName} isLoadingPreview={isLoadingPreview}
+                  onToggleEnabled={(name, enabled) => void handleToggleEnabled(name, enabled)}
                   onPreview={(skill) => void openPreview({ kind: "installed", skill })}
-                  renderActions={(s) => (
-                    <>
-                      {pinButton(s.name)}
-                      {s.deletable && <Button label="Delete" variant="ghost" size="sm" icon={smIcon(TrashIcon)} onClick={() => setPendingDelete(s)} />}
-                    </>
-                  )}
+                  renderActions={(s) => s.deletable ? <IconButton label={`Delete ${s.name}`} tooltip="Delete skill" variant="ghost" size="sm" icon={renderCompactIcon(TrashIcon)} onClick={() => setPendingDelete(s)} /> : null}
+                />
+              </VStack>
+            ) : mainTab === "upload" ? (
+              <VStack id={`${baseId}-upload`} role="tabpanel" gap={3}>
+                <SkillUploadPane
+                  workspacePath={workspacePath} targetScope={targetScope} onScopeChange={setTargetScope}
+                  onError={setError}
+                  onUploaded={async (inst) => {
+                    await refreshInstalledSkills(wsPath, pid);
+                    setNotice(`Uploaded "${inst.name}" into ${inst.scope} scope.`);
+                    setMainTab("installed");
+                  }}
                 />
               </VStack>
             ) : (
               <VStack id={`${baseId}-discover`} role="tabpanel" gap={3}>
                 <SkillsDiscoverPane
-                  workspacePath={workspacePath} catalogTab={catalogTab} onCatalogTabChange={setCatalogTab}
-                  targetScope={targetScope} onScopeChange={setTargetScope}
-                  searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} onSearchEnter={() => void runSearch(searchQuery)}
-                  directSource={directSource} onDirectSourceChange={setDirectSource} onDirectInstall={() => void handleDirectInstall()}
-                  installingKey={installingKey} discoverSkills={discoverSkills} isLoadingDiscover={isLoadingDiscover}
-                  catalogPage={catalogPage} onLoadMore={() => catalogPage && void loadCatalog(catalogTab, catalogPage.page + 1, true)}
-                  isLoadingPreview={isLoadingPreview} onPreviewRemote={(skill) => void openPreview({ kind: "remote", skill })} installControl={installControl}
+                  query={{ workspacePath, catalogTab, targetScope, searchQuery, directSource }}
+                  catalog={{ discoverSkills, catalogPage, installingKey, isLoadingDiscover, isLoadingPreview }}
+                  actions={{
+                    onCatalogTabChange: setCatalogTab,
+                    onScopeChange: setTargetScope,
+                    onSearchQueryChange: setSearchQuery,
+                    onSearchEnter: () => void runSearch(searchQuery),
+                    onDirectSourceChange: setDirectSource,
+                    onDirectInstall: () => void handleDirectInstall(),
+                    onLoadMore: () => catalogPage && void loadCatalog(catalogTab, catalogPage.page + 1, true),
+                    onPreviewRemote: (skill) => void openPreview({ kind: "remote", skill }),
+                    renderInstallControl: installControl,
+                  }}
                 />
               </VStack>
             )}
@@ -244,7 +332,7 @@ export function SkillsDialog({ isOpen, workspacePath, onClose }: SkillsDialogPro
       </ModalFrame>
       <ConfirmAlert
         isOpen={pendingDelete !== null} isBusy={isDeleting} title={`Delete skill "${pendingDelete?.name ?? ""}"?`}
-        description={pendingDelete ? `This removes "${pendingDelete.name}" from ${pendingDelete.scope} scope. You can reinstall it later from skills.sh.` : ""}
+        description={pendingDelete ? `This removes "${pendingDelete.name}" from ${pendingDelete.scope} scope.` : ""}
         actionLabel="Delete Skill" onCancel={() => setPendingDelete(null)} onConfirm={() => void handleConfirmDelete()}
       />
     </>

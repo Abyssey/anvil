@@ -12,7 +12,6 @@ from backend.app.shared.config import AppConfig
 from backend.app.shared.dependencies import LLMCredentialsDep
 from backend.app.shared.errors import (
     ArtifactNotFoundError,
-    CommandBlockedError,
     DomainError,
     InvalidInterruptResumeError,
     InvalidWorkspaceError,
@@ -82,7 +81,6 @@ def test_domain_errors_expose_status_and_codes() -> None:
     assert ArtifactNotFoundError("walkthrough").status_code == 404
     assert InvalidWorkspaceError("/missing").status_code == 400
     assert PathEscapeError("../secret").status_code == 403
-    assert CommandBlockedError("sudo rm").status_code == 403
     assert InvalidInterruptResumeError("none").status_code == 409
 
 

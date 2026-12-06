@@ -17,7 +17,9 @@ from backend.app.shared.errors import PathEscapeError
 _MAX_BYTES = 16 * 1024
 
 
-def _read_ancestors(ws: Path, start: Path, *, skip_root: bool, seen: set[str]) -> list[str]:
+def _read_ancestors(
+    ws: Path, start: Path, *, skip_root: bool, seen: set[str]
+) -> tuple[list[str], list[str]]:
     chain, cur = [], start.resolve()
     while True:
         if not cur.is_symlink():
@@ -25,7 +27,8 @@ def _read_ancestors(ws: Path, start: Path, *, skip_root: bool, seen: set[str]) -
         if cur == ws or cur.parent == cur:
             break
         cur = cur.parent
-    root_agents, additions, total = ws / "AGENTS.md", [], 0
+    root_agents, additions, newly_seen, total = ws / "AGENTS.md", [], [], 0
+    seen_local = set(seen)
     for cand in reversed(chain):
         if not cand.is_symlink():
             with suppress(OSError, ValueError):
@@ -33,15 +36,16 @@ def _read_ancestors(ws: Path, start: Path, *, skip_root: bool, seen: set[str]) -
                 rel = res.relative_to(ws).as_posix()
                 if (
                     res.is_file() and not (skip_root and res == root_agents)
-                    and str(res) not in seen
+                    and str(res) not in seen_local
                     and (sz := res.stat().st_size) <= _MAX_BYTES and total + sz <= _MAX_BYTES
                 ):
                     raw = res.read_bytes()
-                    seen.add(str(res))
+                    seen_local.add(str(res))
+                    newly_seen.append(str(res))
                     total += len(raw)
                     if txt := raw.decode("utf-8", errors="replace").strip():
                         additions.append(f'<agents_md path="/{rel}">\n{txt}\n</agents_md>')
-    return additions
+    return additions, newly_seen
 
 
 class SubdirAgentsReadMiddleware(AgentMiddleware):
@@ -76,7 +80,10 @@ class SubdirAgentsReadMiddleware(AgentMiddleware):
         seen = (
             set() if self._stateless else self._loaded_by_session.setdefault(cat.session_id, set())
         )
-        adds = await asyncio.to_thread(_read_ancestors, ws, start, skip_root=skip_r, seen=seen)
+        adds, new_paths = await asyncio.to_thread(
+            _read_ancestors, ws, start, skip_root=skip_r, seen=set(seen)
+        )
+        seen.update(new_paths)
         return (
             res.model_copy(update={"content": "\n\n".join([res.content, *adds])}) if adds else res
         )

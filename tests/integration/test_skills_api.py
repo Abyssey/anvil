@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import tarfile
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -13,8 +14,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.shell_guard import ShellGuard
-from backend.app.domains.agent.skill_mount import ReadOnlySkillMount
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.skill_mount import ReadOnlySkillMount
 from backend.app.domains.skills.entities import SkillInstallRequest
 from backend.app.domains.skills.frontmatter import (
     MAX_SKILL_FILE_SIZE,
@@ -571,6 +572,7 @@ def _build_skills_test_app(tmp_path: Path) -> tuple[FastAPI, Path]:
     bundled = tmp_path / "bundled"
     global_dir = tmp_path / "global"
     workspace = tmp_path / "workspace"
+    settings_root = tmp_path / "project_settings"
     workspace.mkdir()
     _write_local_skill(bundled, "codebase-onboarding", "Bundled onboarding.")
 
@@ -580,6 +582,7 @@ def _build_skills_test_app(tmp_path: Path) -> tuple[FastAPI, Path]:
         bundled_dir=bundled,
         global_dir=global_dir,
         registry_client=FakeSkillsRegistry(),
+        project_settings_root=settings_root,
     )
     app.dependency_overrides[get_skill_store] = lambda: store
     app.include_router(skills_router)
@@ -815,3 +818,217 @@ async def test_skill_store_normalizes_three_segment_and_github_url_sources(
         )
     )
     assert inst2.name == "react-patterns"
+
+
+def _make_zip_bytes(entries: list[tuple[str, bytes, bool]]) -> bytes:
+    """Build in-memory .zip archive where each entry is (arcname, data, is_symlink)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, data, is_sym in entries:
+            info = zipfile.ZipInfo(arcname)
+            info.external_attr = (0o120777 if is_sym else 0o100644) << 16
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_skills_upload_md_zip_overwrite_edit_and_security_guards(tmp_path: Path) -> None:
+    app, workspace = _build_skills_test_app(tmp_path)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Single SKILL.md upload -> global
+        v1_md = _skill_md("modern-web-guidance", "Modern web API guidance v1.")
+        up1 = await client.post(
+            "/api/skills/upload",
+            files={"file": ("SKILL.md", v1_md, "text/markdown")},
+            data={"scope": "global"},
+        )
+        assert up1.status_code == 201
+        body1 = up1.json()
+        assert body1["name"] == "modern-web-guidance"
+        assert body1["origin_source"] == "local-upload"
+        assert body1["origin_url"] is None
+        assert body1["editable"] is True
+
+        # 2. Collision without overwrite -> 409 SKILL_EXISTS; overwrite=true succeeds
+        v2_md = _skill_md("modern-web-guidance", "Modern web API guidance v2.")
+        dup = await client.post(
+            "/api/skills/upload",
+            files={"file": ("SKILL.md", v2_md, "text/markdown")},
+            data={"scope": "global", "overwrite": "false"},
+        )
+        assert dup.status_code == 409
+        assert dup.json()["error"]["code"] == "SKILL_EXISTS"
+
+        ov = await client.post(
+            "/api/skills/upload",
+            files={"file": ("SKILL.md", v2_md, "text/markdown")},
+            data={"scope": "global", "overwrite": "true"},
+        )
+        assert ov.status_code == 201
+        assert ov.json()["description"] == "Modern web API guidance v2."
+
+        # 3. Edit SKILL.md content (and enforce name match + bundled 403)
+        edited_md = _skill_md("modern-web-guidance", "Edited offline guidance.")
+        put_ok = await client.put(
+            "/api/skills/installed/global/modern-web-guidance",
+            json={"content": edited_md.decode("utf-8")},
+        )
+        assert put_ok.status_code == 200
+        assert put_ok.json()["description"] == "Edited offline guidance."
+
+        put_mismatch = await client.put(
+            "/api/skills/installed/global/modern-web-guidance",
+            json={"content": _skill_md("other-name", "Bad").decode("utf-8")},
+        )
+        assert put_mismatch.status_code == 400
+        assert put_mismatch.json()["error"]["code"] == "INVALID_SKILL_NAME"
+
+        put_bundled = await client.put(
+            "/api/skills/installed/bundled/codebase-onboarding",
+            json={"content": _skill_md("codebase-onboarding", "Nope").decode("utf-8")},
+        )
+        assert put_bundled.status_code == 403
+
+        # 4. Offline .skill zip package with nested reference file -> workspace
+        pkg_zip = _make_zip_bytes([
+            ("offline-helper/SKILL.md", _skill_md("offline-helper", "Zipped skill."), False),
+            ("offline-helper/references/forms.md", b"# Forms\nUse dialog.", False),
+        ])
+        up_zip = await client.post(
+            "/api/skills/upload",
+            files={"file": ("offline-helper.skill", pkg_zip, "application/zip")},
+            data={"scope": "workspace", "workspace_path": str(workspace)},
+        )
+        assert up_zip.status_code == 201
+        assert up_zip.json()["scope"] == "workspace"
+        expected_ref = (
+            workspace / ".agents" / "skills" / "offline-helper" / "references" / "forms.md"
+        )
+        assert expected_ref.is_file()
+
+        # 5. Zip-slip & symlink inside zip must fail cleanly with 400 UNSAFE_SKILL_ARCHIVE
+        slip_zip = _make_zip_bytes([
+            ("ok/SKILL.md", _skill_md("ok", "Valid"), False),
+            ("../../escape.txt", b"boom", False),
+        ])
+        r_slip = await client.post(
+            "/api/skills/upload",
+            files={"file": ("slip.zip", slip_zip, "application/zip")},
+            data={"scope": "global"},
+        )
+        assert r_slip.status_code == 400
+        assert r_slip.json()["error"]["code"] == "UNSAFE_SKILL_ARCHIVE"
+
+        sym_zip = _make_zip_bytes([
+            ("ok/SKILL.md", _skill_md("ok", "Valid"), False),
+            ("ok/leak", b"/etc/passwd", True),
+        ])
+        r_sym = await client.post(
+            "/api/skills/upload",
+            files={"file": ("sym.zip", sym_zip, "application/zip")},
+            data={"scope": "global"},
+        )
+        assert r_sym.status_code == 400
+        assert r_sym.json()["error"]["code"] == "UNSAFE_SKILL_ARCHIVE"
+
+
+@pytest.mark.asyncio
+async def test_project_skill_enable_disable_hides_from_mount_and_cleans_up_on_delete(
+    tmp_path: Path,
+) -> None:
+    from backend.app.main import create_app
+    from backend.app.shared.config import AppConfig
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    cfg = AppConfig.for_data_dir(tmp_path / ".data", default_workspace_path=repo_a)
+    app = create_app(config=cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            proj_a = (await client.post("/api/projects", json={"path": str(repo_a)})).json()
+            proj_b = (await client.post("/api/projects", json={"path": str(repo_b)})).json()
+
+            # Disable 'verify' ONLY in Project A
+            st = await client.patch(
+                "/api/skills/state",
+                json={"project_id": proj_a["id"], "name": "verify", "enabled": False},
+            )
+            assert st.status_code == 200
+            assert st.json()["disabled_skills"] == ["verify"]
+
+            list_a = {
+                s["name"]: s
+                for s in (
+                    await client.get(
+                        "/api/skills/installed",
+                        params={"workspace_path": str(repo_a), "project_id": proj_a["id"]},
+                    )
+                ).json()
+            }
+            list_b = {
+                s["name"]: s
+                for s in (
+                    await client.get(
+                        "/api/skills/installed",
+                        params={"workspace_path": str(repo_b), "project_id": proj_b["id"]},
+                    )
+                ).json()
+            }
+            assert list_a["verify"]["enabled"] is False
+            assert list_a["grill-me"]["enabled"] is True
+            assert list_b["verify"]["enabled"] is True
+
+            # Verify ReadOnlySkillMount completely hides disabled skills when active
+            from backend.app.domains.agent import AgentRunRequest
+            from backend.app.shared.llm_credentials import LLMCredentials
+
+            harness = app.state.container.harness
+            mount = ReadOnlySkillMount(cfg.bundled_skills_dir, global_skills_dir=cfg.skills_root)
+            creds = LLMCredentials(
+                base_url="http://localhost:8001/v1", model="m", api_key="sk-test"
+            )
+            cat_a = harness._build_run_catalog(
+                AgentRunRequest(
+                    session_id="s-a",
+                    workspace_path=repo_a,
+                    mode="ask",
+                    user_message="",
+                    creds=creds,
+                    project_id=proj_a["id"],
+                ),
+                (),
+            )
+            cat_b = harness._build_run_catalog(
+                AgentRunRequest(
+                    session_id="s-b",
+                    workspace_path=repo_b,
+                    mode="ask",
+                    user_message="",
+                    creds=creds,
+                    project_id=proj_b["id"],
+                ),
+                (),
+            )
+
+            async with RunContext.activate(cat_a):
+                ls_a = {e["path"].lstrip("/") for e in (mount.ls("/").entries or [])}
+                assert "verify" not in ls_a
+                assert "grill-me" in ls_a
+                assert mount.read("/verify/SKILL.md").error is not None
+
+            async with RunContext.activate(cat_b):
+                ls_b = {e["path"].lstrip("/") for e in (mount.ls("/").entries or [])}
+                assert "verify" in ls_b
+                assert mount.read("/verify/SKILL.md").file_data is not None
+
+            # Deleting Project A cleans up skill-settings.json along with its memory dir
+            settings_file = cfg.memories_root / "projects" / proj_a["id"] / "skill-settings.json"
+            assert settings_file.is_file()
+            del_a = await client.delete(f"/api/projects/{proj_a['id']}")
+            assert del_a.status_code == 204
+            assert not settings_file.exists()

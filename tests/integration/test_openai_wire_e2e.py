@@ -80,7 +80,12 @@ def test_real_openai_wire_sse_onboarding_and_plan_hitl(tmp_path: Path) -> None:
             ],
         ),
         WireTurn(content="Plan ready for review."),
-        # Plan mode after approve: edit file + execute shell command
+        # Plan mode after approve: read service.py before editing it
+        WireTurn(
+            reasoning="Inspecting service.py before applying edits.",
+            tool_calls=[{"name": "read_file", "args": {"file_path": "/service.py"}}],
+        ),
+        # Edit file + execute shell command
         WireTurn(
             reasoning="Applying approved edit.",
             tool_calls=[

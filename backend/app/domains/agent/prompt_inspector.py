@@ -9,7 +9,8 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from backend.app.domains.agent.middleware import run_prompt as rp
-from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.repo_map import build_compact_repo_map
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 from backend.app.domains.agent.subagents import SUBAGENT_PROMPTS
 from backend.app.shared import fs
 from backend.app.shared.errors import InvalidWorkspaceError, PathEscapeError
@@ -52,13 +53,19 @@ class PromptInspector:
             {"explorer": SUBAGENT_PROMPTS["explorer"]}
             if norm_mode == "ask" else dict(SUBAGENT_PROMPTS)
         )
+        repo_map, repo_agents = await asyncio.gather(
+            asyncio.to_thread(build_compact_repo_map, root),
+            asyncio.to_thread(_read_agents_md, root),
+        )
         return PromptPreviewResponse(
             workspace_path=str(root),
             mode=norm_mode,
             base_guidance=rp.BASE_AGENT_GUIDANCE,
             mode_prompt=rp.MODE_PROMPTS[norm_mode],
-            assembled_system_prompt=rp.build_assembled_system_prompt(norm_mode, str(root)),
-            repo_agents_md=await asyncio.to_thread(_read_agents_md, root),
+            assembled_system_prompt=rp.build_assembled_system_prompt(
+                norm_mode, str(root), repo_map=repo_map
+            ),
+            repo_agents_md=repo_agents,
             memory_template=rp.PROJECT_MEMORY_SYSTEM_PROMPT,
             subagent_prompts=subs,
         )

@@ -12,7 +12,7 @@ import {
   VStack,
 } from "@astryxdesign/core";
 import { StopIcon } from "@heroicons/react/24/outline";
-import { smIcon } from "@/shared/ui";
+import { renderCompactIcon } from "@/shared/ui";
 import { computeContextUsage } from "../contextUsage";
 import {
   buildSlashCommandList,
@@ -41,10 +41,8 @@ const PLACEHOLDER_BY_MODE: Record<RunMode, string> = {
 };
 
 export interface ComposerProps {
-  pinnedSkills: readonly string[];
   availableSkills?: readonly { name: string; description: string }[];
   contextWindowLimit?: number;
-  onUnpinSkill: (name: string) => void;
   onSetMode: (mode: RunMode) => Promise<void>;
   onSendMessage: (content: string, explicitPinnedSkills?: string[]) => Promise<void>;
   onCompactSession?: (focus?: string) => Promise<void>;
@@ -63,10 +61,8 @@ export interface ComposerProps {
 }
 
 export function Composer({
-  pinnedSkills,
   availableSkills = EMPTY_SKILLS,
   contextWindowLimit = 128_000,
-  onUnpinSkill,
   onSetMode,
   onSendMessage,
   onCompactSession,
@@ -313,10 +309,9 @@ export function Composer({
                 : PLACEHOLDER_BY_MODE[mode]
         }
         drawer={
-          pinnedSkills.length > 0 || queuedMessages.length > 0 ? (
+          queuedMessages.length > 0 ? (
             <QueuedMessagesDrawer
               queuedMessages={queuedMessages}
-              pinnedSkills={pinnedSkills}
               isStreaming={isStreaming}
               isQueuePaused={isQueuePaused}
               isNarrow={isNarrowComposer}
@@ -325,7 +320,6 @@ export function Composer({
               onSendQueuedMessageNow={onSendQueuedMessageNow}
               onEditQueuedMessage={onEditQueuedMessage}
               onRemoveQueuedMessage={onRemoveQueuedMessage}
-              onUnpinSkill={onUnpinSkill}
             />
           ) : undefined
         }
@@ -349,7 +343,7 @@ export function Composer({
                 tooltip="중지"
                 variant="ghost"
                 size="sm"
-                icon={smIcon(StopIcon)}
+                icon={renderCompactIcon(StopIcon)}
                 onClick={onStopStream}
               />
             </HStack>

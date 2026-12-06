@@ -20,7 +20,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 
@@ -178,8 +180,8 @@ def test_ask_mode_onboarding_stream_and_save_to_workspace(tmp_path: Path) -> Non
         assert client.get(f"/api/sessions/{sid}/artifacts").json()["artifacts"] == []
 
         # Seed a walkthrough via ArtifactStore to verify save-to-workspace path confinement
-        from backend.app.domains.artifacts.entities import ArtifactKind
-        from backend.app.domains.artifacts.store import ArtifactStore
+        from backend.app.domains.agent.artifacts.entities import ArtifactKind
+        from backend.app.domains.agent.artifacts.store import ArtifactStore
 
         ArtifactStore(cfg.artifacts_root).write_artifact(
             sid, ArtifactKind.WALKTHROUGH, "# Code Onboarding\n- Entrypoint: `app.py` (`greet`)"
@@ -244,6 +246,11 @@ def test_plan_mode_revise_approve_and_shell_hitl_and_sqlite_restart(tmp_path: Pa
                             ]
                         },
                     }
+                ]
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "/app.py"}},
                 ]
             ),
             ScriptedTurn(
@@ -410,16 +417,16 @@ async def test_stream_cancellation_recovers_session_status_and_saves_partial_mes
 
     import pytest
 
-    from backend.app.domains.agent.harness import DeepAgentHarness
+    from backend.app.domains.agent.artifacts.store import ArtifactStore
+    from backend.app.domains.agent.harness import AgentRunRequest, DeepAgentHarness
     from backend.app.domains.agent.stream_events import HarnessEvent
-    from backend.app.domains.artifacts.store import ArtifactStore
-    from backend.app.domains.projects.memory_store import ProjectMemoryStore
-    from backend.app.domains.projects.repository import SQLiteProjectRepository
-    from backend.app.domains.projects.service import ProjectService, WorkspaceGitMeta
     from backend.app.domains.sessions.entities import RunMode, SessionStatus
     from backend.app.domains.sessions.repository import SQLiteSessionRepository
     from backend.app.domains.sessions.service import SessionService
     from backend.app.domains.workspace.inspector import WorkspaceInspector
+    from backend.app.domains.workspace.project_memory_store import ProjectMemoryStore
+    from backend.app.domains.workspace.project_repository import SQLiteProjectRepository
+    from backend.app.domains.workspace.project_service import ProjectService
     from backend.app.shared.sqlite import SQLiteDatabase
 
     workspace = tmp_path / "repo"
@@ -434,30 +441,17 @@ async def test_stream_cancellation_recovers_session_status_and_saves_partial_mes
     store = ArtifactStore(cfg.artifacts_root)
     inspector = WorkspaceInspector()
 
-    async def _val_ws(p: str) -> WorkspaceGitMeta:
-        info = await inspector.validate_workspace(p)
-        return WorkspaceGitMeta(
-            path=info.path, name=info.name, is_git_repo=info.is_git_repo, branch=info.branch
-        )
-
     projects = ProjectService(
         default_workspace_path=cfg.default_workspace_path,
         repo=project_repo,
         memory_store=ProjectMemoryStore(cfg.memories_root),
-        validate_workspace=_val_ws,
+        validate_workspace=inspector.validate_workspace,
     )
 
     class _CancellingHarness(DeepAgentHarness):
         async def stream_run(  # type: ignore[override]
             self,
-            *,
-            session_id: str,
-            workspace_path: Path,
-            mode: str,
-            user_message: str,
-            creds: LLMCredentials,
-            project_id: str | None = None,
-            pinned_skills: list[str] | None = None,
+            request: AgentRunRequest,
         ) -> AsyncIterator[HarnessEvent]:
             yield HarnessEvent("thinking", {"text": "Inspecting tree..."})
             yield HarnessEvent(

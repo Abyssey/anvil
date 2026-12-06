@@ -76,6 +76,26 @@ def has_virtual_prefix(path: str, prefix: str) -> bool:
     return clean == target or clean.startswith(target + "/")
 
 
+CANONICAL_ARTIFACT_PATHS: frozenset[str] = frozenset({
+    "/artifacts/implementation_plan.md",
+    "/artifacts/task.md",
+    "/artifacts/walkthrough.md",
+})
+FRAMEWORK_ARTIFACT_OFFLOAD_PREFIXES: tuple[str, ...] = (
+    "/artifacts/large_tool_results/",
+    "/artifacts/conversation_history/",
+    "/artifacts/blobs/",
+)
+
+
+def is_framework_artifact_offload(path: str) -> bool:
+    """Return True only for internal DeepAgents tool/history offload files under /artifacts/."""
+    if has_dotdot(path):
+        return False
+    norm = normalize_virtual_path(path)
+    return norm.startswith(FRAMEWORK_ARTIFACT_OFFLOAD_PREFIXES)
+
+
 def is_non_workspace_virtual_path(path: str) -> bool:
     """Return True for virtual mounts (/artifacts, /memories, /skills) outside workspace."""
     return any(has_virtual_prefix(path, p) for p in ("artifacts", "memories", "skills"))

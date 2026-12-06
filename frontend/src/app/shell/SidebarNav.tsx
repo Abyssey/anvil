@@ -6,8 +6,8 @@ import {
   BookOpenIcon, Cog6ToothIcon, FolderPlusIcon, MoonIcon, PlusIcon, SparklesIcon, SunIcon, TrashIcon,
 } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
-import { smIcon } from "@/shared/ui";
-import type { Project } from "@/features/projects";
+import { renderCompactIcon } from "@/shared/ui";
+import type { Project } from "@/features/workspace";
 import type { Session, SessionStatus } from "@/features/sessions";
 
 const statusVariant = (s: SessionStatus): StatusDotVariant =>
@@ -27,7 +27,7 @@ export interface SidebarNavProps {
   skillsOpen: boolean;
   memoryOpen: boolean;
   settingsOpen: boolean;
-  pinnedSkillsCount: number;
+  enabledSkillsCount: number;
   isLlmConfigured: boolean;
   modelName: string;
   effectiveDark: boolean;
@@ -48,7 +48,7 @@ export function SidebarNav(p: SidebarNavProps) {
   const closeNavAnd = (fn: () => void) => () => { p.onCloseMobileNav(); fn(); };
   const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
   const dockItems = [
-    { label: "Skills", tooltip: p.pinnedSkillsCount > 0 ? `Skills (${p.pinnedSkillsCount} pinned)` : "Skills", active: p.skillsOpen, icon: SparklesIcon, onClick: closeNavAnd(p.onOpenSkills) },
+    { label: "Skills", tooltip: p.enabledSkillsCount > 0 ? `Skills (${p.enabledSkillsCount} active)` : "Skills", active: p.skillsOpen, icon: SparklesIcon, onClick: closeNavAnd(p.onOpenSkills) },
     { label: "Memory", tooltip: "Project Memory", active: p.memoryOpen, icon: BookOpenIcon, onClick: closeNavAnd(p.onOpenMemory) },
     { label: "LLM Settings", tooltip: p.isLlmConfigured ? `LLM Settings (${p.modelName})` : "Configure LLM Settings", active: p.settingsOpen, icon: Cog6ToothIcon, onClick: closeNavAnd(p.onOpenSettings) },
     { label: themeLabel, tooltip: undefined, active: false, icon: p.effectiveDark ? SunIcon : MoonIcon, onClick: p.onToggleColorMode },
@@ -60,7 +60,7 @@ export function SidebarNav(p: SidebarNavProps) {
       header={
         <VStack gap={2} padding={3}>
           <SideNavHeading heading={APP_NAME} />
-          <Button label="Add Project" variant="primary" width="100%" icon={smIcon(FolderPlusIcon)} onClick={closeNavAnd(p.onOpenAddProject)} />
+          <Button label="Add Project" variant="primary" width="100%" icon={renderCompactIcon(FolderPlusIcon)} onClick={closeNavAnd(p.onOpenAddProject)} />
           {p.workspaceError && <Text type="supporting" color="secondary">{p.workspaceError}</Text>}
         </VStack>
       }
@@ -75,9 +75,9 @@ export function SidebarNav(p: SidebarNavProps) {
                 subtitle={project.is_git_repo ? `git: ${project.branch}` : project.path}
                 endContent={
                   <HStack gap={1} vAlign="center">
-                    <IconButton label={`New session in ${project.name}`} tooltip="New session" variant="ghost" size="sm" icon={smIcon(PlusIcon)} onClick={closeNavAnd(() => p.onCreateSession(project.id))} />
+                    <IconButton label={`New session in ${project.name}`} tooltip="New session" variant="ghost" size="sm" icon={renderCompactIcon(PlusIcon)} onClick={closeNavAnd(() => p.onCreateSession(project.id))} />
                     {p.canDeleteProject && (
-                      <IconButton label={`Remove project ${project.name}`} tooltip="Remove project" variant="ghost" size="sm" icon={smIcon(TrashIcon)} onClick={() => p.onRequestDeleteProject(project)} />
+                      <IconButton label={`Remove project ${project.name}`} tooltip="Remove project" variant="ghost" size="sm" icon={renderCompactIcon(TrashIcon)} onClick={() => p.onRequestDeleteProject(project)} />
                     )}
                   </HStack>
                 }
@@ -90,7 +90,7 @@ export function SidebarNav(p: SidebarNavProps) {
                         endContent={<StatusDot variant={statusVariant(session.status)} label={session.status} />}
                         actions={
                           <IconButton
-                            label={`Delete ${session.title}`} tooltip="Delete session" variant="ghost" size="sm" icon={smIcon(TrashIcon)}
+                            label={`Delete ${session.title}`} tooltip="Delete session" variant="ghost" size="sm" icon={renderCompactIcon(TrashIcon)}
                             onClick={(e) => { e.stopPropagation(); p.onRequestDeleteSession(session); }}
                           />
                         }
@@ -114,7 +114,7 @@ export function SidebarNav(p: SidebarNavProps) {
           <HStack gap={1.5} vAlign="center" width="100%">
             {dockItems.map((item) => (
               <StackItem key={item.label} size="fill">
-                <IconButton label={item.label} tooltip={item.tooltip} variant={item.active ? "primary" : "secondary"} size="md" width="100%" icon={smIcon(item.icon)} onClick={item.onClick} />
+                <IconButton label={item.label} tooltip={item.tooltip} variant={item.active ? "primary" : "secondary"} size="md" width="100%" icon={renderCompactIcon(item.icon)} onClick={item.onClick} />
               </StackItem>
             ))}
           </HStack>

@@ -19,7 +19,8 @@ import {
   CheckIcon,
   Square2StackIcon,
 } from "@heroicons/react/24/outline";
-import { errMsg, ModalFrame, smIcon } from "@/shared/ui";
+import { formatErrorMessage } from "@/shared/errors";
+import { ModalFrame, renderCompactIcon } from "@/shared/ui";
 import { bindDiagramStage } from "./diagramStage";
 import type { MermaidRenderResult } from "./mermaidRenderer";
 
@@ -71,7 +72,7 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
         }
       } catch (err) {
         if (!cancelled) {
-          setRenderState({ status: "error", error: errMsg(err, "Failed to load Mermaid renderer.") });
+          setRenderState({ status: "error", error: formatErrorMessage(err, "Failed to load Mermaid renderer.") });
         }
       }
     })();
@@ -154,7 +155,7 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
       tooltip={copied ? "Copied" : "Copy Mermaid source"}
       variant="ghost"
       size="sm"
-      icon={smIcon(copied ? CheckIcon : Square2StackIcon)}
+      icon={renderCompactIcon(copied ? CheckIcon : Square2StackIcon)}
       onClick={() => void handleCopy()}
     />
   );
@@ -201,7 +202,7 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
                   tooltip="Expand diagram"
                   variant="ghost"
                   size="sm"
-                  icon={smIcon(ArrowsPointingOutIcon)}
+                  icon={renderCompactIcon(ArrowsPointingOutIcon)}
                   onClick={() => {
                     setExpandedViewMode("diagram");
                     setIsZoomed(false);
@@ -258,7 +259,7 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
                   tooltip="Reset to Fit (0 / double-click)"
                   variant="ghost"
                   size="sm"
-                  icon={smIcon(ArrowPathIcon)}
+                  icon={renderCompactIcon(ArrowPathIcon)}
                   onClick={() => resetZoomFnRef.current?.()}
                 />
               </StackItem>

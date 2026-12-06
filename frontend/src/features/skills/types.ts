@@ -8,12 +8,19 @@ export interface InstalledSkill {
   source_label: string;
   path: string;
   deletable: boolean;
+  editable?: boolean;
+  enabled?: boolean;
   license?: string | null;
   compatibility?: string | null;
   origin_source?: string | null;
   origin_skill_id?: string | null;
   origin_url?: string | null;
   installed_at?: string | null;
+}
+
+export interface SkillStateResponse {
+  project_id: string;
+  disabled_skills: string[];
 }
 
 export interface InstalledSkillDetail extends InstalledSkill {

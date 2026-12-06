@@ -6,6 +6,7 @@ import json
 import logging
 import shutil
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -13,10 +14,14 @@ from typing import Literal
 from backend.app.domains.skills import entities as e
 from backend.app.domains.skills import frontmatter as fm_mod
 from backend.app.domains.skills import registry_client as rc
+from backend.app.domains.skills.upload_parser import parse_uploaded_skill
+from backend.app.shared import fs
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
 
 logger = logging.getLogger(__name__)
 PROVENANCE_FILENAME = ".skill-meta.json"
+SKILL_SETTINGS_FILENAME = "skill-settings.json"
+
 
 def _validate_ws(ws_path: str | None) -> Path:
     if not ws_path or not ws_path.strip():
@@ -24,11 +29,15 @@ def _validate_ws(ws_path: str | None) -> Path:
     if not (res := Path(ws_path).expanduser().resolve()).is_dir():
         raise InvalidWorkspaceError(str(res))
     return res
+
+
 def _safe_name(name: str) -> str:
     try:
         return fm_mod.validate_skill_name(name)
     except ValueError as exc:
         raise DomainError(str(exc), 400, "INVALID_SKILL_NAME") from exc
+
+
 def _checked_dir(root: Path, name: str) -> Path:
     r = root.resolve()
     if (cand := r / name).is_symlink():
@@ -36,8 +45,10 @@ def _checked_dir(root: Path, name: str) -> Path:
     if (res := cand.resolve()).parent != r:
         raise PathEscapeError(name)
     return res
+
+
 def _read_entry(
-    sdir: Path, *, scope: e.SkillScope, label: str, deletable: bool
+    sdir: Path, *, scope: e.SkillScope, label: str, deletable: bool, disabled: frozenset[str]
 ) -> e.InstalledSkill | None:
     md = sdir / "SKILL.md"
     if sdir.is_symlink() or not sdir.is_dir() or md.is_symlink() or not md.is_file():
@@ -58,22 +69,31 @@ def _read_entry(
             ts = datetime.fromisoformat(rts)
     return e.InstalledSkill(
         name=fm.name, description=fm.description, scope=scope, source_label=label,
-        path=f"/skills/{sdir.name}/SKILL.md", deletable=deletable,
-        license=fm.license, compatibility=fm.compatibility,
+        path=f"/skills/{sdir.name}/SKILL.md", deletable=deletable, editable=deletable,
+        enabled=(fm.name not in disabled), license=fm.license, compatibility=fm.compatibility,
         origin_source=v if isinstance(v := prov.get("source"), str) else None,
         origin_skill_id=v if isinstance(v := prov.get("skill_id"), str) else None,
         origin_url=v if isinstance(v := prov.get("url"), str) else None, installed_at=ts,
     )
+
+
 def _write_pkg(
-    target_root: Path, pkg: rc.ExtractedSkillPackage, *, scope: e.SkillScope, label: str
+    target_root: Path, pkg: rc.ExtractedSkillPackage, *, scope: e.SkillScope, label: str,
+    overwrite: bool = True,
 ) -> e.InstalledSkill:
     sname, root = fm_mod.validate_skill_name(pkg.name), target_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     target = _checked_dir(root, sname)
-    now, url = datetime.now(UTC), f"https://skills.sh/{pkg.source}/{pkg.skill_id}"
+    if not overwrite and target.exists():
+        raise DomainError(
+            f"Skill '{sname}' already exists in '{scope}' scope.",
+            409, "SKILL_EXISTS", {"name": sname, "scope": scope},
+        )
+    now = datetime.now(UTC)
+    url = None if pkg.source == "local-upload" else f"https://skills.sh/{pkg.source}/{pkg.skill_id}"
     prov = {
         "source": pkg.source, "skill_id": pkg.skill_id, "name": sname,
-        "scope": scope, "installed_at": now.isoformat(), "url": url,
+        "scope": scope, "installed_at": now.isoformat(), **({"url": url} if url else {}),
     }
     tmp, bak = root / f".tmp-{sname}-{uuid.uuid4().hex[:8]}", None
     try:
@@ -98,17 +118,66 @@ def _write_pkg(
         raise
     return e.InstalledSkill(
         name=sname, description=pkg.description, scope=scope, source_label=label,
-        path=f"/skills/{sname}/SKILL.md", deletable=True, license=pkg.license,
-        compatibility=pkg.compatibility, origin_source=pkg.source,
+        path=f"/skills/{sname}/SKILL.md", deletable=True, editable=True, enabled=True,
+        license=pkg.license, compatibility=pkg.compatibility, origin_source=pkg.source,
         origin_skill_id=pkg.skill_id, origin_url=url, installed_at=now,
     )
 
+
+@dataclass(frozen=True)
+class SkillUploadRequest:
+    """Validated upload payload for installing a local skill archive or SKILL.md."""
+
+    filename: str
+    raw_bytes: bytes
+    scope: Literal["global", "workspace"]
+    workspace_path: str | None = None
+    overwrite: bool = False
+    skill_id: str | None = None
+
+
 class SkillStore:
     def __init__(
-        self, *, bundled_dir: Path, global_dir: Path, registry_client: rc.SkillsRegistryProtocol
+        self, *, bundled_dir: Path, global_dir: Path, registry_client: rc.SkillsRegistryProtocol,
+        project_settings_root: Path | None = None,
     ) -> None:
         self._bundled_dir, self._global_dir = bundled_dir.resolve(), global_dir.resolve()
         self._registry = registry_client
+        self._settings_root = project_settings_root.resolve() if project_settings_root else None
+
+    def _settings_file(self, project_id: str) -> Path:
+        if self._settings_root is None:
+            raise DomainError(
+                "Per-project skill settings storage is not configured.",
+                500, "SKILL_SETTINGS_UNAVAILABLE",
+            )
+        return fs.safe_child_dir(self._settings_root, project_id) / SKILL_SETTINGS_FILENAME
+
+    def get_disabled_skills(self, project_id: str | None) -> frozenset[str]:
+        if not project_id or not project_id.strip() or self._settings_root is None:
+            return frozenset()
+        with contextlib.suppress(PathEscapeError, OSError, ValueError):
+            path = fs.safe_child_dir(self._settings_root, project_id) / SKILL_SETTINGS_FILENAME
+            if path.is_file():
+                raw = json.loads(path.read_text("utf-8"))
+                vals = raw.get("disabled_skills") if isinstance(raw, dict) else None
+                if isinstance(vals, list):
+                    return frozenset(
+                        str(x).strip() for x in vals if isinstance(x, str) and x.strip()
+                    )
+        return frozenset()
+
+    def set_skill_enabled(self, project_id: str, name: str, enabled: bool) -> list[str]:
+        sname = _safe_name(name)
+        path = self._settings_file(project_id)
+        disabled = set(self.get_disabled_skills(project_id))
+        if enabled:
+            disabled.discard(sname)
+        else:
+            disabled.add(sname)
+        ordered = sorted(disabled)
+        fs.atomic_write(path, json.dumps({"disabled_skills": ordered}, indent=2) + "\n")
+        return ordered
 
     async def browse_catalog(
         self, *, tab: e.CatalogTab = "all-time", page: int = 0
@@ -123,12 +192,14 @@ class SkillStore:
     ) -> e.SkillPreview:
         src, sid = rc.normalize_skill_source_input(source, skill_id)
         return await self._registry.preview_remote_skill(source=src, skill_id=sid)
+
     def _managed_root(
         self, scope: Literal["global", "workspace"], ws_path: str | None
     ) -> tuple[Path, str]:
         if scope == "workspace":
             return (_validate_ws(ws_path) / ".agents/skills").resolve(), ".agents/skills"
         return self._global_dir.resolve(), "global"
+
     def _roots(
         self, scope: e.SkillScope | None, ws: str | None, *, strict_ws: bool = False
     ) -> list[tuple[Path, e.SkillScope, str, bool]]:
@@ -148,22 +219,28 @@ class SkillStore:
                     (w / ".claude/skills", "workspace", ".claude/skills", False),
                 ]
         return out
-    def list_installed(self, workspace_path: str | None = None) -> list[e.InstalledSkill]:
+
+    def list_installed(
+        self, workspace_path: str | None = None, *, project_id: str | None = None
+    ) -> list[e.InstalledSkill]:
+        dis = self.get_disabled_skills(project_id)
         return [
             it for root, sc, lbl, dl in self._roots(None, workspace_path) if root.is_dir()
             for ch in sorted(root.iterdir(), key=lambda p: p.name) if not ch.name.startswith(".")
-            and (it := _read_entry(ch, scope=sc, label=lbl, deletable=dl))
+            and (it := _read_entry(ch, scope=sc, label=lbl, deletable=dl, disabled=dis))
         ]
+
     def get_installed_detail(
-        self, scope: e.SkillScope, name: str, workspace_path: str | None = None
+        self, scope: e.SkillScope, name: str, workspace_path: str | None = None,
+        *, project_id: str | None = None,
     ) -> e.InstalledSkillDetail:
-        sname = _safe_name(name)
+        sname, dis = _safe_name(name), self.get_disabled_skills(project_id)
         for root, _, lbl, dl in self._roots(scope, workspace_path, strict_ws=scope == "workspace"):
             if not root.is_dir() or (target := root.resolve() / sname).is_symlink():
                 continue
             res, md = target.resolve(), target.resolve() / "SKILL.md"
             if res.parent == root.resolve() and md.is_file() and (
-                s := _read_entry(res, scope=scope, label=lbl, deletable=dl)
+                s := _read_entry(res, scope=scope, label=lbl, deletable=dl, disabled=dis)
             ):
                 files = sorted(
                     p.relative_to(res).as_posix() for p in res.rglob("*")
@@ -172,6 +249,7 @@ class SkillStore:
                 txt = md.read_text("utf-8", errors="replace")
                 return e.InstalledSkillDetail(**s.model_dump(), content=txt, files=files)
         raise DomainError(f"Skill '{sname}' not found in '{scope}'.", 404, "SKILL_NOT_FOUND")
+
     async def install(self, req: e.SkillInstallRequest) -> e.InstalledSkill:
         root, lbl = self._managed_root(req.scope, req.workspace_path)
         pkg = await self._registry.fetch_skill_archive(
@@ -183,6 +261,47 @@ class SkillStore:
             "scope": inst.scope, "source": pkg.source, "skill_id": pkg.skill_id,
         })
         return inst
+
+    async def upload(self, request: SkillUploadRequest) -> e.InstalledSkill:
+        root, label = self._managed_root(request.scope, request.workspace_path)
+        pkg = await asyncio.to_thread(
+            parse_uploaded_skill, request.filename, request.raw_bytes, skill_id=request.skill_id
+        )
+        installed = await asyncio.to_thread(
+            _write_pkg, root, pkg, scope=request.scope, label=label, overwrite=request.overwrite
+        )
+        logger.info("skills.uploaded", extra={
+            "event": "skills.uploaded", "skill_name": installed.name,
+            "scope": installed.scope, "upload_filename": request.filename,
+        })
+        return installed
+
+    async def update_content(
+        self, scope: e.SkillScope, name: str, content: str, workspace_path: str | None = None,
+        *, project_id: str | None = None,
+    ) -> e.InstalledSkillDetail:
+        if scope == "bundled":
+            raise DomainError("Bundled skills are read-only.", 403, "BUNDLED_SKILL_PROTECTED")
+        sname = _safe_name(name)
+        root, _ = self._managed_root(scope, workspace_path)
+        res = _checked_dir(root, sname)
+        md = res / "SKILL.md"
+        if md.is_symlink() or not md.is_file():
+            raise DomainError(f"Skill '{sname}' not found in '{scope}'.", 404, "SKILL_NOT_FOUND")
+        try:
+            fm = fm_mod.parse_skill_frontmatter(content, strict_name=True)
+        except ValueError as exc:
+            raise DomainError(str(exc), 400, "INVALID_SKILL_METADATA") from exc
+        if fm.name != sname:
+            raise DomainError(
+                f"Skill frontmatter name '{fm.name}' must match '{sname}'.",
+                400, "INVALID_SKILL_NAME",
+            )
+        await asyncio.to_thread(fs.atomic_write, md, content)
+        return await asyncio.to_thread(
+            self.get_installed_detail, scope, sname, workspace_path, project_id=project_id
+        )
+
     async def delete(
         self, scope: e.SkillScope, name: str, workspace_path: str | None = None
     ) -> None:

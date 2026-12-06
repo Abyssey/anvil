@@ -717,6 +717,18 @@
     --tree-list-indent: 16px;
   }
 
+  .astryx-tab {
+    transition-property: none;
+  }
+
+  .astryx-tab-indicator {
+    transition-property: opacity;
+  }
+
+  .astryx-selector {
+    transition-property: transform, opacity, box-shadow;
+  }
+
   .astryx-banner {
     align-items: center;
   }

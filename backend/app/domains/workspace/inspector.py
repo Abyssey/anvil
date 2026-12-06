@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import shutil
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -17,12 +18,13 @@ from backend.app.domains.workspace.entities import (
     WorkspaceDiffResponse,
     WorkspaceInfo,
 )
-from backend.app.domains.workspace.git_cli import run_git
 from backend.app.shared import fs
 from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
+from backend.app.shared.git_cli import run_git
 
 _MAX_PREVIEW_BYTES = 200_000
+_MAX_EDIT_BYTES = 1_000_000
 _WS_IGNORED = frozenset({
     ".git", "node_modules", ".venv", "__pycache__", "dist", ".data", ".pytest_cache"
 })
@@ -67,11 +69,41 @@ def _untracked_diffs(root: Path, seen: set[str], status_raw: str) -> list[FileDi
 class WorkspaceInspector:
     """Inspect directories, files, and Git diffs confined strictly inside a workspace."""
 
+    def __init__(self, *, assert_workspace_writable: Callable[[str], None] | None = None) -> None:
+        self._assert_writable = assert_workspace_writable
+
     @staticmethod
     def _resolve_root(workspace_path: str) -> Path:
         if not (cand := Path(workspace_path).expanduser().resolve()).is_dir():
             raise InvalidWorkspaceError(workspace_path)
         return cand
+
+    def _resolve_mutable(self, workspace_path: str, rel_path: str) -> tuple[Path, Path, str]:
+        root = self._resolve_root(workspace_path)
+        if self._assert_writable is not None:
+            self._assert_writable(str(root))
+        target, norm = fs.resolve_lexical_confined(root, rel_path)
+        cur = target.parent
+        while cur != root and root in cur.parents:
+            if cur.is_symlink():
+                raise PathEscapeError(rel_path)
+            cur = cur.parent
+        low = norm.lower().strip("/")
+        if low == ".git" or low.startswith(".git/"):
+            raise _derr("Modifying .git internals is not allowed.", 403, "PROTECTED_WORKSPACE_PATH")
+        return root, target, norm
+
+    @staticmethod
+    def _ensure_no_file_ancestor(root: Path, target: Path) -> None:
+        cur = target.parent
+        while cur != root and root in cur.parents:
+            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+                raise _derr(
+                    f"Parent path '{cur.relative_to(root).as_posix()}' is an existing file.",
+                    409,
+                    "PATH_CONFLICT",
+                )
+            cur = cur.parent
 
     @staticmethod
     async def _is_git_repo(root: Path) -> bool:
@@ -153,6 +185,79 @@ class WorkspaceInspector:
             raise InvalidWorkspaceError(rel_path, reason="File not found")
         return target
 
+    async def write_file(
+        self, workspace_path: str, rel_path: str, content: str, *, create_only: bool = False
+    ) -> FilePreview:
+        encoded = content.encode("utf-8")
+        if len(encoded) > _MAX_EDIT_BYTES:
+            raise _derr(f"File content exceeds {_MAX_EDIT_BYTES} bytes.", 413, "FILE_TOO_LARGE")
+        if "\x00" in content:
+            raise _derr(
+                "Binary NUL bytes are not supported in text editor.",
+                400,
+                "INVALID_FILE_CONTENT",
+            )
+        root, target, norm = self._resolve_mutable(workspace_path, rel_path)
+        if target.is_symlink():
+            raise PathEscapeError(rel_path)
+        self._ensure_no_file_ancestor(root, target)
+        if target.is_dir():
+            raise _derr(f"Cannot overwrite existing directory '{norm}'.", 409, "PATH_CONFLICT")
+        if create_only and target.exists():
+            raise _derr(f"File '{norm}' already exists.", 409, "PATH_CONFLICT")
+        await asyncio.to_thread(fs.atomic_write, target, encoded)
+        return FilePreview(
+            path=norm, content=content, is_binary=False, truncated=False, size=len(encoded)
+        )
+
+    async def create_folder(self, workspace_path: str, rel_path: str) -> TreeNode:
+        root, target, norm = self._resolve_mutable(workspace_path, rel_path)
+        if target.is_symlink():
+            raise PathEscapeError(rel_path)
+        self._ensure_no_file_ancestor(root, target)
+        if target.exists() and not target.is_dir():
+            raise _derr(f"A file already exists at '{norm}'.", 409, "PATH_CONFLICT")
+        try:
+            await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise _derr(f"Failed to create folder: {exc}", 400, "DIRECTORY_CREATE_FAILED") from exc
+        return TreeNode(name=target.name, path=norm, is_dir=True, size=0, children=[])
+
+    async def move_entry(
+        self, workspace_path: str, src_path: str, dst_path: str
+    ) -> tuple[str, str]:
+        root, src, src_norm = self._resolve_mutable(workspace_path, src_path)
+        _, dst, dst_norm = self._resolve_mutable(workspace_path, dst_path)
+        if not (src.exists() or src.is_symlink()):
+            raise _derr(f"Source path not found: {src_norm}", 404, "FILE_NOT_FOUND")
+        if src_norm == dst_norm:
+            return src_norm, dst_norm
+        if dst_norm.startswith(f"{src_norm}/"):
+            raise _derr("Cannot move a folder into itself.", 400, "INVALID_MOVE_TARGET")
+        if dst.exists() or dst.is_symlink():
+            raise _derr(f"Destination already exists: {dst_norm}", 409, "PATH_CONFLICT")
+        self._ensure_no_file_ancestor(root, dst)
+
+        def _move() -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+
+        await asyncio.to_thread(_move)
+        return src_norm, dst_norm
+
+    async def delete_entry(self, workspace_path: str, rel_path: str) -> None:
+        _, target, norm = self._resolve_mutable(workspace_path, rel_path)
+        if not (target.exists() or target.is_symlink()):
+            raise _derr(f"Path not found: {norm}", 404, "FILE_NOT_FOUND")
+
+        def _remove() -> None:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+
+        await asyncio.to_thread(_remove)
+
     async def get_diff(self, workspace_path: str) -> WorkspaceDiffResponse:
         root = self._resolve_root(workspace_path)
         if not await self._is_git_repo(root):
@@ -185,6 +290,8 @@ class WorkspaceInspector:
         self, workspace_path: str, *, files: list[str] | None = None
     ) -> WorkspaceDiffResponse:
         root = self._resolve_root(workspace_path)
+        if self._assert_writable is not None:
+            self._assert_writable(str(root))
         if not await self._is_git_repo(root):
             raise _derr("Workspace is not a Git repository.", 400, "GIT_REPO_REQUIRED")
         untracked: list[Path] = []

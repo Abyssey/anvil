@@ -5,6 +5,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 from backend.app.domains.agent.middleware import (
     language_guard,
+    loop_guard,
     model_retries,
     read_only_guard,
     subdir_agents,
@@ -28,17 +29,25 @@ _SPECS = (
 )
 
 
-def build_subagents(*, mode: str, model: BaseChatModel) -> list[SubAgent]:
-    mws = [
-        read_only_guard.ReadOnlyToolGuardMiddleware(), language_guard.LanguageGuardMiddleware(),
+def build_subagents(
+    *, mode: str, model: BaseChatModel, explorer_model: BaseChatModel | None = None,
+    explorer_max_calls: int = 35, reviewer_max_calls: int = 40,
+) -> list[SubAgent]:
+    common = [
+        language_guard.LanguageGuardMiddleware(),
+        loop_guard.LoopGuardMiddleware(scope="subagent"),
         subdir_agents.SubdirAgentsReadMiddleware(stateless_per_call=True),
         tool_errors.ToolErrorMiddleware(), model_retries.ModelRetryMiddleware(),
     ]
     extra = {} if mode == "ask" else {"permissions": None}
-    return [
-        {
+    specs = _SPECS if mode in {"plan", "auto"} else _SPECS[:1]
+    out: list[SubAgent] = []
+    for name, desc, prompt in specs:
+        sub_model = (explorer_model or model) if name == "explorer" else model
+        cap = explorer_max_calls if name == "explorer" else reviewer_max_calls
+        mws = [read_only_guard.ReadOnlyToolGuardMiddleware(max_calls=cap), *common]
+        out.append({
             "name": name, "description": desc, "system_prompt": prompt,
-            "model": model, "middleware": list(mws), **extra,  # type: ignore[typeddict-item]
-        }
-        for name, desc, prompt in (_SPECS if mode in {"plan", "auto"} else _SPECS[:1])
-    ]
+            "model": sub_model, "middleware": mws, **extra,  # type: ignore[typeddict-item]
+        })
+    return out

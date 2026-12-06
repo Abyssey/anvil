@@ -16,11 +16,11 @@ from langchain_core.messages import SystemMessage
 
 from backend.app.domains.agent.model_adapter import ModelFactory
 from backend.app.domains.agent.run_context import RunCatalog, RunContext
-from backend.app.domains.agent.sandbox_mounts import (
+from backend.app.domains.agent.sandbox.sandbox_mounts import (
     GuardedLocalShellSandbox,
     VirtualWorkspaceRouter,
 )
-from backend.app.domains.agent.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
@@ -31,7 +31,9 @@ class _FakeModelFactory(ModelFactory):
     def __init__(self, model: ScriptedReasoningChatModel) -> None:
         self._model = model
 
-    def build(self, creds: LLMCredentials) -> ScriptedReasoningChatModel:
+    def build(
+        self, creds: LLMCredentials, *, disable_thinking: bool = False
+    ) -> ScriptedReasoningChatModel:
         return self._model
 
 
@@ -672,7 +674,7 @@ def test_project_memory_store_rejects_path_traversal_and_subdir_clear_session(
     tmp_path: Path,
 ) -> None:
     from backend.app.domains.agent.middleware.subdir_agents import SubdirAgentsReadMiddleware
-    from backend.app.domains.projects.memory_store import ProjectMemoryStore
+    from backend.app.domains.workspace.project_memory_store import ProjectMemoryStore
     from backend.app.shared.errors import PathEscapeError
 
     store = ProjectMemoryStore(tmp_path / "memories")

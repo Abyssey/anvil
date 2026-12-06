@@ -7,11 +7,13 @@ export type { LLMSettings };
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -35,13 +37,14 @@ export function buildQuery(params: Record<string, string | number | undefined>):
 async function parseErrorResponse(res: Response): Promise<ApiError> {
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; details?: Record<string, unknown> };
       detail?: string;
     };
     return new ApiError(
       res.status,
       body.error?.code ?? `HTTP_${res.status}`,
       body.error?.message ?? body.detail ?? `Request failed (${res.status})`,
+      body.error?.details,
     );
   } catch {
     return new ApiError(res.status, `HTTP_${res.status}`, `Request failed (${res.status})`);
@@ -58,6 +61,9 @@ export const sendJson = <T>(method: string, url: string, body: unknown): Promise
   fetchJson(url, { method, headers: JSON_HEADERS, body: JSON.stringify(body) });
 
 export const postJson = <T>(url: string, body: unknown): Promise<T> => sendJson("POST", url, body);
+
+export const postFormData = <T>(url: string, body: FormData): Promise<T> =>
+  fetchJson(url, { method: "POST", body });
 
 export const del = <T = void>(url: string): Promise<T> => fetchJson(url, { method: "DELETE" });
 

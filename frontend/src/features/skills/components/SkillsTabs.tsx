@@ -9,6 +9,7 @@ import {
   SegmentedControl,
   SegmentedControlItem,
   StackItem,
+  Switch,
   Text,
   TextInput,
   VStack,
@@ -16,14 +17,23 @@ import {
 } from "@astryxdesign/core";
 import { ArrowDownTrayIcon, EyeIcon, MagnifyingGlassIcon, SparklesIcon } from "@heroicons/react/24/outline";
 import { type ReactNode } from "react";
-import { smIcon } from "@/shared/ui";
+import { renderCompactIcon } from "@/shared/ui";
 import type { CatalogTab, InstalledSkill, RemoteSkillSummary, SkillCatalogPage, SkillScope } from "../types";
 
-export const SCOPE_VARIANTS: Record<SkillScope, BadgeVariant> = { workspace: "success", global: "info", bundled: "neutral" };
+const SCOPE_VARIANTS: Record<SkillScope, BadgeVariant> = {
+  workspace: "success",
+  global: "info",
+  bundled: "neutral",
+};
 const fmtInstalls = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-export function SkillListCard({
-  name, badges, subtext, isLoadingPreview, onPreview, extraActions,
+function SkillListCard({
+  name,
+  badges,
+  subtext,
+  isLoadingPreview,
+  onPreview,
+  extraActions,
 }: {
   name: string;
   badges: ReadonlyArray<readonly [string, BadgeVariant] | false>;
@@ -39,8 +49,8 @@ export function SkillListCard({
           <Text type="label" weight="semibold">{name}</Text>
           {badges.map((b) => b && <Badge key={b[0]} label={b[0]} variant={b[1]} />)}
         </HStack>
-        <HStack gap={1} vAlign="center">
-          <ButtonCardPreview isLoading={isLoadingPreview} onClick={onPreview} />
+        <HStack gap={1.5} vAlign="center">
+          <Button label="Preview" variant="ghost" size="sm" icon={renderCompactIcon(EyeIcon)} isLoading={isLoadingPreview} onClick={onPreview} />
           {extraActions}
         </HStack>
       </HStack>
@@ -49,16 +59,20 @@ export function SkillListCard({
   );
 }
 
-function ButtonCardPreview({ isLoading, onClick }: { isLoading: boolean; onClick: () => void }) {
-  return <Button label="Preview" variant="ghost" size="sm" icon={smIcon(EyeIcon)} isLoading={isLoading} onClick={onClick} />;
-}
-
 export function SkillsInstalledList({
-  installedSkills, pinnedSkills, isLoadingPreview, onPreview, renderActions,
+  installedSkills,
+  projectId,
+  togglingName,
+  isLoadingPreview,
+  onToggleEnabled,
+  onPreview,
+  renderActions,
 }: {
   installedSkills: InstalledSkill[];
-  pinnedSkills: string[];
+  projectId?: string | null;
+  togglingName: string | null;
   isLoadingPreview: boolean;
+  onToggleEnabled: (name: string, enabled: boolean) => void;
   onPreview: (s: InstalledSkill) => void;
   renderActions: (s: InstalledSkill) => ReactNode;
 }) {
@@ -68,7 +82,7 @@ export function SkillsInstalledList({
         isCompact
         icon={<Icon icon={SparklesIcon} size="md" color="secondary" />}
         title="No skills installed"
-        description="Switch to Discover to browse or install skills from skills.sh."
+        description="Use Upload for offline .zip/.md packages or Discover to install from skills.sh."
       />
     );
   }
@@ -78,11 +92,28 @@ export function SkillsInstalledList({
         <Card key={`${s.scope}:${s.name}`} padding={3}>
           <SkillListCard
             name={s.name}
-            badges={[[s.scope, SCOPE_VARIANTS[s.scope]], !s.deletable && ["Protected", "neutral"], pinnedSkills.includes(s.name) && ["Pinned", "purple"]]}
+            badges={[
+              [s.scope, SCOPE_VARIANTS[s.scope]],
+              !s.deletable && ["Protected", "neutral"],
+              s.enabled === false && ["Disabled", "neutral"],
+            ]}
             subtext={s.description}
             isLoadingPreview={isLoadingPreview}
             onPreview={() => onPreview(s)}
-            extraActions={renderActions(s)}
+            extraActions={
+              <>
+                <Switch
+                  size="sm"
+                  label={`Enable ${s.name}`}
+                  isLabelHidden
+                  value={s.enabled !== false}
+                  isLoading={togglingName === s.name}
+                  isDisabled={!projectId}
+                  onChange={(checked) => onToggleEnabled(s.name, checked)}
+                />
+                {renderActions(s)}
+              </>
+            }
           />
         </Card>
       ))}
@@ -90,32 +121,49 @@ export function SkillsInstalledList({
   );
 }
 
-export function SkillsDiscoverPane({
-  workspacePath, catalogTab, onCatalogTabChange, targetScope, onScopeChange,
-  searchQuery, onSearchQueryChange, onSearchEnter, directSource, onDirectSourceChange,
-  onDirectInstall, installingKey, discoverSkills, isLoadingDiscover, catalogPage,
-  onLoadMore, isLoadingPreview, onPreviewRemote, installControl,
-}: {
+export interface SkillsDiscoverQueryState {
   workspacePath: string;
   catalogTab: CatalogTab;
-  onCatalogTabChange: (t: CatalogTab) => void;
   targetScope: "global" | "workspace";
-  onScopeChange: (s: "global" | "workspace") => void;
   searchQuery: string;
-  onSearchQueryChange: (v: string) => void;
-  onSearchEnter: () => void;
   directSource: string;
-  onDirectSourceChange: (v: string) => void;
-  onDirectInstall: () => void;
-  installingKey: string | null;
+}
+
+export interface SkillsDiscoverCatalogState {
   discoverSkills: RemoteSkillSummary[];
-  isLoadingDiscover: boolean;
   catalogPage: SkillCatalogPage | null;
-  onLoadMore: () => void;
+  installingKey: string | null;
+  isLoadingDiscover: boolean;
   isLoadingPreview: boolean;
-  onPreviewRemote: (s: RemoteSkillSummary) => void;
-  installControl: (s: RemoteSkillSummary) => ReactNode;
+}
+
+export interface SkillsDiscoverActions {
+  onCatalogTabChange: (tab: CatalogTab) => void;
+  onScopeChange: (scope: "global" | "workspace") => void;
+  onSearchQueryChange: (value: string) => void;
+  onSearchEnter: () => void;
+  onDirectSourceChange: (value: string) => void;
+  onDirectInstall: () => void;
+  onLoadMore: () => void;
+  onPreviewRemote: (skill: RemoteSkillSummary) => void;
+  renderInstallControl: (skill: RemoteSkillSummary) => ReactNode;
+}
+
+export function SkillsDiscoverPane({
+  query,
+  catalog,
+  actions,
+}: {
+  query: SkillsDiscoverQueryState;
+  catalog: SkillsDiscoverCatalogState;
+  actions: SkillsDiscoverActions;
 }) {
+  const { workspacePath, catalogTab, targetScope, searchQuery, directSource } = query;
+  const { discoverSkills, catalogPage, installingKey, isLoadingDiscover, isLoadingPreview } = catalog;
+  const {
+    onCatalogTabChange, onScopeChange, onSearchQueryChange, onSearchEnter,
+    onDirectSourceChange, onDirectInstall, onLoadMore, onPreviewRemote, renderInstallControl,
+  } = actions;
   return (
     <>
       <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
@@ -132,7 +180,7 @@ export function SkillsDiscoverPane({
       <TextInput
         type="search" label="Search skills.sh" isLabelHidden width="100%" hasClear
         value={searchQuery} onChange={onSearchQueryChange} onEnter={onSearchEnter}
-        placeholder="Search skills.sh (min 2 characters)..." startIcon={smIcon(MagnifyingGlassIcon)}
+        placeholder="Search skills.sh (min 2 characters)..." startIcon={renderCompactIcon(MagnifyingGlassIcon)}
       />
       <HStack gap={2} vAlign="end" width="100%">
         <StackItem size="fill">
@@ -144,7 +192,7 @@ export function SkillsDiscoverPane({
         <StackItem size="static">
           <IconButton
             label="Install" tooltip="Install from GitHub" variant="secondary" size="md"
-            icon={smIcon(ArrowDownTrayIcon)} isLoading={installingKey === "direct-install"}
+            icon={renderCompactIcon(ArrowDownTrayIcon)} isLoading={installingKey === "direct-install"}
             isDisabled={!directSource.trim()} onClick={onDirectInstall}
           />
         </StackItem>
@@ -153,7 +201,7 @@ export function SkillsDiscoverPane({
         {isLoadingDiscover && discoverSkills.length === 0 ? (
           <Text type="supporting" color="secondary">Loading skills from skills.sh...</Text>
         ) : discoverSkills.length === 0 ? (
-          <EmptyState isCompact title="No matching skills" description="Try another query or install directly via owner/repo above." />
+          <EmptyState isCompact title="No matching skills" description="Try another query, direct owner/repo install above, or the Upload tab for offline files." />
         ) : (
           discoverSkills.map((s) => (
             <Card key={s.id || `${s.source}:${s.skill_id}`} padding={3}>
@@ -161,7 +209,7 @@ export function SkillsDiscoverPane({
                 name={s.name}
                 badges={[s.is_official && ["Official", "info"], [`${fmtInstalls(s.installs)} installs`, "neutral"]]}
                 subtext={s.source} isLoadingPreview={isLoadingPreview}
-                onPreview={() => onPreviewRemote(s)} extraActions={installControl(s)}
+                onPreview={() => onPreviewRemote(s)} extraActions={renderInstallControl(s)}
               />
             </Card>
           ))

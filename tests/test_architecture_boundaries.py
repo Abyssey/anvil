@@ -1,4 +1,4 @@
-"""AST boundary tests enforcing the 6-domain Modular Monolith & encapsulation invariants."""
+"""AST boundary tests enforcing the 4-slice Vertical Slice & Deep Module invariants."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 
 BACKEND_APP = Path(__file__).resolve().parents[1] / "backend" / "app"
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
+SLICE_NAMES = frozenset({"workspace", "skills", "agent", "sessions"})
 
 FORBIDDEN_TEST_DOUBLE_NAMES = {
     "FakeChatModel",
@@ -20,13 +21,26 @@ FORBIDDEN_TEST_DOUBLE_NAMES = {
 
 def _extract_imports(py_file: Path) -> set[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    root = BACKEND_APP.parents[1]
+    rel_parts = list(py_file.relative_to(root).with_suffix("").parts)
+    pkg_parts = rel_parts[:-1]
     imports: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imports.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            base: str | None = node.module
+            if node.level > 0:
+                up = node.level - 1
+                anchor = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                base = ".".join([*anchor, node.module] if node.module else anchor)
+            if base:
+                imports.add(base)
+                if base in {"backend.app.domains", "domains"}:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imports.add(f"{base}.{alias.name}")
     return imports
 
 
@@ -35,8 +49,7 @@ def _top_level(module_name: str) -> str:
 
 
 def _assert_stdlib_only(py_file: Path, *, extra: frozenset[str] = frozenset()) -> None:
-    if not py_file.exists():
-        return
+    assert py_file.exists(), f"Expected pure-stdlib module missing: {py_file}"
     allowed = STDLIB_MODULES | extra
     imports = _extract_imports(py_file)
     non_stdlib = sorted(m for m in imports if _top_level(m) not in allowed)
@@ -49,6 +62,7 @@ def _assert_allowed_prefixes(
     allowed_top: frozenset[str],
     allowed_exact_modules: frozenset[str] = frozenset(),
 ) -> None:
+    assert py_file.exists(), f"Expected module missing: {py_file}"
     imports = _extract_imports(py_file)
     disallowed = sorted(
         m
@@ -62,21 +76,39 @@ def _has_prefix(module_name: str, prefixes: tuple[str, ...]) -> bool:
     return any(module_name == prefix or module_name.startswith(f"{prefix}.") for prefix in prefixes)
 
 
-def _domain_prefixes(name: str) -> tuple[str, str]:
+def _slice_prefixes(name: str) -> tuple[str, str]:
     return (f"backend.app.domains.{name}", f"domains.{name}")
 
 
+def test_exactly_four_macro_vertical_slices() -> None:
+    domains_dir = BACKEND_APP / "domains"
+    actual = {
+        p.name
+        for p in domains_dir.iterdir()
+        if p.is_dir() and not p.name.startswith("__")
+    }
+    assert actual == SLICE_NAMES, (
+        f"Expected 4 macro slices {sorted(SLICE_NAMES)}; got {sorted(actual)}"
+    )
+    for name in SLICE_NAMES:
+        init_file = domains_dir / name / "__init__.py"
+        assert init_file.exists() and init_file.read_text(encoding="utf-8").strip(), (
+            f"Slice {name} must expose a non-empty Deep Module __init__.py entry point"
+        )
+
+
 def test_pure_stdlib_domain_modules() -> None:
-    _assert_stdlib_only(BACKEND_APP / "domains" / "agent" / "cjk_guard.py")
+    _assert_stdlib_only(BACKEND_APP / "domains" / "agent" / "sandbox" / "cjk_guard.py")
     _assert_stdlib_only(
-        BACKEND_APP / "domains" / "agent" / "shell_guard.py",
+        BACKEND_APP / "domains" / "agent" / "sandbox" / "shell_guard.py",
         extra=frozenset({"tree_sitter", "tree_sitter_bash"}),
     )
     _assert_stdlib_only(
         BACKEND_APP / "shared" / "diff_parser.py",
         extra=frozenset({"unidiff"}),
     )
-    _assert_stdlib_only(BACKEND_APP / "domains" / "artifacts" / "walkthrough_diff.py")
+    _assert_stdlib_only(BACKEND_APP / "domains" / "agent" / "artifacts" / "walkthrough_diff.py")
+    _assert_stdlib_only(BACKEND_APP / "shared" / "git_cli.py")
     _assert_stdlib_only(BACKEND_APP / "shared" / "logging.py")
 
 
@@ -87,6 +119,7 @@ def test_pure_shared_modules_and_errors_purity() -> None:
         "fs.py",
         "diff_types.py",
         "diff_parser.py",
+        "git_cli.py",
         "sqlite.py",
         "llm_credentials.py",
         "config.py",
@@ -105,45 +138,28 @@ def test_pure_shared_modules_and_errors_purity() -> None:
 
 
 def test_pure_domain_entities_stdlib_and_pydantic_only() -> None:
-    for dom in ("projects", "sessions", "skills"):
+    for slice_name in ("sessions", "skills"):
         _assert_allowed_prefixes(
-            BACKEND_APP / "domains" / dom / "entities.py",
+            BACKEND_APP / "domains" / slice_name / "entities.py",
             allowed_top=STDLIB_MODULES | {"pydantic"},
         )
-    for dom in ("workspace", "artifacts"):
+    for ent_path in (
+        BACKEND_APP / "domains" / "workspace" / "entities.py",
+        BACKEND_APP / "domains" / "agent" / "artifacts" / "entities.py",
+    ):
         _assert_allowed_prefixes(
-            BACKEND_APP / "domains" / dom / "entities.py",
+            ent_path,
             allowed_top=STDLIB_MODULES | {"pydantic"},
             allowed_exact_modules=frozenset({"backend.app.shared.diff_types"}),
         )
 
 
-def test_projects_domain_isolation() -> None:
-    projects_dir = BACKEND_APP / "domains" / "projects"
-    forbidden = (
-        *_domain_prefixes("sessions"),
-        *_domain_prefixes("workspace"),
-        *_domain_prefixes("agent"),
-        *_domain_prefixes("artifacts"),
-        *_domain_prefixes("skills"),
-        "fastapi",
-        "starlette",
-    )
-    for py_file in projects_dir.rglob("*.py"):
-        if py_file.name == "router.py":
-            continue
-        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates projects domain isolation: {bad}"
-
-
-def test_workspace_domain_isolation() -> None:
+def test_workspace_slice_isolation() -> None:
     ws_dir = BACKEND_APP / "domains" / "workspace"
     forbidden = (
-        *_domain_prefixes("projects"),
-        *_domain_prefixes("sessions"),
-        *_domain_prefixes("agent"),
-        *_domain_prefixes("artifacts"),
-        *_domain_prefixes("skills"),
+        *_slice_prefixes("sessions"),
+        *_slice_prefixes("agent"),
+        *_slice_prefixes("skills"),
         "fastapi",
         "starlette",
         "langchain",
@@ -156,23 +172,52 @@ def test_workspace_domain_isolation() -> None:
         if py_file.name == "router.py":
             continue
         bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates workspace domain isolation: {bad}"
+        assert not bad, f"{py_file} violates workspace slice isolation: {bad}"
 
 
-def test_agent_middleware_and_domain_isolation() -> None:
-    agent_dir = BACKEND_APP / "domains" / "agent"
+def test_skills_slice_isolation() -> None:
+    skills_dir = BACKEND_APP / "domains" / "skills"
     forbidden = (
-        *_domain_prefixes("projects"),
-        *_domain_prefixes("sessions"),
+        *_slice_prefixes("workspace"),
+        *_slice_prefixes("sessions"),
+        *_slice_prefixes("agent"),
         "fastapi",
         "starlette",
+    )
+    for py_file in skills_dir.rglob("*.py"):
+        if py_file.name == "router.py":
+            continue
+        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
+        assert not bad, f"{py_file} violates skills slice isolation: {bad}"
+
+
+def test_agent_slice_middleware_and_artifacts_isolation() -> None:
+    agent_dir = BACKEND_APP / "domains" / "agent"
+    forbidden = (
+        *_slice_prefixes("workspace"),
+        *_slice_prefixes("sessions"),
+        *_slice_prefixes("skills"),
+        "fastapi",
+        "starlette",
+    )
+    forbidden_artifacts_ai = (
+        "langchain",
+        "langchain_core",
+        "langchain_openai",
+        "langgraph",
+        "deepagents",
     )
     for py_file in agent_dir.rglob("*.py"):
         if py_file.name != "router.py":
             bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-            assert not bad, f"{py_file} violates agent domain isolation: {bad}"
-        # Middleware placement invariant: every *Middleware class must live inside middleware/
-        if "middleware" not in py_file.relative_to(agent_dir).parts:
+            assert not bad, f"{py_file} violates agent slice isolation: {bad}"
+        rel_parts = py_file.relative_to(agent_dir).parts
+        if rel_parts[0] == "artifacts" and py_file.name != "router.py":
+            bad_ai = sorted(
+                m for m in _extract_imports(py_file) if _has_prefix(m, forbidden_artifacts_ai)
+            )
+            assert not bad_ai, f"{py_file} must not import AI framework packages: {bad_ai}"
+        if "middleware" not in rel_parts:
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             misplaced = [
                 n.name
@@ -184,14 +229,10 @@ def test_agent_middleware_and_domain_isolation() -> None:
             )
 
 
-def test_artifacts_domain_isolation() -> None:
-    artifacts_dir = BACKEND_APP / "domains" / "artifacts"
+def test_sessions_slice_isolation() -> None:
+    sessions_dir = BACKEND_APP / "domains" / "sessions"
     forbidden = (
-        *_domain_prefixes("projects"),
-        *_domain_prefixes("sessions"),
-        *_domain_prefixes("workspace"),
-        *_domain_prefixes("agent"),
-        *_domain_prefixes("skills"),
+        *_slice_prefixes("skills"),
         "fastapi",
         "starlette",
         "langchain",
@@ -200,29 +241,39 @@ def test_artifacts_domain_isolation() -> None:
         "langgraph",
         "deepagents",
     )
-    for py_file in artifacts_dir.rglob("*.py"):
+    for py_file in sessions_dir.rglob("*.py"):
         if py_file.name == "router.py":
             continue
         bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates artifacts domain isolation: {bad}"
+        assert not bad, f"{py_file} violates sessions slice isolation: {bad}"
 
 
-def test_skills_domain_isolation() -> None:
-    skills_dir = BACKEND_APP / "domains" / "skills"
-    forbidden = (
-        *_domain_prefixes("projects"),
-        *_domain_prefixes("sessions"),
-        *_domain_prefixes("workspace"),
-        *_domain_prefixes("agent"),
-        *_domain_prefixes("artifacts"),
-        "fastapi",
-        "starlette",
-    )
-    for py_file in skills_dir.rglob("*.py"):
-        if py_file.name == "router.py":
+def test_cross_slice_imports_use_entry_points_only() -> None:
+    """Any caller outside a slice MUST import its __init__.py entry point, never deep submodules."""
+    domains_dir = BACKEND_APP / "domains"
+    violations: list[str] = []
+    for py_file in sorted(BACKEND_APP.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
             continue
-        bad = sorted(m for m in _extract_imports(py_file) if _has_prefix(m, forbidden))
-        assert not bad, f"{py_file} violates skills domain isolation: {bad}"
+        current_slice: str | None = None
+        if domains_dir in py_file.parents:
+            rel = py_file.relative_to(domains_dir).parts
+            if len(rel) >= 2:
+                current_slice = rel[0]
+        for imp in _extract_imports(py_file):
+            if not imp.startswith("backend.app.domains."):
+                continue
+            parts = imp.split(".")
+            # backend.app.domains.<slice> -> len == 4 (entry point OK)
+            # backend.app.domains.<slice>.<sub> -> len > 4 (deep import!)
+            if len(parts) > 4:
+                target_slice = parts[3]
+                if target_slice != current_slice:
+                    violations.append(
+                        f"{py_file.relative_to(BACKEND_APP.parents[1])} deep-imports '{imp}'; "
+                        f"use 'backend.app.domains.{target_slice}' entry point"
+                    )
+    assert not violations, "Cross-slice deep imports detected:\n" + "\n".join(violations)
 
 
 def test_routers_are_thin_encapsulated_http_adapters() -> None:

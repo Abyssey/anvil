@@ -4,24 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Literal, cast
 
-from backend.app.domains.agent.harness import DeepAgentHarness
-from backend.app.domains.agent.stream_events import HarnessEvent
-from backend.app.domains.artifacts.store import ArtifactStore
-from backend.app.domains.projects.entities import Project
+from backend.app.domains.agent import (
+    AgentResumeRequest,
+    AgentRunRequest,
+    ArtifactStore,
+    DeepAgentHarness,
+    HarnessEvent,
+)
 from backend.app.domains.sessions import entities as e
-from backend.app.domains.sessions.repository import SessionRepository
+from backend.app.domains.sessions.repository import SessionRepository, append_session_message
 from backend.app.domains.sessions.stream_orchestrator import (
     SessionStreamOrchestrator,
     format_qa_answer,
 )
-from backend.app.domains.workspace.inspector import WorkspaceInspector
+from backend.app.domains.sessions.worktree_lifecycle import SessionWorktreeLifecycle
+from backend.app.domains.workspace import GitWorktreeStore, Project, WorkspaceInspector
 from backend.app.shared import errors as err
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
@@ -65,46 +68,67 @@ class SessionService:
         workspace_inspector: WorkspaceInspector,
         harness: DeepAgentHarness,
         resolve_project: Callable[[str | None, str | None], Awaitable[Project]],
-        on_delete_session_thread: Callable[[str], Awaitable[None]] | None = None,
+        worktree_store: GitWorktreeStore | None = None,
     ) -> None:
         self._config, self._repo, self._harness = config, repo, harness
         self._artifact_store, self._workspace_inspector = artifact_store, workspace_inspector
+        self._worktree_store = worktree_store or GitWorktreeStore(config.worktrees_root)
         self._resolve_project = resolve_project
-        self._delete_thread = on_delete_session_thread or harness.delete_thread
         self._active_runs: set[str] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._orchestrator = SessionStreamOrchestrator(
             repo=repo, harness=harness, sync_walkthrough=self._sync_walkthrough
         )
+        self._worktree_lifecycle = SessionWorktreeLifecycle(
+            repo=repo,
+            worktree_store=self._worktree_store,
+            default_workspace_path=config.default_workspace_path,
+            guard_idle=self._guard_idle,
+        )
 
-    def _guard_idle(self, sid: str, msg: str = "Session is already actively streaming.") -> None:
-        if sid in self._active_runs:
-            raise err.DomainError(msg, 409, "SESSION_RUNNING")
+    def _guard_idle(
+        self, session_id: str, message: str = "Session is already actively streaming."
+    ) -> None:
+        if session_id in self._active_runs:
+            raise err.DomainError(message, 409, "SESSION_RUNNING")
 
-    async def _patch(self, s: e.Session, **changes: object) -> e.Session:
-        return cast(e.Session, await self._repo.patch_session(s, **changes))
+    async def _patch(self, session: e.Session, **changes: object) -> e.Session:
+        return cast(e.Session, await self._repo.patch_session(session, **changes))
 
-    async def _append_msg(
-        self, sid: str, role: Literal["user", "assistant"], txt: str, **kw: object
-    ) -> e.ChatMessage:
-        m = e.ChatMessage(id=_uid(), session_id=sid, role=role, content=txt, **kw)  # type: ignore[arg-type]
-        return await self._repo.append_message(m)
+    async def _purge_non_worktree_storage(self, session_id: str) -> None:
+        self._session_locks.pop(session_id, None)
+        await asyncio.to_thread(self._artifact_store.delete_session_artifacts, session_id)
+        await self._harness.delete_thread(session_id)
 
-    async def purge_session_storage(self, sid: str) -> None:
-        """Delete session-scoped artifacts and LangGraph checkpoint threads."""
-        self._session_locks.pop(sid, None)
-        await asyncio.to_thread(self._artifact_store.delete_session_artifacts, sid)
-        await self._delete_thread(sid)
+    async def purge_session_storage(
+        self, session_id: str, *, discard_worktree: bool = False
+    ) -> None:
+        """Delete session artifacts, checkpoints, and clean/discarded worktrees."""
+        await self._purge_non_worktree_storage(session_id)
+        policy = "discard" if discard_worktree else "keep_if_dirty"
+        await self._worktree_lifecycle.cleanup_default_path(session_id, policy=policy)
+
+    async def purge_project_sessions(
+        self, project_id: str, discard_worktree: bool = False
+    ) -> None:
+        """Clean up worktrees, artifacts, checkpoints, and DB rows for all project sessions."""
+        policy = "discard" if discard_worktree else "keep_if_dirty"
+        for session in await self._repo.list_sessions_for_project(project_id):
+            await self._worktree_lifecycle.cleanup_for_session(session, policy=policy)
+            await self._repo.delete_session(session.id)
+            await self._purge_non_worktree_storage(session.id)
 
     async def assert_project_idle(self, project_id: str) -> None:
         """Raise 409 if any session belonging to *project_id* is actively streaming."""
         sessions = await self._repo.list_sessions_for_project(project_id)
-        if any(s.id in self._active_runs for s in sessions):
+        if any(session.id in self._active_runs for session in sessions):
             raise err.DomainError("Cannot delete project while streaming.", 409, "SESSION_RUNNING")
 
-    async def _sync_walkthrough(self, sid: str, ws_path: str) -> None:
-        diff = await self._workspace_inspector.get_diff(ws_path)
-        self._artifact_store.sync_walkthrough(sid, diff.files, git_head=diff.git_head)
+    async def _sync_walkthrough(self, session_id: str, workspace_path: str) -> None:
+        diff = await self._workspace_inspector.get_diff(workspace_path)
+        await asyncio.to_thread(
+            self._artifact_store.sync_walkthrough, session_id, diff.files, git_head=diff.git_head
+        )
 
     async def recover_interrupted_runs(self) -> int:
         cnt = 0
@@ -172,45 +196,87 @@ class SessionService:
         nt = title.strip() if title and title.strip() else s.title
         return await self._patch(s, title=nt, mode=mode or s.mode)
 
-    async def delete_session(self, session_id: str) -> None:
+    async def enable_worktree(self, session_id: str) -> e.Session:
+        """Convert an empty local session into an isolated Git worktree session."""
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            return await self._worktree_lifecycle.enable(session_id)
+
+    async def disable_worktree(self, session_id: str) -> e.Session:
+        """Revert an empty worktree session back to the local workspace checkout."""
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            return await self._worktree_lifecycle.disable(session_id)
+
+    async def delete_session(
+        self, session_id: str, *, worktree: Literal["keep", "remove"] | None = None
+    ) -> None:
         self._guard_idle(session_id, "Cannot delete session while streaming.")
         async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            session = await self._repo.get_session(session_id)
+            keep_worktree = await self._worktree_lifecycle.prepare_delete(
+                session, worktree_choice=worktree
+            )
             await self._repo.delete_session(session_id)
-            await self.purge_session_storage(session_id)
+            if keep_worktree:
+                await self._purge_non_worktree_storage(session_id)
+            else:
+                await self.purge_session_storage(
+                    session_id, discard_worktree=(worktree == "remove")
+                )
 
     async def revert_from_message(self, session_id: str, message_id: str) -> e.RevertSessionResult:
         async with self._session_locks.setdefault(session_id, asyncio.Lock()):
             s = await self._repo.get_session(session_id)
             if s.status == e.SessionStatus.RUNNING or s.id in self._active_runs:
                 raise err.DomainError("Cannot revert while streaming.", 409, "SESSION_RUNNING")
-            msgs = await self._repo.list_messages(session_id)
-            if (s_idx := next((i for i, m in enumerate(msgs) if m.id == message_id), None)) is None:
-                raise err.DomainError(f"Message '{message_id}' missing.", 404, "MESSAGE_NOT_FOUND")
-            if msgs[s_idx].role == "assistant":
-                while s_idx > 0:
-                    s_idx -= 1
-                    m = msgs[s_idx]
-                    if m.role != "assistant" and not (m.content.startswith(_QA_PFX) and s_idx):
-                        break
-            rem = msgs[s_idx:]
-            rewound = next(
-                (m.content for m in rem if m.role == "user" and not m.content.startswith(_QA_PFX)),
-                rem[0].content if rem and rem[0].role == "user" else None,
-            )
-            cids = [m.checkpoint_id for m in reversed(rem) if m.checkpoint_id is not None]
-            rev = await self._harness.revert_checkpoints(s.id, Path(s.workspace_path), cids)
-            await self._repo.truncate_messages_from(s.id, msgs[s_idx].id)
-            upd = await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
-            await self._sync_walkthrough(s.id, s.workspace_path)
-            p_msgs, more = await self._repo.list_messages_page(s.id, limit=20)
-            logger.info("session.reverted", extra={
-                "event": "session.reverted", "session_id": s.id,
-                "from_message_id": msgs[s_idx].id, "reverted_file_count": len(rev),
-            })
-            return e.RevertSessionResult(
-                session=upd, messages=p_msgs, has_more_messages=more,
-                reverted_files=rev, rewound_user_prompt=rewound,
-            )
+            if (blocker := self._harness.try_acquire_workspace(s.workspace_path, s.id)) is not None:
+                blocker_title = str(blocker)
+                with contextlib.suppress(err.DomainError):
+                    blocker_title = (await self._repo.get_session(str(blocker))).title
+                raise err.DomainError(
+                    f"같은 프로젝트 폴더에서 다른 세션('{blocker_title}')이 "
+                    "파일을 수정 중입니다. 완료 후 다시 되돌리기를 실행해주세요.",
+                    409,
+                    "WORKSPACE_BUSY",
+                    {"workspace_path": s.workspace_path, "blocking_session_id": blocker},
+                )
+            try:
+                msgs = await self._repo.list_messages(session_id)
+                idx_gen = (i for i, m in enumerate(msgs) if m.id == message_id)
+                if (s_idx := next(idx_gen, None)) is None:
+                    raise err.DomainError(
+                        f"Message '{message_id}' missing.", 404, "MESSAGE_NOT_FOUND"
+                    )
+                if msgs[s_idx].role == "assistant":
+                    while s_idx > 0:
+                        s_idx -= 1
+                        m = msgs[s_idx]
+                        if m.role != "assistant" and not (m.content.startswith(_QA_PFX) and s_idx):
+                            break
+                rem = msgs[s_idx:]
+                rewound = next(
+                    (
+                        m.content
+                        for m in rem
+                        if m.role == "user" and not m.content.startswith(_QA_PFX)
+                    ),
+                    rem[0].content if rem and rem[0].role == "user" else None,
+                )
+                cids = [m.checkpoint_id for m in reversed(rem) if m.checkpoint_id is not None]
+                rev = await self._harness.revert_checkpoints(s.id, Path(s.workspace_path), cids)
+                await self._repo.truncate_messages_from(s.id, msgs[s_idx].id)
+                upd = await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
+                await self._sync_walkthrough(s.id, s.workspace_path)
+                p_msgs, more = await self._repo.list_messages_page(s.id, limit=20)
+                logger.info("session.reverted", extra={
+                    "event": "session.reverted", "session_id": s.id,
+                    "from_message_id": msgs[s_idx].id, "reverted_file_count": len(rev),
+                })
+                return e.RevertSessionResult(
+                    session=upd, messages=p_msgs, has_more_messages=more,
+                    reverted_files=rev, rewound_user_prompt=rewound,
+                )
+            finally:
+                await asyncio.shield(self._harness.release_workspace(s.id))
 
     async def compact_session(
         self, session_id: str, *, creds: LLMCredentials, focus: str | None = None
@@ -239,8 +305,8 @@ class SessionService:
                 before_tokens=outcome.before_tokens, after_tokens=outcome.after_tokens,
                 compacted_messages=outcome.compacted_messages, focus=outcome.focus,
             )
-            summary_msg = await self._append_msg(
-                s.id, "assistant", outcome.summary, compaction=meta,
+            summary_msg = await append_session_message(
+                self._repo, s.id, "assistant", outcome.summary, compaction=meta,
             )
             upd = await self._patch(s, status=e.SessionStatus.IDLE, pending_interrupt=None)
             logger.info("session.compacted", extra={
@@ -254,7 +320,9 @@ class SessionService:
                 focus=outcome.focus,
             )
 
-    async def validate_stream_start(self, session_id: str) -> e.Session:
+    async def validate_stream_start(
+        self, session_id: str, *, mode: e.RunMode | None = None
+    ) -> e.Session:
         s = await self._repo.get_session(session_id)
         self._guard_idle(s.id)
         return s
@@ -327,16 +395,25 @@ class SessionService:
             upd = await self._patch(
                 s, title=title, mode=act, status=e.SessionStatus.RUNNING, pending_interrupt=None
             )
-            await self._append_msg(s.id, "user", content)
-            has_p = "prior_messages" in inspect.signature(self._harness.stream_run).parameters
-            kw = {"prior_messages": prior} if prior and has_p else {}
+            await append_session_message(self._repo, s.id, "user", content)
             return upd, self._harness.stream_run(
-                session_id=s.id, workspace_path=Path(s.workspace_path), mode=act.value,
-                user_message=content, creds=creds, project_id=s.project_id or s.id,
-                pinned_skills=pinned_skills, **kw,  # type: ignore[arg-type]
+                AgentRunRequest(
+                    session_id=s.id,
+                    workspace_path=Path(s.workspace_path),
+                    mode=act.value,
+                    user_message=content,
+                    creds=creds,
+                    project_id=s.project_id or s.id,
+                    pinned_skills=tuple(pinned_skills or ()),
+                    prior_messages=tuple(prior),
+                )
             )
 
-        return self._execute_sse(lambda: self.validate_stream_start(session_id), creds, _prep)
+        return self._execute_sse(
+            lambda: self.validate_stream_start(session_id, mode=mode),
+            creds,
+            _prep,
+        )
 
     def stream_resume(
         self, *, session_id: str, decision: str, feedback: str | None,
@@ -346,15 +423,26 @@ class SessionService:
             assert s.pending_interrupt is not None
             ans = list(answers or [])
             if s.pending_interrupt.kind == "user_question":
-                await self._append_msg(
-                    s.id, "user",
+                await append_session_message(
+                    self._repo, s.id, "user",
                     format_qa_answer(s.pending_interrupt.questions, decision, ans, feedback),
                 )
             upd = await self._patch(s, status=e.SessionStatus.RUNNING, pending_interrupt=None)
             return upd, self._harness.stream_resume(
-                session_id=s.id, workspace_path=Path(s.workspace_path), mode=s.mode.value,
-                decision=decision, feedback=feedback, creds=creds, project_id=s.project_id or s.id,
-                answers=[a.model_dump() for a in ans] if ans else None,
+                AgentResumeRequest(
+                    session_id=s.id,
+                    workspace_path=Path(s.workspace_path),
+                    mode=s.mode.value,
+                    decision=decision,
+                    creds=creds,
+                    feedback=feedback,
+                    project_id=s.project_id or s.id,
+                    answers=tuple(a.model_dump() for a in ans),
+                )
             )
 
-        return self._execute_sse(lambda: self.validate_resume(session_id, decision), creds, _prep)
+        return self._execute_sse(
+            lambda: self.validate_resume(session_id, decision),
+            creds,
+            _prep,
+        )

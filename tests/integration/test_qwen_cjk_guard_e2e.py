@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from backend.app.domains.agent.cjk_guard import extract_cjk_han_chars
+from backend.app.domains.agent.sandbox.cjk_guard import extract_cjk_han_chars
 from backend.app.main import create_app
 from backend.app.shared.config import AppConfig
 from tests.fakes.mock_openai_server import WireTurn, run_mock_openai_server
@@ -79,11 +79,17 @@ def test_qwen_wire_sse_blocks_cjk_grep_edit_and_sed_and_sanitizes_stream_and_his
                 },
             ],
         ),
-        # Step 2: After pre-execution rejection hints, model retries cleanly in English
+        # Step 2: After pre-execution rejection hints, read service.py before clean English edit
         WireTurn(
-            reasoning="Retrying search and edit in English.",
+            reasoning="Retrying search and reading service.py in English.",
             tool_calls=[
                 {"name": "grep", "args": {"pattern": "def version"}},
+                {"name": "read_file", "args": {"file_path": "/service.py"}},
+            ],
+        ),
+        WireTurn(
+            reasoning="Applying clean English edit to service.py.",
+            tool_calls=[
                 {
                     "name": "edit_file",
                     "args": {

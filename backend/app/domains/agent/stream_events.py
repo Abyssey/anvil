@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from backend.app.domains.agent.cjk_guard import CjkAllowance, CjkStreamSanitizer
+from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance, CjkStreamSanitizer
 
 
 @dataclass(frozen=True)
