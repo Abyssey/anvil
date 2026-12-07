@@ -43,7 +43,7 @@ describe("Audit frontend regressions", () => {
     await streamSSE(
       "/api/sessions/s1/messages/stream",
       { content: "hi" },
-      { baseUrl: "http://localhost:8001/v1", model: "qwen", apiKey: "sk-123456", enableThinking: true },
+      { baseUrl: "http://localhost:8001/v1", model: "local-coder", apiKey: "sk-123456", enableThinking: true },
       new AbortController().signal,
       (ev) => events.push(ev),
     );

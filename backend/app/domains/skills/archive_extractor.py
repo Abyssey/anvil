@@ -1,4 +1,4 @@
-"""Streaming tar.gz skill archive extraction, source validation, and security caps."""
+"""Streaming tar.gz skill archive extraction, GitHub URL parsing, and security caps."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import queue
 import re
 import tarfile
 import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import BinaryIO, NoReturn
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -27,7 +28,10 @@ MAX_ARCHIVE_BYTES = int(_rmax) if _rmax.isdigit() and int(_rmax) > 0 else 512 * 
 MAX_EXTRACTED_BYTES, MAX_SKILL_FILE_COUNT = 10 * 1024**2, 200
 MAX_TOTAL_BUFFERED_BYTES, MAX_ARCHIVE_MEMBERS, _NON_PRIO_CAP = 32 * 1024**2, 10_000, 16 * 1024**2
 _GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_HOSTS = frozenset({"github.com", "www.github.com", "skills.sh", "www.skills.sh"})
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+_RAW_GITHUB_HOSTS = frozenset({"raw.githubusercontent.com"})
+_SKILLS_SH_HOSTS = frozenset({"skills.sh", "www.skills.sh"})
 _SKIP_DIRS = frozenset({".git", "node_modules", "dist", "build", "__pycache__"})
 _PRIO = (
     "skills",
@@ -67,6 +71,29 @@ class ExtractedSkillPackage:
     compatibility: str | None
     skill_md: str
     files: dict[str, bytes]
+    origin_url: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveredSkillRecord:
+    skill_id: str
+    name: str
+    description: str
+    path: str
+    license: str | None
+    compatibility: str | None
+    file_count: int
+    content: str
+
+
+@dataclass(frozen=True)
+class ParsedSkillSource:
+    source: str
+    ref: str | None = None
+    subpath: str | None = None
+    skill_id: str | None = None
+    raw_url: str | None = None
+    is_github_url: bool = False
 
 
 def validate_github_source(source: str) -> str:
@@ -76,23 +103,99 @@ def validate_github_source(source: str) -> str:
     return c
 
 
-def normalize_skill_source_input(
-    source: str, skill_id: str | None = None
-) -> tuple[str, str | None]:
+def _validate_ref(ref: str | None) -> str | None:
+    if ref is None:
+        return None
+    r = ref.strip().strip("/")
+    if not r:
+        return None
+    if not _SAFE_REF_RE.fullmatch(r) or ".." in r.split("/") or "//" in r:
+        raise DomainError("Invalid Git ref in skill URL.", 400, "INVALID_SKILL_SOURCE")
+    return r
+
+
+def _validate_subpath(subpath: str | None) -> str | None:
+    if subpath is None:
+        return None
+    clean = subpath.strip().strip("/")
+    if not clean:
+        return ""
+    if "\x00" in clean or "\\" in clean:
+        raise DomainError("Unsafe subpath in skill URL.", 400, "INVALID_SKILL_SOURCE")
+    parts = [p for p in PurePosixPath(clean).parts if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise DomainError("Unsafe subpath in skill URL.", 400, "INVALID_SKILL_SOURCE")
+    return "/".join(parts)
+
+
+def parse_skill_source(source: str, skill_id: str | None = None) -> ParsedSkillSource:
+    """Parse GitHub repo/tree/blob/raw URLs, skills.sh URLs, or owner/repo[@skill] shorthands."""
     c = source.strip()
     exp = skill_id.strip() if isinstance(skill_id, str) and skill_id.strip() else None
     if c.startswith(("https://", "http://")):
         u = urlparse(c)
-        host, s = (u.hostname or "").lower(), [x for x in u.path.split("/") if x]
-        if host not in _HOSTS or len(s) < 2:
-            return c, exp
-        inf = s[-1] if "skills.sh" in host and len(s) >= 3 else None
-        if not inf and len(s) >= 5 and s[2] in {"tree", "blob"}:
-            inf = (s[-2] if len(s) >= 6 else None) if s[-1].upper() == "SKILL.MD" else s[-1]
-        return f"{s[0]}/{s[1].removesuffix('.git')}", exp or inf
+        host = (u.hostname or "").lower()
+        segs = [unquote(x) for x in u.path.split("/") if x]
+        if host in _GITHUB_HOSTS and len(segs) >= 2:
+            repo_src = f"{segs[0]}/{segs[1].removesuffix('.git')}"
+            ref: str | None = None
+            subpath: str | None = None
+            inf_sid: str | None = None
+            if len(segs) >= 4 and segs[2] in {"tree", "blob"}:
+                ref = _validate_ref(segs[3])
+                tail = segs[4:]
+                if tail and tail[-1].upper() == "SKILL.MD":
+                    tail = tail[:-1]
+                    subpath = _validate_subpath("/".join(tail))
+                    inf_sid = tail[-1] if tail else None
+                elif tail:
+                    subpath = _validate_subpath("/".join(tail))
+                    inf_sid = tail[-1] if segs[2] == "blob" else None
+            return ParsedSkillSource(
+                source=repo_src,
+                ref=ref,
+                subpath=subpath,
+                skill_id=exp or inf_sid,
+                is_github_url=True,
+            )
+        if host in _RAW_GITHUB_HOSTS and len(segs) >= 4:
+            if u.scheme != "https":
+                raise DomainError(
+                    "raw.githubusercontent.com URL must use https://.", 400, "INVALID_SKILL_SOURCE"
+                )
+            repo_src = f"{segs[0]}/{segs[1].removesuffix('.git')}"
+            rest = segs[2:]
+            if len(rest) >= 4 and rest[0] == "refs" and rest[1] in {"heads", "tags"}:
+                ref = _validate_ref(rest[2])
+                file_parts = rest[3:]
+            else:
+                ref = _validate_ref(rest[0])
+                file_parts = rest[1:]
+            if not file_parts or file_parts[-1].upper() != "SKILL.MD":
+                raise DomainError(
+                    "Raw GitHub URL must point directly to a SKILL.md file.",
+                    400,
+                    "INVALID_SKILL_SOURCE",
+                )
+            dir_parts = file_parts[:-1]
+            subpath = _validate_subpath("/".join(dir_parts))
+            safe_raw = f"https://raw.githubusercontent.com/{'/'.join(segs)}"
+            return ParsedSkillSource(
+                source=repo_src,
+                ref=ref,
+                subpath=subpath,
+                skill_id=exp or (dir_parts[-1] if dir_parts else None),
+                raw_url=safe_raw,
+                is_github_url=True,
+            )
+        if host in _SKILLS_SH_HOSTS and len(segs) >= 2:
+            repo_src = f"{segs[0]}/{segs[1].removesuffix('.git')}"
+            inf_sid = segs[-1] if len(segs) >= 3 else None
+            return ParsedSkillSource(source=repo_src, skill_id=exp or inf_sid)
+        return ParsedSkillSource(source=c, skill_id=exp)
     if "@" in c:
         a, b = c.split("@", 1)
-        return a.strip(), exp or b.strip() or None
+        return ParsedSkillSource(source=a.strip(), skill_id=exp or b.strip() or None)
     p = [x for x in c.split("/") if x]
     if (
         len(p) == 3
@@ -101,8 +204,31 @@ def normalize_skill_source_input(
         and not (set(c) & {"?", "#"})
         and _GITHUB_SOURCE_RE.fullmatch(f"{p[0]}/{p[1]}")
     ):
-        return f"{p[0]}/{p[1]}", exp or p[2]
-    return c, exp
+        return ParsedSkillSource(source=f"{p[0]}/{p[1]}", skill_id=exp or p[2])
+    return ParsedSkillSource(source=c, skill_id=exp)
+
+
+def normalize_skill_source_input(
+    source: str, skill_id: str | None = None
+) -> tuple[str, str | None]:
+    parsed = parse_skill_source(source, skill_id)
+    inferred = parsed.skill_id
+    if not inferred and parsed.subpath:
+        inferred = PurePosixPath(parsed.subpath).name
+    return parsed.source, inferred
+
+
+def build_github_origin_url(
+    source: str, *, ref: str | None = None, path: str = "", raw_url: str | None = None
+) -> str:
+    if raw_url:
+        return raw_url
+    clean_path = path.strip("/")
+    if clean_path:
+        return f"https://github.com/{source}/tree/{ref or 'HEAD'}/{clean_path}"
+    if ref:
+        return f"https://github.com/{source}/tree/{ref}"
+    return f"https://github.com/{source}"
 
 
 def _slug(v: str) -> str:
@@ -116,6 +242,14 @@ def skill_dir_priority_rank(sdir: str) -> tuple[int, int, str]:
     if par in _PRIO:
         return (_PRIO.index(par), 0, sdir)
     return (len(_PRIO) + 1, len(PurePosixPath(sdir).parts), sdir)
+
+
+def _matches_subpath(sdir: str, subpath: str | None) -> bool:
+    if subpath is None:
+        return True
+    if subpath == "":
+        return sdir == ""
+    return sdir == subpath or sdir.startswith(f"{subpath}/")
 
 
 class _StreamChunkReader(io.RawIOBase):
@@ -157,36 +291,36 @@ class _StreamChunkReader(io.RawIOBase):
         super().close()
 
 
-def _select_candidate(
-    cands: list[_Cand], *, skill_id: str | None, repo: str, source: str
-) -> _Cand:
-    def _find(t: str, slug: bool = False) -> _Cand | None:
-        fn = _slug if slug else str
-        return next(
-            (c for c in cands if fn(t) in {fn(PurePosixPath(c[0]).name), fn(c[1].name)}), None
-        )
-
-    if skill_id and (t := skill_id.strip()):
-        if m := (_find(t) or _find(t, True)):
-            return m
-        raise DomainError(f"Skill '{t}' not found in '{source}'.", 404, "SKILL_NOT_FOUND")
-    if m := (cands[0] if len(cands) == 1 else _find(repo, True)):
-        return m
-    raise DomainError(f"Multiple skills in '{source}'.", 400, "AMBIGUOUS_SKILL_SOURCE")
+@dataclass
+class _TarScanResult:
+    candidates: list[_Cand]
+    buffered: dict[str, bytes | None]
+    unsafe: list[str]
+    seen_dirs: set[str]
+    rel_paths: list[str]
 
 
-def extract_skill_from_tar_stream(
+def _scan_tar_stream(
     fileobj: BinaryIO,
     *,
     source: str,
-    skill_id: str | None = None,
+    early_skill_id: str | None = None,
+    subpath: str | None = None,
+    buffer_non_md: bool = True,
     stop_event: threading.Event | None = None,
-) -> ExtractedSkillPackage:
-    src = validate_github_source(source)
-    tgt = skill_id.strip() if isinstance(skill_id, str) and skill_id.strip() else None
+) -> _TarScanResult:
+    tgt = (
+        early_skill_id.strip()
+        if isinstance(early_skill_id, str) and early_skill_id.strip()
+        else None
+    )
     ntgt = _slug(tgt) if tgt else None
+    clean_sub = _validate_subpath(subpath)
     buffered: dict[str, bytes | None] = {}
-    unsafe, seen_dirs, cands = [], set(), []
+    unsafe: list[str] = []
+    seen_dirs: set[str] = set()
+    cands: list[_Cand] = []
+    rel_paths: list[str] = []
     early_dir: str | None = None
     non_prio = total_buf = members = 0
     try:
@@ -214,8 +348,11 @@ def extract_skill_from_tar_stream(
                     continue
                 if not m.isfile() or not rel or (set(PurePosixPath(rel).parts) & _SKIP_DIRS):
                     continue
+                rel_paths.append(rel)
                 p = PurePosixPath(rel)
                 is_md, par = p.name == "SKILL.md", ("" if str(p.parent) == "." else str(p.parent))
+                if not is_md and not buffer_non_md:
+                    continue
                 is_prio = True
                 if is_md:
                     seen_dirs.add(par)
@@ -224,6 +361,7 @@ def extract_skill_from_tar_stream(
                     is_prio = (
                         not anc
                         or anc[0] in {"skills", ".agents", ".claude"}
+                        or (clean_sub is not None and _matches_subpath(par, clean_sub))
                         or (ntgt is not None and any(_slug(s) == ntgt for s in anc))
                     )
                     if not is_prio and non_prio >= _NON_PRIO_CAP:
@@ -243,6 +381,7 @@ def extract_skill_from_tar_stream(
                         cands.append((par, fm, txt))
                         if (
                             tgt
+                            and clean_sub is None
                             and par
                             and skill_dir_priority_rank(par)[0] == 0
                             and tgt in {PurePosixPath(par).name, fm.name}
@@ -265,21 +404,67 @@ def extract_skill_from_tar_stream(
     if not seen_dirs:
         if unsafe:
             raise DomainError("Disallowed symlink or special file.", 400, "UNSAFE_SKILL_ARCHIVE")
-        raise DomainError(f"No SKILL.md found in '{src}'.", 404, "SKILL_NOT_FOUND")
+        raise DomainError(f"No SKILL.md found in '{source}'.", 404, "SKILL_NOT_FOUND")
     cands.sort(key=lambda c: skill_dir_priority_rank(c[0]))
     if not cands:
-        raise DomainError(f"No valid SKILL.md in '{src}'.", 400, "INVALID_SKILL_METADATA")
-    sel_dir, fm, sel_md = _select_candidate(
-        cands, skill_id=skill_id, repo=src.split("/", 1)[1], source=src
+        raise DomainError(f"No valid SKILL.md in '{source}'.", 400, "INVALID_SKILL_METADATA")
+    return _TarScanResult(
+        candidates=cands,
+        buffered=buffered,
+        unsafe=unsafe,
+        seen_dirs=seen_dirs,
+        rel_paths=rel_paths,
     )
+
+
+def _match_candidate(cands: list[_Cand], token: str) -> _Cand | None:
+    def _find(slug: bool) -> _Cand | None:
+        fn = _slug if slug else str
+        target = fn(token)
+        return next(
+            (
+                c
+                for c in cands
+                if target in {fn(c[0]), fn(PurePosixPath(c[0]).name), fn(c[1].name)}
+            ),
+            None,
+        )
+
+    return _find(False) or _find(True)
+
+
+def _select_candidate(
+    cands: list[_Cand], *, skill_id: str | None, repo: str, source: str
+) -> _Cand:
+    if skill_id and (t := skill_id.strip()):
+        if m := _match_candidate(cands, t):
+            return m
+        raise DomainError(f"Skill '{t}' not found in '{source}'.", 404, "SKILL_NOT_FOUND")
+    if len(cands) == 1:
+        return cands[0]
+    if m := _match_candidate(cands, repo):
+        return m
+    raise DomainError(f"Multiple skills in '{source}'.", 400, "AMBIGUOUS_SKILL_SOURCE")
+
+
+def _materialize_candidate(
+    cand: _Cand,
+    scan: _TarScanResult,
+    *,
+    src: str,
+    explicit_id: str | None = None,
+    origin_url: str | None = None,
+) -> ExtractedSkillPackage:
+    sel_dir, fm, sel_md = cand
     fm_mod.validate_skill_name(fm.name)
     pfx = f"{sel_dir}/" if sel_dir else ""
-    if any((u == sel_dir or u.startswith(pfx)) if pfx else True for u in unsafe):
+    if any((u == sel_dir or u.startswith(pfx)) if pfx else True for u in scan.unsafe):
         fail_skill_operation(
             "Disallowed member.", 400, "UNSAFE_SKILL_ARCHIVE", "skills.archive_rejected"
         )
-    files, total_bytes = {}, 0
-    for rel, raw_b in sorted(buffered.items()):
+    files: dict[str, bytes] = {}
+    total_bytes = 0
+    for rel, raw_b in sorted(scan.buffered.items()):
         if pfx and not rel.startswith(pfx):
             continue
         if len(files) >= MAX_SKILL_FILE_COUNT:
@@ -288,10 +473,148 @@ def extract_skill_from_tar_stream(
             raise DomainError("Exceeds max extracted size.", 413, "SKILL_TOO_LARGE")
         total_bytes += len(raw_b)
         files[rel[len(pfx) :]] = raw_b
-    rid = tgt or (PurePosixPath(sel_dir).name if sel_dir else fm.name)
+    rid = explicit_id or (PurePosixPath(sel_dir).name if sel_dir else fm.name)
     return ExtractedSkillPackage(
-        src, rid, fm.name, fm.description, fm.license, fm.compatibility, sel_md, files
+        src, rid, fm.name, fm.description, fm.license, fm.compatibility, sel_md, files, origin_url
     )
+
+
+def list_skills_in_tar_stream(
+    fileobj: BinaryIO,
+    *,
+    source: str,
+    subpath: str | None = None,
+    stop_event: threading.Event | None = None,
+) -> list[DiscoveredSkillRecord]:
+    src = validate_github_source(source)
+    clean_sub = _validate_subpath(subpath)
+    scan = _scan_tar_stream(
+        fileobj, source=src, subpath=clean_sub, buffer_non_md=False, stop_event=stop_event
+    )
+    filtered = [c for c in scan.candidates if _matches_subpath(c[0], clean_sub)]
+    if not filtered:
+        raise DomainError(
+            f"No SKILL.md found under '{clean_sub}' in '{src}'.", 404, "SKILL_NOT_FOUND"
+        )
+    out: list[DiscoveredSkillRecord] = []
+    seen_names: set[str] = set()
+    for sdir, fm, md in filtered:
+        if fm.name in seen_names:
+            continue
+        seen_names.add(fm.name)
+        pfx = f"{sdir}/" if sdir else ""
+        fcount = (
+            sum(1 for r in scan.rel_paths if r.startswith(pfx))
+            if pfx
+            else len(scan.rel_paths)
+        )
+        sid = PurePosixPath(sdir).name if sdir else fm.name
+        out.append(
+            DiscoveredSkillRecord(
+                skill_id=sid,
+                name=fm.name,
+                description=fm.description,
+                path=sdir or ".",
+                license=fm.license,
+                compatibility=fm.compatibility,
+                file_count=max(1, fcount),
+                content=md,
+            )
+        )
+    return out
+
+
+def extract_skills_from_tar_stream(
+    fileobj: BinaryIO,
+    *,
+    source: str,
+    skill_ids: Sequence[str] | None = None,
+    subpath: str | None = None,
+    ref: str | None = None,
+    stop_event: threading.Event | None = None,
+) -> list[ExtractedSkillPackage]:
+    src = validate_github_source(source)
+    clean_sub = _validate_subpath(subpath)
+    requested = [s.strip() for s in (skill_ids or ()) if isinstance(s, str) and s.strip()]
+    early = requested[0] if len(requested) == 1 and clean_sub is None else None
+    scan = _scan_tar_stream(
+        fileobj,
+        source=src,
+        early_skill_id=early,
+        subpath=clean_sub,
+        buffer_non_md=True,
+        stop_event=stop_event,
+    )
+    filtered = [c for c in scan.candidates if _matches_subpath(c[0], clean_sub)]
+    if not filtered:
+        raise DomainError(
+            f"No SKILL.md found under '{clean_sub}' in '{src}'.", 404, "SKILL_NOT_FOUND"
+        )
+    selected: list[tuple[_Cand, str | None]] = []
+    if requested:
+        picked_dirs: set[str] = set()
+        for token in requested:
+            cand = _match_candidate(filtered, token)
+            if cand is None:
+                raise DomainError(
+                    f"Skill '{token}' not found in '{src}'.", 404, "SKILL_NOT_FOUND"
+                )
+            if cand[0] not in picked_dirs:
+                picked_dirs.add(cand[0])
+                selected.append((cand, token if "/" not in token else None))
+    elif len(filtered) == 1:
+        selected.append((filtered[0], None))
+    else:
+        raise DomainError(
+            f"Multiple skills found in '{src}'; select one or more skills to install.",
+            400,
+            "AMBIGUOUS_SKILL_SOURCE",
+            {"skills": [c[1].name for c in filtered]},
+        )
+    return [
+        _materialize_candidate(
+            cand,
+            scan,
+            src=src,
+            explicit_id=exp_id,
+            origin_url=build_github_origin_url(src, ref=ref, path=cand[0]),
+        )
+        for cand, exp_id in selected
+    ]
+
+
+def extract_skill_from_tar_stream(
+    fileobj: BinaryIO,
+    *,
+    source: str,
+    skill_id: str | None = None,
+    subpath: str | None = None,
+    ref: str | None = None,
+    is_github_url: bool = False,
+    stop_event: threading.Event | None = None,
+) -> ExtractedSkillPackage:
+    src = validate_github_source(source)
+    tgt = skill_id.strip() if isinstance(skill_id, str) and skill_id.strip() else None
+    clean_sub = _validate_subpath(subpath)
+    scan = _scan_tar_stream(
+        fileobj,
+        source=src,
+        early_skill_id=tgt,
+        subpath=clean_sub,
+        buffer_non_md=True,
+        stop_event=stop_event,
+    )
+    filtered = [c for c in scan.candidates if _matches_subpath(c[0], clean_sub)]
+    if not filtered:
+        raise DomainError(
+            f"No SKILL.md found under '{clean_sub}' in '{src}'.", 404, "SKILL_NOT_FOUND"
+        )
+    cand = _select_candidate(
+        filtered, skill_id=None if (clean_sub is not None and len(filtered) == 1) else tgt,
+        repo=src.split("/", 1)[1], source=src,
+    )
+    origin = build_github_origin_url(src, ref=ref, path=cand[0]) if is_github_url else None
+    return _materialize_candidate(cand, scan, src=src, explicit_id=tgt, origin_url=origin)
 
 
 def extract_skill_from_tar_bytes(
@@ -302,20 +625,18 @@ def extract_skill_from_tar_bytes(
     )
 
 
-async def pump_archive_response(
-    resp: httpx.Response, source: str, skill_id: str | None
-) -> ExtractedSkillPackage:
+async def _pump_tar_response[T](
+    resp: httpx.Response, worker: Callable[[BinaryIO, threading.Event], T]
+) -> T:
     q: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=16)
     stop = threading.Event()
     reader = _StreamChunkReader(q, stop)
 
-    def _worker() -> ExtractedSkillPackage:
+    def _run() -> T:
         with reader:
-            return extract_skill_from_tar_stream(
-                reader, source=source, skill_id=skill_id, stop_event=stop  # type: ignore[arg-type]
-            )
+            return worker(reader, stop)  # type: ignore[arg-type]
 
-    fut = asyncio.get_running_loop().run_in_executor(None, _worker)
+    fut = asyncio.get_running_loop().run_in_executor(None, _run)
 
     async def _put(item: bytes | BaseException | None) -> None:
         while not stop.is_set() and not fut.done():
@@ -351,3 +672,58 @@ async def pump_archive_response(
     finally:
         _end(None)
     return await fut
+
+
+async def pump_archive_response(
+    resp: httpx.Response,
+    source: str,
+    skill_id: str | None,
+    *,
+    subpath: str | None = None,
+    ref: str | None = None,
+    is_github_url: bool = False,
+) -> ExtractedSkillPackage:
+    return await _pump_tar_response(
+        resp,
+        lambda reader, stop: extract_skill_from_tar_stream(
+            reader,
+            source=source,
+            skill_id=skill_id,
+            subpath=subpath,
+            ref=ref,
+            is_github_url=is_github_url,
+            stop_event=stop,
+        ),
+    )
+
+
+async def pump_archive_inspect_response(
+    resp: httpx.Response, source: str, *, subpath: str | None = None
+) -> list[DiscoveredSkillRecord]:
+    return await _pump_tar_response(
+        resp,
+        lambda reader, stop: list_skills_in_tar_stream(
+            reader, source=source, subpath=subpath, stop_event=stop
+        ),
+    )
+
+
+async def pump_archive_batch_response(
+    resp: httpx.Response,
+    source: str,
+    *,
+    skill_ids: Sequence[str] | None = None,
+    subpath: str | None = None,
+    ref: str | None = None,
+) -> list[ExtractedSkillPackage]:
+    return await _pump_tar_response(
+        resp,
+        lambda reader, stop: extract_skills_from_tar_stream(
+            reader,
+            source=source,
+            skill_ids=skill_ids,
+            subpath=subpath,
+            ref=ref,
+            stop_event=stop,
+        ),
+    )

@@ -115,7 +115,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
           return jsonResponse({
             ok: true,
             base_url: "http://127.0.0.1:8099/v1",
-            model: "qwen3.8-flash",
+            model: "local-coder",
           });
         }
         if (url === "/api/sessions/sess-live/messages/stream") {
@@ -187,9 +187,11 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     const openBtn = await screen.findByRole("button", { name: "Open Settings" });
     fireEvent.click(openBtn);
 
-    // 2. Configure Endpoint URL + API Key, Test Connection, and Save
+    // 2. Configure Endpoint URL + Model ID + API Key, Test Connection, and Save
     const urlInput = await screen.findByLabelText(/Endpoint URL/i);
     fireEvent.change(urlInput, { target: { value: "http://127.0.0.1:8099/v1/chat/completions" } });
+    const modelInput = screen.getByLabelText(/Model ID/i);
+    fireEvent.change(modelInput, { target: { value: "local-coder" } });
     const keyInput = screen.getByLabelText(/API Key/i);
     fireEvent.change(keyInput, { target: { value: "sk-live-test-key" } });
 
@@ -354,7 +356,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
         baseUrl: "http://127.0.0.1:8099/v1",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-live-test-key",
         enableThinking: true,
       }),
@@ -536,7 +538,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
         baseUrl: "http://127.0.0.1:8099/v1",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-shell-approve-test",
         enableThinking: true,
       }),
@@ -653,7 +655,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
         baseUrl: "http://127.0.0.1:8099/v1",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-queue-key",
         enableThinking: true,
       }),
@@ -867,7 +869,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
         baseUrl: "http://127.0.0.1:8099/v1",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-trace-app-e2e",
         enableThinking: true,
       }),

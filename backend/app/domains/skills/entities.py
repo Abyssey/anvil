@@ -66,3 +66,40 @@ class SkillInstallRequest(BaseModel):
     skill_id: str | None = None
     scope: Literal["global", "workspace"] = "global"
     workspace_path: str | None = None
+
+
+class GitHubDiscoveredSkill(BaseModel):
+    skill_id: str
+    name: str
+    description: str
+    path: str
+    license: str | None = None
+    compatibility: str | None = None
+    file_count: int = 1
+    content: str
+
+
+class GitHubInspectRequest(BaseModel):
+    url: str = Field(min_length=3)
+
+
+class GitHubInspectResponse(BaseModel):
+    source: str
+    ref: str | None = None
+    subpath: str | None = None
+    repo_url: str
+    skills: list[GitHubDiscoveredSkill] = Field(default_factory=list)
+
+
+class GitHubBatchInstallRequest(BaseModel):
+    url: str = Field(min_length=3)
+    skill_ids: list[str] | None = None
+    scope: Literal["global", "workspace"] = "global"
+    workspace_path: str | None = None
+    overwrite: bool = True
+
+
+class GitHubBatchInstallResponse(BaseModel):
+    source: str
+    ref: str | None = None
+    installed: list[InstalledSkill] = Field(default_factory=list)

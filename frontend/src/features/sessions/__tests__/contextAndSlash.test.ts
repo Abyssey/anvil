@@ -28,8 +28,8 @@ describe("context usage estimation and slash commands", () => {
     expect(inferModelContextWindow("gemini-2.5-pro")).toBe(1_000_000);
     expect(inferModelContextWindow("claude-sonnet-4")).toBe(200_000);
     expect(inferModelContextWindow("gpt-5-codex")).toBe(200_000);
-    expect(inferModelContextWindow("qwen3.8-flash")).toBe(128_000);
-    expect(resolveContextWindow({ model: "qwen3.8-flash", contextWindow: 64000 })).toBe(64000);
+    expect(inferModelContextWindow("local-coder")).toBe(128_000);
+    expect(resolveContextWindow({ model: "local-coder", contextWindow: 64000 })).toBe(64000);
     expect(resolveContextWindow({ model: "gemini-2.5-pro", contextWindow: null })).toBe(1_000_000);
   });
 

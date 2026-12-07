@@ -65,3 +65,36 @@ export interface SkillInstallRequest {
   scope: "global" | "workspace";
   workspace_path?: string | null;
 }
+
+export interface GitHubDiscoveredSkill {
+  skill_id: string;
+  name: string;
+  description: string;
+  path: string;
+  license?: string | null;
+  compatibility?: string | null;
+  file_count: number;
+  content: string;
+}
+
+export interface GitHubInspectResponse {
+  source: string;
+  ref?: string | null;
+  subpath?: string | null;
+  repo_url: string;
+  skills: GitHubDiscoveredSkill[];
+}
+
+export interface GitHubBatchInstallRequest {
+  url: string;
+  skill_ids?: string[] | null;
+  scope: "global" | "workspace";
+  workspace_path?: string | null;
+  overwrite?: boolean;
+}
+
+export interface GitHubBatchInstallResponse {
+  source: string;
+  ref?: string | null;
+  installed: InstalledSkill[];
+}

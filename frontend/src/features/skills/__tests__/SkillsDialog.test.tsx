@@ -335,4 +335,88 @@ describe("SkillsDialog", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it("inspects a GitHub URL, lets the user pick skills, previews, and batch installs without skills.sh", async () => {
+    const { refreshSpy } = seedSkillsStore();
+    const inspectSpy = vi.spyOn(skillsApi, "inspectGitHubSkills").mockResolvedValue({
+      source: "acme/agent-skills",
+      ref: "main",
+      subpath: "skills",
+      repo_url: "https://github.com/acme/agent-skills/tree/main/skills",
+      skills: [
+        {
+          skill_id: "alpha-skill",
+          name: "alpha-skill",
+          description: "Alpha helper",
+          path: "skills/alpha-skill",
+          file_count: 2,
+          content: "---\nname: alpha-skill\ndescription: Alpha helper\n---\n# Alpha Skill",
+        },
+        {
+          skill_id: "beta-skill",
+          name: "beta-skill",
+          description: "Beta helper",
+          path: "skills/beta-skill",
+          file_count: 1,
+          content: "---\nname: beta-skill\ndescription: Beta helper\n---\n# Beta Skill",
+        },
+      ],
+    });
+    const installGhSpy = vi.spyOn(skillsApi, "installGitHubSkills").mockResolvedValue({
+      source: "acme/agent-skills",
+      ref: "main",
+      installed: [
+        {
+          name: "alpha-skill",
+          description: "Alpha helper",
+          scope: "global",
+          source_label: "global",
+          path: "/skills/alpha-skill/SKILL.md",
+          deletable: true,
+          editable: true,
+          enabled: true,
+          origin_url: "https://github.com/acme/agent-skills/tree/main/skills/alpha-skill",
+        },
+      ],
+    });
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+      </Theme>,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "GitHub URL" }));
+    const urlInput = screen.getByLabelText("GitHub URL");
+    fireEvent.change(urlInput, {
+      target: { value: "https://github.com/acme/agent-skills/tree/main/skills" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect" }));
+
+    await waitFor(() =>
+      expect(inspectSpy).toHaveBeenCalledWith(
+        "https://github.com/acme/agent-skills/tree/main/skills",
+      ),
+    );
+    expect(await screen.findByText("alpha-skill")).toBeInTheDocument();
+    expect(screen.getByText("beta-skill")).toBeInTheDocument();
+
+    // Uncheck beta-skill so only alpha-skill is installed
+    fireEvent.click(screen.getByLabelText("beta-skill"));
+    fireEvent.click(screen.getByRole("button", { name: 'Install "alpha-skill"' }));
+
+    await waitFor(() =>
+      expect(installGhSpy).toHaveBeenCalledWith({
+        url: "https://github.com/acme/agent-skills/tree/main/skills",
+        skill_ids: ["alpha-skill"],
+        scope: "global",
+        workspace_path: null,
+        overwrite: true,
+      }),
+    );
+    expect(refreshSpy).toHaveBeenCalled();
+    expect(
+      await screen.findByText(/Installed "alpha-skill" from acme\/agent-skills into global scope\./i),
+    ).toBeInTheDocument();
+  });
 });

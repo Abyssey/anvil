@@ -90,7 +90,12 @@ def _write_pkg(
             409, "SKILL_EXISTS", {"name": sname, "scope": scope},
         )
     now = datetime.now(UTC)
-    url = None if pkg.source == "local-upload" else f"https://skills.sh/{pkg.source}/{pkg.skill_id}"
+    if pkg.origin_url:
+        url: str | None = pkg.origin_url
+    elif pkg.source == "local-upload":
+        url = None
+    else:
+        url = f"https://skills.sh/{pkg.source}/{pkg.skill_id}"
     prov = {
         "source": pkg.source, "skill_id": pkg.skill_id, "name": sname,
         "scope": scope, "installed_at": now.isoformat(), **({"url": url} if url else {}),
@@ -190,8 +195,33 @@ class SkillStore:
     async def preview_remote(
         self, *, source: str, skill_id: str | None = None
     ) -> e.SkillPreview:
-        src, sid = rc.normalize_skill_source_input(source, skill_id)
-        return await self._registry.preview_remote_skill(source=src, skill_id=sid)
+        return await self._registry.preview_remote_skill(source=source, skill_id=skill_id)
+
+    async def inspect_github(self, *, url: str) -> e.GitHubInspectResponse:
+        return await self._registry.inspect_github_url(url)
+
+    async def install_from_github(
+        self, req: e.GitHubBatchInstallRequest
+    ) -> e.GitHubBatchInstallResponse:
+        root, lbl = self._managed_root(req.scope, req.workspace_path)
+        source, ref, pkgs = await self._registry.fetch_github_skills(req.url, req.skill_ids)
+        installed: list[e.InstalledSkill] = []
+        for pkg in pkgs:
+            inst = await asyncio.to_thread(
+                _write_pkg, root, pkg, scope=req.scope, label=lbl, overwrite=req.overwrite
+            )
+            installed.append(inst)
+            logger.info(
+                "skills.installed_github",
+                extra={
+                    "event": "skills.installed_github",
+                    "skill_name": inst.name,
+                    "scope": inst.scope,
+                    "source": pkg.source,
+                    "skill_id": pkg.skill_id,
+                },
+            )
+        return e.GitHubBatchInstallResponse(source=source, ref=ref, installed=installed)
 
     def _managed_root(
         self, scope: Literal["global", "workspace"], ws_path: str | None
@@ -252,9 +282,7 @@ class SkillStore:
 
     async def install(self, req: e.SkillInstallRequest) -> e.InstalledSkill:
         root, lbl = self._managed_root(req.scope, req.workspace_path)
-        pkg = await self._registry.fetch_skill_archive(
-            *rc.normalize_skill_source_input(req.source, req.skill_id)
-        )
+        pkg = await self._registry.fetch_skill_archive(req.source, req.skill_id)
         inst = await asyncio.to_thread(_write_pkg, root, pkg, scope=req.scope, label=lbl)
         logger.info("skills.installed", extra={
             "event": "skills.installed", "skill_name": inst.name,

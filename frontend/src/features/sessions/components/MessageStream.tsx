@@ -193,7 +193,7 @@ export function MessageStream({
             {!isLlmConfigured && (
               <Banner
                 status="info" collapsible={false} title="Configure your LLM endpoint"
-                description="Set Endpoint URL, Model ID (e.g. qwen3.8-flash), and API Key in Settings."
+                description="Set Endpoint URL, Model ID, and API Key in Settings."
                 endContent={<Button label="Open Settings" variant="primary" size="sm" onClick={onOpenSettings} />}
               />
             )}

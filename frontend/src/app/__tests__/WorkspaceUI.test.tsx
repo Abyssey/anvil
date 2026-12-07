@@ -111,7 +111,7 @@ function seedStores(overrides: {
   useAgentStore.setState({
     settings: {
       baseUrl: "http://localhost:8001/v1",
-      model: "qwen3.8-flash",
+      model: "local-coder",
       apiKey: "sk-test",
       enableThinking: true,
     },
@@ -274,7 +274,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
   it("renders empty-state onboarding prompt and unconfigured LLM banner when messages are empty", () => {
     seedStores({
       agent: {
-        settings: { baseUrl: "", model: "qwen3.8-flash", apiKey: "", enableThinking: true },
+        settings: { baseUrl: "", model: "", apiKey: "", enableThinking: true },
       },
       sessions: { messages: [], streamingAssistant: null },
     });

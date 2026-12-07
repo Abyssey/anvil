@@ -111,7 +111,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
           value={draft.baseUrl}
           onChange={(baseUrl) => setDraft((p) => ({ ...p, baseUrl }))}
           placeholder="http://localhost:8001/v1"
-          description="Base URL for any OpenAI-compatible API (DashScope, vLLM, SGLang, OpenAI)."
+          description="Base URL for any OpenAI-compatible local or remote endpoint (vLLM, SGLang, Ollama, LM Studio, llama.cpp)."
           isRequired
           hasAutoFocus
         />
@@ -120,7 +120,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
           width="100%"
           value={draft.model}
           onChange={(model) => setDraft((p) => ({ ...p, model }))}
-          placeholder="qwen3.8-flash"
+          placeholder="Enter model ID served by your endpoint"
           isRequired
         />
         <TextInput
@@ -136,7 +136,7 @@ export function SettingsDialog({ isOpen, onClose, onSaved }: SettingsDialogProps
         />
         <Switch
           label="Enable Thinking"
-          description="Stream Qwen 3.8 Flash reasoning_content traces into collapsible blocks."
+          description="Stream reasoning_content or <think> traces into collapsible blocks when supported."
           value={draft.enableThinking}
           onChange={(enableThinking) => setDraft((p) => ({ ...p, enableThinking }))}
         />

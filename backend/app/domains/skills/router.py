@@ -91,6 +91,20 @@ async def install_skill(body: e.SkillInstallRequest, store: SkillStoreDep) -> e.
     return await store.install(body)
 
 
+@router.post("/github/inspect")
+async def inspect_github_skills(
+    body: e.GitHubInspectRequest, store: SkillStoreDep
+) -> e.GitHubInspectResponse:
+    return await store.inspect_github(url=body.url)
+
+
+@router.post("/github/install", status_code=status.HTTP_201_CREATED)
+async def install_github_skills(
+    body: e.GitHubBatchInstallRequest, store: SkillStoreDep
+) -> e.GitHubBatchInstallResponse:
+    return await store.install_from_github(body)
+
+
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_skill(
     store: SkillStoreDep,

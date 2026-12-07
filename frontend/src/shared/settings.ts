@@ -10,7 +10,7 @@ export const SETTINGS_STORAGE_KEY = "llm.settings.v1";
 
 export const DEFAULT_LLM_SETTINGS: LLMSettings = {
   baseUrl: "",
-  model: "qwen3.8-flash",
+  model: "",
   apiKey: "",
   enableThinking: true,
   contextWindow: null,
@@ -40,7 +40,7 @@ export function loadLLMSettings(): LLMSettings {
     const p = JSON.parse(raw) as Partial<LLMSettings>;
     return {
       baseUrl: typeof p.baseUrl === "string" ? p.baseUrl : DEFAULT_LLM_SETTINGS.baseUrl,
-      model: typeof p.model === "string" && p.model.trim() ? p.model : DEFAULT_LLM_SETTINGS.model,
+      model: typeof p.model === "string" ? p.model.trim() : DEFAULT_LLM_SETTINGS.model,
       apiKey: typeof p.apiKey === "string" ? p.apiKey : "",
       enableThinking:
         typeof p.enableThinking === "boolean"
@@ -62,7 +62,7 @@ function normalizeBaseUrl(raw: string): string {
 export function saveLLMSettings(settings: LLMSettings): LLMSettings {
   const normalized: LLMSettings = {
     baseUrl: normalizeBaseUrl(settings.baseUrl),
-    model: settings.model.trim() || DEFAULT_LLM_SETTINGS.model,
+    model: settings.model.trim(),
     apiKey: settings.apiKey.trim(),
     enableThinking: settings.enableThinking,
     contextWindow: sanitizeContextWindow(settings.contextWindow),

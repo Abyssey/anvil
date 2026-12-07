@@ -9,13 +9,13 @@ describe("apiClient SSE streaming and X-LLM headers", () => {
   it("maps settings to X-LLM-* headers without mutating URL", () => {
     const headers = llmHeaders({
       baseUrl: "http://localhost:8001/v1",
-      model: "qwen3.8-flash",
+      model: "local-coder",
       apiKey: "sk-secret",
       enableThinking: true,
     });
     expect(headers).toEqual({
       "X-LLM-Base-Url": "http://localhost:8001/v1",
-      "X-LLM-Model": "qwen3.8-flash",
+      "X-LLM-Model": "local-coder",
       "X-LLM-Api-Key": "sk-secret",
       "X-LLM-Enable-Thinking": "true",
     });
@@ -42,7 +42,7 @@ describe("apiClient SSE streaming and X-LLM headers", () => {
       streamSSE(
         "/api/sessions/s1/messages/stream",
         { content: "hi", mode: "ask" },
-        { baseUrl: "", model: "qwen3.8-flash", apiKey: "", enableThinking: true },
+        { baseUrl: "", model: "local-coder", apiKey: "", enableThinking: true },
         controller.signal,
         () => undefined,
       ),
@@ -78,7 +78,7 @@ describe("apiClient SSE streaming and X-LLM headers", () => {
       { content: "hi", mode: "ask" },
       {
         baseUrl: "http://localhost:8001/v1",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-test",
         enableThinking: true,
       },
@@ -96,7 +96,7 @@ describe("apiClient SSE streaming and X-LLM headers", () => {
   it("normalizes /chat/completions in llmHeaders and reassembles split multi-byte UTF-8 SSE frames", async () => {
     const headers = llmHeaders({
       baseUrl: "http://localhost:8001/v1/chat/completions/",
-      model: "qwen3.8-flash",
+      model: "local-coder",
       apiKey: "sk-secret",
       enableThinking: true,
     });
@@ -126,7 +126,7 @@ describe("apiClient SSE streaming and X-LLM headers", () => {
       { content: "온보딩", mode: "ask" },
       {
         baseUrl: "http://localhost:8001/v1/chat/completions",
-        model: "qwen3.8-flash",
+        model: "local-coder",
         apiKey: "sk-test",
         enableThinking: true,
       },

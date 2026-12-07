@@ -1,6 +1,9 @@
 import { buildQuery, del, enc, fetchJson, postFormData, postJson, sendJson } from "@/shared/http";
 import type {
   CatalogTab,
+  GitHubBatchInstallRequest,
+  GitHubBatchInstallResponse,
+  GitHubInspectResponse,
   InstalledSkill,
   InstalledSkillDetail,
   RemoteSkillSummary,
@@ -75,6 +78,10 @@ export const skillsApi = {
     fetchJson(`/api/skills/preview${buildQuery({ source, skill_id: skillId || undefined })}`),
   installSkill: (req: SkillInstallRequest): Promise<InstalledSkill> =>
     postJson("/api/skills/install", req),
+  inspectGitHubSkills: (url: string): Promise<GitHubInspectResponse> =>
+    postJson("/api/skills/github/inspect", { url }),
+  installGitHubSkills: (req: GitHubBatchInstallRequest): Promise<GitHubBatchInstallResponse> =>
+    postJson("/api/skills/github/install", req),
   uploadSkill: (params: {
     file: File;
     scope: "global" | "workspace";

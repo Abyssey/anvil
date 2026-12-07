@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from backend.app.domains.skills.entities import (
     CatalogTab,
+    GitHubDiscoveredSkill,
+    GitHubInspectResponse,
     RemoteSkillSummary,
     SkillCatalogPage,
     SkillPreview,
@@ -11,6 +15,8 @@ from backend.app.domains.skills.entities import (
 from backend.app.domains.skills.frontmatter import parse_skill_frontmatter
 from backend.app.domains.skills.registry_client import (
     ExtractedSkillPackage,
+    normalize_skill_source_input,
+    parse_skill_source,
     validate_github_source,
 )
 from backend.app.shared.errors import DomainError
@@ -134,12 +140,13 @@ class FakeSkillsRegistry:
         source: str,
         skill_id: str | None = None,
     ) -> ExtractedSkillPackage:
-        clean_source = validate_github_source(source)
-        if skill_id is not None:
-            pkg = self.packages.get((clean_source, skill_id))
+        norm_src, norm_sid = normalize_skill_source_input(source, skill_id)
+        clean_source = validate_github_source(norm_src)
+        if norm_sid is not None:
+            pkg = self.packages.get((clean_source, norm_sid))
             if pkg is None:
                 raise DomainError(
-                    f"Skill '{skill_id}' not found in '{clean_source}'.",
+                    f"Skill '{norm_sid}' not found in '{clean_source}'.",
                     status_code=404,
                     code="SKILL_NOT_FOUND",
                 )
@@ -177,4 +184,67 @@ class FakeSkillsRegistry:
             license=pkg.license,
             compatibility=pkg.compatibility,
             files=sorted(pkg.files.keys()),
+        )
+
+    async def inspect_github_url(self, url: str) -> GitHubInspectResponse:
+        parsed = parse_skill_source(url)
+        clean_source = validate_github_source(parsed.source)
+        candidates = [pkg for (src, _sid), pkg in self.packages.items() if src == clean_source]
+        if parsed.skill_id:
+            candidates = [
+                p for p in candidates if parsed.skill_id in {p.skill_id, p.name}
+            ]
+        if not candidates:
+            raise DomainError(
+                f"No skills found in '{clean_source}'.",
+                status_code=404,
+                code="SKILL_NOT_FOUND",
+            )
+        return GitHubInspectResponse(
+            source=clean_source,
+            ref=parsed.ref,
+            subpath=parsed.subpath,
+            repo_url=f"https://github.com/{clean_source}",
+            skills=[
+                GitHubDiscoveredSkill(
+                    skill_id=p.skill_id,
+                    name=p.name,
+                    description=p.description,
+                    path=f"skills/{p.skill_id}",
+                    license=p.license,
+                    compatibility=p.compatibility,
+                    file_count=len(p.files),
+                    content=p.skill_md,
+                )
+                for p in candidates
+            ],
+        )
+
+    async def fetch_github_skills(
+        self,
+        url: str,
+        skill_ids: Sequence[str] | None = None,
+    ) -> tuple[str, str | None, list[ExtractedSkillPackage]]:
+        parsed = parse_skill_source(url)
+        clean_source = validate_github_source(parsed.source)
+        all_pkgs = [pkg for (src, _sid), pkg in self.packages.items() if src == clean_source]
+        if not all_pkgs:
+            raise DomainError(
+                f"No skills found in '{clean_source}'.",
+                status_code=404,
+                code="SKILL_NOT_FOUND",
+            )
+        if skill_ids:
+            picked = [
+                p for p in all_pkgs if p.skill_id in skill_ids or p.name in skill_ids
+            ]
+            if not picked:
+                raise DomainError("Requested skills not found.", 404, "SKILL_NOT_FOUND")
+            return clean_source, parsed.ref, picked
+        if len(all_pkgs) == 1:
+            return clean_source, parsed.ref, all_pkgs
+        raise DomainError(
+            f"Multiple skills found in '{clean_source}'.",
+            status_code=400,
+            code="AMBIGUOUS_SKILL_SOURCE",
         )

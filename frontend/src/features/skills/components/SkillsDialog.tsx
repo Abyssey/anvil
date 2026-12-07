@@ -10,13 +10,17 @@ import { ConfirmAlert, ModalFrame, renderCompactIcon } from "@/shared/ui";
 import { skillsApi } from "../api";
 import { parseDirectSource } from "../skillSourceParser";
 import { useSkillsStore } from "../store";
-import type { CatalogTab, InstalledSkill, RemoteSkillSummary, SkillCatalogPage } from "../types";
+import type { CatalogTab, GitHubDiscoveredSkill, InstalledSkill, RemoteSkillSummary, SkillCatalogPage } from "../types";
+import { SkillGitHubPane } from "./SkillGitHubPane";
 import { SkillsDiscoverPane, SkillsInstalledList } from "./SkillsTabs";
 import { SkillUploadPane } from "./SkillUploadPane";
 
-type MainSkillsTab = "installed" | "upload" | "discover";
+type MainSkillsTab = "installed" | "github" | "upload" | "discover";
 type InstallScope = "global" | "workspace";
-type PreviewTarget = { kind: "installed"; skill: InstalledSkill } | { kind: "remote"; skill: RemoteSkillSummary };
+type PreviewTarget =
+  | { kind: "installed"; skill: InstalledSkill }
+  | { kind: "remote"; skill: RemoteSkillSummary }
+  | { kind: "github"; skill: GitHubDiscoveredSkill; url: string; source: string };
 
 interface PreviewState {
   title: string; subtitle: string; content: string; files: string[]; target: PreviewTarget;
@@ -116,6 +120,18 @@ export function SkillsDialog({ isOpen, workspacePath, projectId, onClose }: Skil
     installedKeys[targetScope].has(s.name) || installedKeys[targetScope].has(s.skill_id);
 
   const openPreview = async (target: PreviewTarget) => {
+    if (target.kind === "github") {
+      setError(null);
+      setIsEditingSkill(false);
+      setPreview({
+        title: target.skill.name,
+        subtitle: `${target.source} · ${target.skill.path}`,
+        content: target.skill.content,
+        files: [`${target.skill.file_count} files`],
+        target,
+      });
+      return;
+    }
     setIsLoadingPreview(true);
     setError(null);
     setIsEditingSkill(false);
@@ -257,7 +273,29 @@ export function SkillsDialog({ isOpen, workspacePath, projectId, onClose }: Skil
                     <Button label="Edit" variant="secondary" size="sm" icon={renderCompactIcon(PencilSquareIcon)} onClick={() => { setEditDraft(preview.content); setIsEditingSkill(true); }} />
                   )}
                 </HStack>
-              ) : preview.target.kind === "remote" ? installControl(preview.target.skill) : null}
+              ) : preview.target.kind === "remote" ? installControl(preview.target.skill) : preview.target.kind === "github" ? (
+                <Button
+                  label="Install"
+                  variant="primary"
+                  size="sm"
+                  icon={renderCompactIcon(ArrowDownTrayIcon)}
+                  isLoading={installingKey === `gh:${preview.target.skill.skill_id}`}
+                  onClick={async () => {
+                    if (preview.target.kind !== "github") return;
+                    const { url, skill } = preview.target;
+                    setInstallingKey(`gh:${skill.skill_id}`);
+                    await runMutation("Failed to install skill from GitHub", async () => {
+                      const res = await skillsApi.installGitHubSkills({
+                        url, skill_ids: [skill.skill_id], scope: targetScope,
+                        workspace_path: targetScope === "workspace" ? workspacePath : null, overwrite: true,
+                      });
+                      const names = res.installed.map((s) => s.name).join(", ");
+                      return `Installed "${names}" into ${targetScope} scope.`;
+                    });
+                    setInstallingKey(null);
+                  }}
+                />
+              ) : null}
             </HStack>
             {banners}
             <VStack gap={0.5}>
@@ -283,6 +321,7 @@ export function SkillsDialog({ isOpen, workspacePath, projectId, onClose }: Skil
           <VStack gap={3}>
             <TabList role="tablist" value={mainTab} size="sm" hasDivider onChange={(val) => { setMainTab(val as MainSkillsTab); setError(null); setNotice(null); }}>
               <Tab value="installed" panelId={`${baseId}-installed`} label={`Installed (${installedSkills.length})`} />
+              <Tab value="github" panelId={`${baseId}-github`} label="GitHub URL" />
               <Tab value="upload" panelId={`${baseId}-upload`} label="Upload" />
               <Tab value="discover" panelId={`${baseId}-discover`} label="Discover (skills.sh)" />
             </TabList>
@@ -294,6 +333,24 @@ export function SkillsDialog({ isOpen, workspacePath, projectId, onClose }: Skil
                   onToggleEnabled={(name, enabled) => void handleToggleEnabled(name, enabled)}
                   onPreview={(skill) => void openPreview({ kind: "installed", skill })}
                   renderActions={(s) => s.deletable ? <IconButton label={`Delete ${s.name}`} tooltip="Delete skill" variant="ghost" size="sm" icon={renderCompactIcon(TrashIcon)} onClick={() => setPendingDelete(s)} /> : null}
+                />
+              </VStack>
+            ) : mainTab === "github" ? (
+              <VStack id={`${baseId}-github`} role="tabpanel" gap={3}>
+                <SkillGitHubPane
+                  workspacePath={workspacePath} targetScope={targetScope} installedInScope={installedKeys[targetScope]}
+                  onScopeChange={setTargetScope} onError={setError}
+                  onPreviewSkill={(skill, url, source) => void openPreview({ kind: "github", skill, url, source })}
+                  onInstalled={async (res) => {
+                    await refreshInstalledSkills(wsPath, pid);
+                    const count = res.installed.length;
+                    setNotice(
+                      count === 1
+                        ? `Installed "${res.installed[0].name}" from ${res.source} into ${res.installed[0].scope} scope.`
+                        : `Installed ${count} skills from ${res.source} into ${targetScope} scope.`,
+                    );
+                    setMainTab("installed");
+                  }}
                 />
               </VStack>
             ) : mainTab === "upload" ? (
