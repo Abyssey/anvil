@@ -97,7 +97,7 @@ class QuestionAnswer(BaseModel):
 
 
 class PendingInterrupt(BaseModel):
-    kind: Literal["plan_review", "shell_approval", "user_question"]
+    kind: Literal["plan_review", "shell_approval", "mcp_tool_approval", "user_question"]
     summary: str
     artifact_kind: str | None = None
     command: str | None = None

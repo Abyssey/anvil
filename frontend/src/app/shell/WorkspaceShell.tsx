@@ -1,20 +1,17 @@
 import { Suspense, useEffect, useState } from "react";
 import {
-  AppShell, Badge, Button, Drawer, HStack, IconButton, Layout, LayoutContent,
-  LayoutHeader, LayoutPanel, MoreMenu, ResizeHandle, SegmentedControl, SegmentedControlItem,
-  Spinner, StackItem, StatusDot, Text, Toolbar, Tooltip, useResizable, VStack,
+  AppShell, Drawer, Layout, LayoutContent, LayoutPanel,
+  ResizeHandle, Spinner, useResizable, VStack,
 } from "@astryxdesign/core";
-import { CodeBracketSquareIcon, DocumentTextIcon, FolderIcon, MoonIcon, SunIcon } from "@heroicons/react/24/outline";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
-import { ConfirmAlert, renderCompactIcon, useMediaQuery } from "@/shared/ui";
-import { useAgentStore, useArtifactsStore } from "@/features/agent";
+import { ConfirmAlert, useMediaQuery } from "@/shared/ui";
+import { useAgentStore, useArtifactsStore, useMcpStore } from "@/features/agent";
 import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
 import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
 import {
   LazyWorktreeMergeDialog, MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
-  useSessionsStore, type WorkspaceKind, WorktreeBadge,
-  type WorktreeDeleteChoice, WorktreeDeleteDialog,
+  useSessionsStore, type WorkspaceKind, type WorktreeDeleteChoice, WorktreeDeleteDialog,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import {
@@ -23,17 +20,10 @@ import {
   revertFromMessage, selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
   setSessionWorkspaceMode, steerMessage, steerQueuedMessage, stopStream,
 } from "@/app/orchestration/workbenchActions";
-import { type RightDrawerTab, useWorkbenchUiStore, type WorkspaceView } from "@/app/workbenchUiStore";
-import { DRAWER_TITLES, RightInspectorDrawer } from "./RightInspectorDrawer";
+import { useWorkbenchUiStore, type WorkspaceView } from "@/app/workbenchUiStore";
+import { RightInspectorDrawer } from "./RightInspectorDrawer";
 import { sessionsForProject, SidebarNav } from "./SidebarNav";
-
-type DrawerKey = Exclude<RightDrawerTab, null>;
-
-const DRAWER_ICONS: Record<DrawerKey, typeof FolderIcon> = {
-  files: FolderIcon,
-  diff: CodeBracketSquareIcon,
-  artifacts: DocumentTextIcon,
-};
+import { type DrawerKey, WorkspaceHeader } from "./WorkspaceHeader";
 
 export function WorkspaceShell() {
   const projects = useProjectsStore((s) => s.projects);
@@ -55,8 +45,10 @@ export function WorkspaceShell() {
   const settings = useAgentStore((s) => s.settings);
   const artifacts = useArtifactsStore((s) => s.artifacts);
   const setActiveArtifactTab = useArtifactsStore((s) => s.setActiveArtifactTab);
+  const mcpServers = useMcpStore((s) => s.servers);
   const installedSkills = useSkillsStore((s) => s.installedSkills);
   const enabledSkills = installedSkills.filter((s) => s.enabled !== false);
+  const enabledMcpCount = mcpServers.filter((s) => s.enabled).length;
 
   const ui = useWorkbenchUiStore();
   const { effectiveDark, toggleColorMode } = useColorMode();
@@ -110,8 +102,6 @@ export function WorkspaceShell() {
     if (next === "artifacts") void useArtifactsStore.getState().refreshArtifacts(activeSession?.id);
   };
   const configured = isLLMConfigured(settings);
-  const themeLabel = effectiveDark ? "Switch to light mode" : "Switch to dark mode";
-  const ThemeIcon = effectiveDark ? SunIcon : MoonIcon;
 
   const displayProjects: Project[] = projects.length > 0 ? projects : workspacePath ? [{
     id: activeProjectId ?? "default",
@@ -122,7 +112,12 @@ export function WorkspaceShell() {
 
   const liveActivityLabel = (() => {
     const pending = activeSession?.pending_interrupt;
-    if (pending) return pending.kind === "user_question" ? "질문 응답 대기" : pending.kind === "plan_review" ? "계획 승인 대기" : "명령 승인 대기";
+    if (pending) {
+      if (pending.kind === "user_question") return "질문 응답 대기";
+      if (pending.kind === "plan_review") return "계획 승인 대기";
+      if (pending.kind === "mcp_tool_approval") return "MCP 도구 승인 대기";
+      return "명령 승인 대기";
+    }
     if (!isStreaming || !streamingAssistant) return null;
     const running = [...streamingAssistant.toolCalls].reverse().find((t) => t.status === "running");
     if (running) return `${running.name}: ${summarizeToolTarget(running, workspacePath).slice(0, 28)}`;
@@ -133,20 +128,21 @@ export function WorkspaceShell() {
     <SidebarNav
       displayProjects={displayProjects} canDeleteProject={projects.length > 1} activeProjectId={activeProjectId}
       workspacePath={workspacePath} workspaceError={workspaceError} sessions={sessions} activeSessionId={activeSession?.id ?? null}
-      skillsOpen={ui.skillsOpen} memoryOpen={ui.memoryOpen} settingsOpen={ui.settingsOpen}
-      enabledSkillsCount={enabledSkills.length} isLlmConfigured={configured} modelName={settings.model} effectiveDark={effectiveDark}
+      skillsOpen={ui.skillsOpen} mcpOpen={ui.mcpOpen} memoryOpen={ui.memoryOpen} settingsOpen={ui.settingsOpen}
+      enabledSkillsCount={enabledSkills.length} enabledMcpCount={enabledMcpCount}
+      isLlmConfigured={configured} modelName={settings.model} effectiveDark={effectiveDark}
       onCloseMobileNav={() => setMobileSidebarOpen(false)} onOpenAddProject={ui.openAddProject}
       onCreateSession={(pid) => void createNewSession(pid)} onSelectSession={(sid) => void selectSession(sid)}
       onSelectProject={(pid) => void selectProject(pid)}
       onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
       onRequestDeleteProject={(project) => setPendingProjectDelete(project)}
-      onOpenSkills={ui.openSkills} onOpenMemory={ui.openMemory} onOpenSettings={ui.openSettings} onToggleColorMode={toggleColorMode}
+      onOpenSkills={ui.openSkills} onOpenMcp={ui.openMcp} onOpenMemory={ui.openMemory}
+      onOpenSettings={ui.openSettings} onToggleColorMode={toggleColorMode}
     />
   );
 
   const workspaceView: WorkspaceView = ui.workspaceView ?? "chat";
   const activeTitle = activeSession?.title ?? "New Session";
-  const titleText = <Text type="label" weight="semibold" maxLines={1}>{activeTitle}</Text>;
   const pendingInterrupt = activeSession?.pending_interrupt;
   const activeProject = projects.find((p) => p.id === (activeSession?.project_id ?? activeProjectId));
   const showWorkspacePicker = Boolean(
@@ -248,92 +244,30 @@ export function WorkspaceShell() {
             <Layout
               height="fill"
               header={
-                isCompactShell ? (
-                  <LayoutHeader hasDivider padding={2}>
-                    <HStack hAlign="between" vAlign="center" gap={2} width="100%">
-                      <StackItem size="fill">
-                        <HStack gap={2} vAlign="center" width="100%">
-                          <StackItem size="static"><IconButton label="Open projects sidebar" variant="ghost" size="sm" icon={renderCompactIcon("menu")} onClick={() => setMobileSidebarOpen(true)} /></StackItem>
-                          <StackItem size="fill">{activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}</StackItem>
-                          {workspaceKind === "worktree" && activeSession?.worktree_branch && (
-                            <StackItem size="static">
-                              <WorktreeBadge
-                                branch={activeSession.worktree_branch}
-                                workspacePath={activeSession.workspace_path}
-                                isDisabled={isStreaming || Boolean(pendingInterrupt)}
-                                onMergeClick={() => setMergeDialogOpen(true)}
-                              />
-                            </StackItem>
-                          )}
-                        </HStack>
-                      </StackItem>
-                      <StackItem size="static">
-                        <HStack gap={1} vAlign="center">
-                          <IconButton label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm" icon={renderCompactIcon(ThemeIcon)} onClick={toggleColorMode} />
-                          <MoreMenu
-                            label="Workspace tools" alignment="end" size="sm"
-                            items={[
-                              { label: workspaceView === "trail" ? "Chat" : "Trail", onClick: () => ui.setWorkspaceView(workspaceView === "trail" ? "chat" : "trail") },
-                              { label: "Skills", onClick: ui.openSkills },
-                              { label: "Memory", onClick: ui.openMemory },
-                              { label: artifactCount > 0 ? `Artifacts (${artifactCount})` : "Artifacts", onClick: () => toggleDrawer("artifacts") },
-                              { label: "Files", onClick: () => toggleDrawer("files") },
-                              { label: dirtyCount > 0 ? `Diff (${dirtyCount})` : "Diff", onClick: () => toggleDrawer("diff") },
-                            ]}
-                          />
-                        </HStack>
-                      </StackItem>
-                    </HStack>
-                  </LayoutHeader>
-                ) : (
-                  <LayoutHeader padding={0}>
-                    <Toolbar
-                      label="Workspace header"
-                      size="sm"
-                      dividers={["bottom"]}
-                      startContent={
-                        <HStack gap={2} vAlign="center">
-                          {activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}
-                          {workspaceKind === "worktree" && activeSession?.worktree_branch && (
-                            <WorktreeBadge
-                              branch={activeSession.worktree_branch}
-                              workspacePath={activeSession.workspace_path}
-                              isDisabled={isStreaming || Boolean(pendingInterrupt)}
-                              onMergeClick={() => setMergeDialogOpen(true)}
-                            />
-                          )}
-                        </HStack>
-                      }
-                      centerContent={
-                        <HStack gap={2} vAlign="center">
-                          {liveActivityLabel && (
-                            <Button
-                              label={liveActivityLabel} tooltip="클릭하여 Trail에서 현재 실행 단계 보기" variant="secondary" size="sm"
-                              icon={<StatusDot variant={isStreaming ? "accent" : "warning"} label="Active step" isPulsing={isStreaming} />}
-                              onClick={() => ui.focusTrailNode("")}
-                            />
-                          )}
-                          <SegmentedControl label="Workspace view" size="sm" value={workspaceView} onChange={(val) => ui.setWorkspaceView(val as WorkspaceView)}>
-                            <SegmentedControlItem value="chat" label="Chat" />
-                            <SegmentedControlItem value="trail" label="Trail" />
-                          </SegmentedControl>
-                        </HStack>
-                      }
-                      endContent={
-                        <HStack gap={0.5} vAlign="center" role="group" aria-label="Right inspector panels">
-                          {(["files", "diff", "artifacts"] as const).map((tab) => (
-                            <Button
-                              key={tab} label={DRAWER_TITLES[tab]} size="sm" variant={ui.rightDrawerTab === tab ? "secondary" : "ghost"}
-                              icon={renderCompactIcon(DRAWER_ICONS[tab])}
-                              endContent={tab === "diff" && dirtyCount > 0 ? <Badge label={String(dirtyCount)} variant="info" /> : tab === "artifacts" && artifactCount > 0 ? <Badge label={String(artifactCount)} variant="neutral" /> : undefined}
-                              onClick={() => toggleDrawer(tab)}
-                            />
-                          ))}
-                        </HStack>
-                      }
-                    />
-                  </LayoutHeader>
-                )
+                <WorkspaceHeader
+                  isCompactShell={isCompactShell}
+                  activeTitle={activeTitle}
+                  workspaceKind={workspaceKind}
+                  worktreeBranch={activeSession?.worktree_branch}
+                  worktreePath={activeSession?.workspace_path}
+                  isMergeDisabled={isStreaming || Boolean(pendingInterrupt)}
+                  liveActivityLabel={liveActivityLabel}
+                  isStreaming={isStreaming}
+                  workspaceView={workspaceView}
+                  rightDrawerTab={ui.rightDrawerTab}
+                  dirtyCount={dirtyCount}
+                  artifactCount={artifactCount}
+                  effectiveDark={effectiveDark}
+                  onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+                  onOpenMergeDialog={() => setMergeDialogOpen(true)}
+                  onToggleColorMode={toggleColorMode}
+                  onFocusTrail={() => ui.focusTrailNode("")}
+                  onChangeWorkspaceView={ui.setWorkspaceView}
+                  onToggleDrawer={toggleDrawer}
+                  onOpenSkills={ui.openSkills}
+                  onOpenMcp={ui.openMcp}
+                  onOpenMemory={ui.openMemory}
+                />
               }
               content={
                 <LayoutContent padding={0} isScrollable={false}>

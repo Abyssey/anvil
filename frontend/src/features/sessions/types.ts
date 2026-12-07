@@ -86,7 +86,7 @@ export interface QuestionAnswer {
 }
 
 export interface PendingInterrupt {
-  kind: "plan_review" | "shell_approval" | "user_question";
+  kind: "plan_review" | "shell_approval" | "mcp_tool_approval" | "user_question";
   summary: string;
   artifact_kind?: string | null;
   command?: string | null;

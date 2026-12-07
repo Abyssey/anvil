@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from backend.app.domains.agent import (
         ArtifactStore,
         DeepAgentHarness,
+        McpConfigStore,
+        McpToolRuntime,
         ModelFactory,
         PromptInspector,
     )
@@ -35,6 +37,8 @@ class AppContainer:
     project_service: ProjectService
     session_service: SessionService
     skill_store: SkillStore
+    mcp_store: McpConfigStore
+    mcp_runtime: McpToolRuntime
 
 
 def _attr(name: str) -> Callable[[Request], object]:
@@ -55,4 +59,6 @@ WorkspaceInspectorDep = Annotated["WorkspaceInspector", Depends(_attr("workspace
 PromptInspectorDep = Annotated["PromptInspector", Depends(_attr("prompt_inspector"))]
 ModelFactoryDep = Annotated["ModelFactory", Depends(_attr("model_factory"))]
 SkillStoreDep = Annotated["SkillStore", Depends(get_skill_store)]
+McpConfigStoreDep = Annotated["McpConfigStore", Depends(_attr("mcp_store"))]
+McpToolRuntimeDep = Annotated["McpToolRuntime", Depends(_attr("mcp_runtime"))]
 LLMCredentialsDep = Annotated[LLMCredentials, Depends(extract_llm_credentials)]

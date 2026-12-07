@@ -24,6 +24,7 @@ from backend.app.domains.agent.compaction import (
     estimate_text_tokens,
 )
 from backend.app.domains.agent.graph_cache import AgentGraphCache, open_checkpointer
+from backend.app.domains.agent.mcp import McpConfigStore, McpToolRuntime
 from backend.app.domains.agent.middleware import (
     artifact_workflow,
     loop_guard,
@@ -136,6 +137,8 @@ class DeepAgentHarness:
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         global_skills_dir: Path | None = None, memories_root: Path | None = None,
         get_disabled_skills: Callable[[str | None], frozenset[str]] | None = None,
+        mcp_store: McpConfigStore | None = None,
+        mcp_runtime: McpToolRuntime | None = None,
         max_cached_graphs: int = 8,
     ) -> None:
         self._config, self._artifact_store = config, artifact_store
@@ -144,6 +147,8 @@ class DeepAgentHarness:
         self._global_skills_dir = (global_skills_dir or config.skills_root).resolve()
         self._memories_root = (memories_root or config.memories_root).resolve()
         self._get_disabled_skills = get_disabled_skills
+        self._mcp_store = mcp_store
+        self._mcp_runtime = mcp_runtime or McpToolRuntime()
         self._subdir_mw = subdir_agents.SubdirAgentsReadMiddleware(
             skip_root=True, max_sessions=config.max_cached_sessions
         )
@@ -318,6 +323,9 @@ class DeepAgentHarness:
         self,
         request: AgentRunRequest | AgentResumeRequest,
         cjk_texts: Iterable[str],
+        *,
+        mcp_read_only_tools: frozenset[str] = frozenset(),
+        extra_secrets: Sequence[str] = (),
     ) -> rc.RunCatalog:
         resolved_workspace = request.workspace_path.resolve()
         memory_dir: Path | None = None
@@ -341,12 +349,13 @@ class DeepAgentHarness:
             artifacts_dir=self._artifact_store.session_dir(request.session_id),
             project_memory_dir=memory_dir,
             shell_guard=self._shell_guard,
-            secret_values=(request.creds.api_key,),
+            secret_values=(request.creds.api_key, *extra_secrets),
             disabled_skills=(
                 self._get_disabled_skills(request.project_id)
                 if self._get_disabled_skills is not None
                 else frozenset()
             ),
+            mcp_read_only_tools=mcp_read_only_tools,
             git_tracker=(
                 git_evidence.GitEvidenceTracker(workspace_path=resolved_workspace)
                 if is_coding_mode
@@ -409,9 +418,45 @@ class DeepAgentHarness:
         graph_input: dict[str, Any] | Command[Any],
         cjk_texts: Iterable[str],
     ) -> AsyncIterator[HarnessEvent]:
+        creds, mode = request.creds, request.mode
+        active_mcp = (
+            await asyncio.to_thread(
+                self._mcp_store.resolve_active_servers,
+                workspace_path=str(request.workspace_path),
+                project_id=request.project_id,
+            )
+            if self._mcp_store is not None
+            else []
+        )
+        mcp_secrets = tuple(
+            v
+            for srv in active_mcp
+            for v in (*srv.env.values(), *srv.headers.values())
+            if isinstance(v, str) and len(v) >= 4
+        )
+        async with self._mcp_runtime.open_session_tools(
+            active_mcp, mode=mode
+        ) as (mcp_tools, mcp_ro_names):
+            graph = self._graph_cache.get_or_build(creds, mode, extra_tools=mcp_tools)
+            catalog = self._build_run_catalog(
+                request,
+                cjk_texts,
+                mcp_read_only_tools=mcp_ro_names,
+                extra_secrets=mcp_secrets,
+            )
+            async for event in self._run_graph_stream(
+                request, graph, catalog, graph_input
+            ):
+                yield event
+
+    async def _run_graph_stream(
+        self,
+        request: AgentRunRequest | AgentResumeRequest,
+        graph: Any,
+        catalog: rc.RunCatalog,
+        graph_input: dict[str, Any] | Command[Any],
+    ) -> AsyncIterator[HarnessEvent]:
         session_id, creds, mode = request.session_id, request.creds, request.mode
-        graph = self._graph_cache.get_or_build(creds, mode)
-        catalog = self._build_run_catalog(request, cjk_texts)
         tracker = RunStreamTracker(catalog.cjk_allowance or CjkAllowance())
         run_cfg = {
             "configurable": {"thread_id": session_id},

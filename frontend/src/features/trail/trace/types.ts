@@ -107,7 +107,7 @@ export type TrailInspectPayload =
   | {
       kind: "interrupt";
       turnIndex: number;
-      interruptKind: "plan_review" | "shell_approval" | "user_question";
+      interruptKind: "plan_review" | "shell_approval" | "mcp_tool_approval" | "user_question";
       title: string;
       summary: string;
       command?: string | null;

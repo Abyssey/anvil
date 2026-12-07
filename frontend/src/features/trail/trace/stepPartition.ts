@@ -116,6 +116,13 @@ export function interruptMeta(pending: PendingInterrupt): {
       summary: pending.summary || "implementation_plan.md 검토 후 승인해주세요.",
     };
   }
+  if (pending.kind === "mcp_tool_approval") {
+    return {
+      title: "MCP 도구 실행 승인 대기",
+      badge: "MCP 승인",
+      summary: pending.summary || "외부 MCP 도구 실행 승인이 필요합니다.",
+    };
+  }
   return {
     title: "셸 명령 실행 승인 대기",
     badge: "승인 대기",

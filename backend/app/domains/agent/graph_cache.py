@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ import aiosqlite
 from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemPermission
 from langchain.agents.middleware import TodoListMiddleware
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -23,6 +24,7 @@ from backend.app.domains.agent.middleware import (
     artifact_workflow,
     language_guard,
     loop_guard,
+    mcp_approval,
     model_retries,
     run_prompt,
     steering_queue,
@@ -96,9 +98,15 @@ class AgentGraphCache:
         self._max_cached_graphs = max_cached_graphs
         self._graphs: OrderedDict[tuple[str, str], Any] = OrderedDict()
 
-    def get_or_build(self, creds: LLMCredentials, mode: str) -> Any:
+    def get_or_build(
+        self,
+        creds: LLMCredentials,
+        mode: str,
+        *,
+        extra_tools: Sequence[BaseTool] = (),
+    ) -> Any:
         cache_key = (creds.cache_fingerprint(), mode)
-        if (graph := self._graphs.get(cache_key)) is not None:
+        if not extra_tools and (graph := self._graphs.get(cache_key)) is not None:
             self._graphs.move_to_end(cache_key)
             return graph
         model, is_ask = self._model_factory.build(creds), mode == "ask"
@@ -123,7 +131,7 @@ class AgentGraphCache:
         )
         graph = create_deep_agent(
             model=model,
-            tools=[build_ask_user_tool()],
+            tools=[build_ask_user_tool(), *extra_tools],
             backend=backend,
             permissions=_ASK_PERMS if is_ask else None,
             skills=["/skills/"],
@@ -142,13 +150,21 @@ class AgentGraphCache:
                 *(() if is_ask else (verification.VerificationLoopMiddleware(),)),
                 artifact_workflow.ArtifactWorkflowMiddleware(artifact_store=self._artifact_store),
                 workspace_write_guard.WorkspaceWriteGuardMiddleware(),
+                *(() if not extra_tools else (mcp_approval.McpApprovalMiddleware(),)),
             ],
         )
-        self._graphs[cache_key] = graph
-        while len(self._graphs) > self._max_cached_graphs:
-            self._graphs.popitem(last=False)
+        if not extra_tools:
+            self._graphs[cache_key] = graph
+            while len(self._graphs) > self._max_cached_graphs:
+                self._graphs.popitem(last=False)
         info = {"event": "agent.graph_built", "model": creds.model, "base_url": creds.base_url}
         logger.info(
-            "agent.graph_built", extra={**info, "mode": mode, "cache_fingerprint": cache_key[0]}
+            "agent.graph_built",
+            extra={
+                **info,
+                "mode": mode,
+                "cache_fingerprint": cache_key[0],
+                "mcp_tools": len(extra_tools),
+            },
         )
         return graph

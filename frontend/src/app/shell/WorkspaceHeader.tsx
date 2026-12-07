@@ -1,0 +1,164 @@
+import {
+  Badge, Button, HStack, IconButton, LayoutHeader, MoreMenu,
+  SegmentedControl, SegmentedControlItem, StackItem, StatusDot, Text, Toolbar, Tooltip,
+} from "@astryxdesign/core";
+import { CodeBracketSquareIcon, DocumentTextIcon, FolderIcon, MoonIcon, SunIcon } from "@heroicons/react/24/outline";
+import { renderCompactIcon } from "@/shared/ui";
+import { type WorkspaceKind, WorktreeBadge } from "@/features/sessions";
+import { type RightDrawerTab, type WorkspaceView } from "@/app/workbenchUiStore";
+import { DRAWER_TITLES } from "./RightInspectorDrawer";
+
+export type DrawerKey = Exclude<RightDrawerTab, null>;
+
+const DRAWER_ICONS: Record<DrawerKey, typeof FolderIcon> = {
+  files: FolderIcon,
+  diff: CodeBracketSquareIcon,
+  artifacts: DocumentTextIcon,
+};
+
+export interface WorkspaceHeaderProps {
+  isCompactShell: boolean;
+  activeTitle: string;
+  workspaceKind: WorkspaceKind;
+  worktreeBranch?: string | null;
+  worktreePath?: string;
+  isMergeDisabled: boolean;
+  liveActivityLabel: string | null;
+  isStreaming: boolean;
+  workspaceView: WorkspaceView;
+  rightDrawerTab: RightDrawerTab;
+  dirtyCount: number;
+  artifactCount: number;
+  effectiveDark: boolean;
+  onOpenMobileSidebar: () => void;
+  onOpenMergeDialog: () => void;
+  onToggleColorMode: () => void;
+  onFocusTrail: () => void;
+  onChangeWorkspaceView: (view: WorkspaceView) => void;
+  onToggleDrawer: (tab: DrawerKey) => void;
+  onOpenSkills: () => void;
+  onOpenMcp: () => void;
+  onOpenMemory: () => void;
+}
+
+export function WorkspaceHeader(p: WorkspaceHeaderProps) {
+  const titleText = <Text type="label" weight="semibold" maxLines={1}>{p.activeTitle}</Text>;
+  const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
+  const ThemeIcon = p.effectiveDark ? SunIcon : MoonIcon;
+
+  if (p.isCompactShell) {
+    return (
+      <LayoutHeader hasDivider padding={2}>
+        <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+          <StackItem size="fill">
+            <HStack gap={2} vAlign="center" width="100%">
+              <StackItem size="static">
+                <IconButton
+                  label="Open projects sidebar" variant="ghost" size="sm"
+                  icon={renderCompactIcon("menu")} onClick={p.onOpenMobileSidebar}
+                />
+              </StackItem>
+              <StackItem size="fill">
+                {p.activeTitle.length > 24
+                  ? <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip>
+                  : titleText}
+              </StackItem>
+              {p.workspaceKind === "worktree" && p.worktreeBranch && (
+                <StackItem size="static">
+                  <WorktreeBadge
+                    branch={p.worktreeBranch}
+                    workspacePath={p.worktreePath ?? ""}
+                    isDisabled={p.isMergeDisabled}
+                    onMergeClick={p.onOpenMergeDialog}
+                  />
+                </StackItem>
+              )}
+            </HStack>
+          </StackItem>
+          <StackItem size="static">
+            <HStack gap={1} vAlign="center">
+              <IconButton
+                label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm"
+                icon={renderCompactIcon(ThemeIcon)} onClick={p.onToggleColorMode}
+              />
+              <MoreMenu
+                label="Workspace tools" alignment="end" size="sm"
+                items={[
+                  { label: p.workspaceView === "trail" ? "Chat" : "Trail", onClick: () => p.onChangeWorkspaceView(p.workspaceView === "trail" ? "chat" : "trail") },
+                  { label: "Skills", onClick: p.onOpenSkills },
+                  { label: "MCP Servers", onClick: p.onOpenMcp },
+                  { label: "Memory", onClick: p.onOpenMemory },
+                  { label: p.artifactCount > 0 ? `Artifacts (${p.artifactCount})` : "Artifacts", onClick: () => p.onToggleDrawer("artifacts") },
+                  { label: "Files", onClick: () => p.onToggleDrawer("files") },
+                  { label: p.dirtyCount > 0 ? `Diff (${p.dirtyCount})` : "Diff", onClick: () => p.onToggleDrawer("diff") },
+                ]}
+              />
+            </HStack>
+          </StackItem>
+        </HStack>
+      </LayoutHeader>
+    );
+  }
+
+  return (
+    <LayoutHeader padding={0}>
+      <Toolbar
+        label="Workspace header"
+        size="sm"
+        dividers={["bottom"]}
+        startContent={
+          <HStack gap={2} vAlign="center">
+            {p.activeTitle.length > 24
+              ? <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip>
+              : titleText}
+            {p.workspaceKind === "worktree" && p.worktreeBranch && (
+              <WorktreeBadge
+                branch={p.worktreeBranch}
+                workspacePath={p.worktreePath ?? ""}
+                isDisabled={p.isMergeDisabled}
+                onMergeClick={p.onOpenMergeDialog}
+              />
+            )}
+          </HStack>
+        }
+        centerContent={
+          <HStack gap={2} vAlign="center">
+            {p.liveActivityLabel && (
+              <Button
+                label={p.liveActivityLabel} tooltip="클릭하여 Trail에서 현재 실행 단계 보기" variant="secondary" size="sm"
+                icon={<StatusDot variant={p.isStreaming ? "accent" : "warning"} label="Active step" isPulsing={p.isStreaming} />}
+                onClick={p.onFocusTrail}
+              />
+            )}
+            <SegmentedControl
+              label="Workspace view" size="sm" value={p.workspaceView}
+              onChange={(val) => p.onChangeWorkspaceView(val as WorkspaceView)}
+            >
+              <SegmentedControlItem value="chat" label="Chat" />
+              <SegmentedControlItem value="trail" label="Trail" />
+            </SegmentedControl>
+          </HStack>
+        }
+        endContent={
+          <HStack gap={0.5} vAlign="center" role="group" aria-label="Right inspector panels">
+            {(["files", "diff", "artifacts"] as const).map((tab) => (
+              <Button
+                key={tab} label={DRAWER_TITLES[tab]} size="sm"
+                variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
+                icon={renderCompactIcon(DRAWER_ICONS[tab])}
+                endContent={
+                  tab === "diff" && p.dirtyCount > 0
+                    ? <Badge label={String(p.dirtyCount)} variant="info" />
+                    : tab === "artifacts" && p.artifactCount > 0
+                      ? <Badge label={String(p.artifactCount)} variant="neutral" />
+                      : undefined
+                }
+                onClick={() => p.onToggleDrawer(tab)}
+              />
+            ))}
+          </HStack>
+        }
+      />
+    </LayoutHeader>
+  );
+}

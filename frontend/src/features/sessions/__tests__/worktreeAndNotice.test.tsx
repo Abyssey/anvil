@@ -11,6 +11,7 @@ import {
   type Session,
 } from "@/features/sessions";
 import { WorkspaceModePicker } from "../components/WorkspaceModePicker";
+import { ShellApprovalCard } from "../components/ShellApprovalCard";
 import { useSkillsStore } from "@/features/skills";
 import { workspaceApi, useWorkspaceStore } from "@/features/workspace";
 import {
@@ -296,5 +297,33 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     expect(submitBtn.getAttribute("aria-disabled") === "true" || (submitBtn as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(submitBtn);
     expect(mergeSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders ShellApprovalCard for mcp_tool_approval interrupts", () => {
+    useSessionsStore.setState({
+      activeSession: {
+        ...EMPTY_LOCAL_SESSION,
+        status: "awaiting_approval",
+        pending_interrupt: {
+          kind: "mcp_tool_approval",
+          summary: "MCP tool approval: demo / delete_record",
+          command: '{\n  "record_id": "rec-7"\n}',
+          workspace: "demo",
+          reason: "External MCP tool requires approval.",
+        },
+      },
+      isStreaming: false,
+    });
+    const onResume = vi.fn().mockResolvedValue(undefined);
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <ShellApprovalCard workspacePath="/repo" onResumeInterrupt={onResume} />
+      </Theme>,
+    );
+
+    expect(screen.getByText("MCP tool approval: demo / delete_record")).toBeTruthy();
+    expect(screen.getByText("MCP Server: demo")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(onResume).toHaveBeenCalledWith("approve");
   });
 });

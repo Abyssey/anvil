@@ -12,24 +12,36 @@ export function ShellApprovalCard({
 }: ShellApprovalCardProps) {
   const pending = useSessionsStore((s) => s.activeSession?.pending_interrupt ?? null);
   const isStreaming = useSessionsStore((s) => s.isStreaming);
-  if (pending?.kind !== "shell_approval") return null;
+  if (pending?.kind !== "shell_approval" && pending?.kind !== "mcp_tool_approval") return null;
+
+  const isMcp = pending.kind === "mcp_tool_approval";
+  const title = isMcp
+    ? (pending.summary || "MCP tool approval required")
+    : "Shell command approval required";
+  const description =
+    pending.reason ??
+    (isMcp
+      ? "Confirm before executing this external MCP tool."
+      : "Confirm before running this command on the host.");
 
   return (
     <Banner
       status="warning"
       collapsible={false}
-      title="Shell command approval required"
-      description={pending.reason ?? "Confirm before running this command on the host."}
+      title={title}
+      description={description}
     >
       <VStack gap={3}>
         <CodeBlock
           code={pending.command ?? ""}
-          language="bash"
+          language={isMcp ? "json" : "bash"}
           width="100%"
           hasCopyButton={false}
         />
         <Text type="supporting" color="secondary">
-          {`Workspace: ${pending.workspace ?? workspacePath}`}
+          {isMcp
+            ? `MCP Server: ${pending.workspace ?? "external"}`
+            : `Workspace: ${pending.workspace ?? workspacePath}`}
         </Text>
         <HStack gap={2} hAlign="end">
           <Button

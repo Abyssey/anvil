@@ -11,6 +11,8 @@ from fastapi import FastAPI
 from backend.app.domains.agent import (
     ArtifactStore,
     DeepAgentHarness,
+    McpConfigStore,
+    McpToolRuntime,
     ModelFactory,
     PromptInspector,
     artifacts_router,
@@ -68,10 +70,17 @@ def create_app(
                 registry_client=SkillsShClient(),
                 project_settings_root=cfg.memories_root / "projects",
             )
+            mcp_store = McpConfigStore(
+                data_dir=cfg.data_dir,
+                project_settings_root=cfg.memories_root / "projects",
+            )
+            mcp_runtime = McpToolRuntime()
             harness = DeepAgentHarness(
                 config=cfg, artifact_store=artifacts, model_factory=factory, checkpointer=cp,
                 global_skills_dir=cfg.skills_root, memories_root=cfg.memories_root,
                 get_disabled_skills=skills.get_disabled_skills,
+                mcp_store=mcp_store,
+                mcp_runtime=mcp_runtime,
             )
 
             def _assert_ws_writable(ws_path: str) -> None:
@@ -120,6 +129,8 @@ def create_app(
                 project_service=projects,
                 session_service=sessions,
                 skill_store=skills,
+                mcp_store=mcp_store,
+                mcp_runtime=mcp_runtime,
             )
             logger.info("app.startup", extra={
                 "event": "app.startup", "version": APP_VERSION, "data_dir": str(cfg.data_dir),

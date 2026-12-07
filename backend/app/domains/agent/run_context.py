@@ -64,6 +64,7 @@ class RunCatalog:
     secret_values: tuple[str, ...] = ()
     extra_skills_dirs: tuple[Path, ...] = ()
     disabled_skills: frozenset[str] = frozenset()
+    mcp_read_only_tools: frozenset[str] = frozenset()
     git_tracker: GitEvidenceTracker | None = field(default=None, compare=False)
     checkpoint_capture: CheckpointCapture | None = field(default=None, compare=False)
     verification_tracker: VerificationTracker | None = field(default=None, compare=False)

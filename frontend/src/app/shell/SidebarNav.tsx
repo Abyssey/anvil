@@ -3,7 +3,7 @@ import {
   StackItem, StatusDot, Text, Tooltip, VStack, Button, type StatusDotVariant,
 } from "@astryxdesign/core";
 import {
-  BookOpenIcon, Cog6ToothIcon, FolderPlusIcon, MoonIcon, PlusIcon, SparklesIcon, SunIcon, TrashIcon,
+  BookOpenIcon, Cog6ToothIcon, CpuChipIcon, FolderPlusIcon, MoonIcon, PlusIcon, SparklesIcon, SunIcon, TrashIcon,
 } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
 import { renderCompactIcon } from "@/shared/ui";
@@ -25,9 +25,11 @@ export interface SidebarNavProps {
   sessions: Session[];
   activeSessionId: string | null;
   skillsOpen: boolean;
+  mcpOpen: boolean;
   memoryOpen: boolean;
   settingsOpen: boolean;
   enabledSkillsCount: number;
+  enabledMcpCount: number;
   isLlmConfigured: boolean;
   modelName: string;
   effectiveDark: boolean;
@@ -39,6 +41,7 @@ export interface SidebarNavProps {
   onRequestDeleteSession: (session: Session) => void;
   onRequestDeleteProject: (project: Project) => void;
   onOpenSkills: () => void;
+  onOpenMcp: () => void;
   onOpenMemory: () => void;
   onOpenSettings: () => void;
   onToggleColorMode: () => void;
@@ -49,6 +52,7 @@ export function SidebarNav(p: SidebarNavProps) {
   const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
   const dockItems = [
     { label: "Skills", tooltip: p.enabledSkillsCount > 0 ? `Skills (${p.enabledSkillsCount} active)` : "Skills", active: p.skillsOpen, icon: SparklesIcon, onClick: closeNavAnd(p.onOpenSkills) },
+    { label: "MCP Servers", tooltip: p.enabledMcpCount > 0 ? `MCP Servers (${p.enabledMcpCount} active)` : "MCP Servers", active: p.mcpOpen, icon: CpuChipIcon, onClick: closeNavAnd(p.onOpenMcp) },
     { label: "Memory", tooltip: "Project Memory", active: p.memoryOpen, icon: BookOpenIcon, onClick: closeNavAnd(p.onOpenMemory) },
     { label: "LLM Settings", tooltip: p.isLlmConfigured ? `LLM Settings (${p.modelName})` : "Configure LLM Settings", active: p.settingsOpen, icon: Cog6ToothIcon, onClick: closeNavAnd(p.onOpenSettings) },
     { label: themeLabel, tooltip: undefined, active: false, icon: p.effectiveDark ? SunIcon : MoonIcon, onClick: p.onToggleColorMode },

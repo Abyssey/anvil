@@ -13,6 +13,7 @@ export interface WorkbenchUiStoreState {
   settingsOpen: boolean;
   addProjectOpen: boolean;
   skillsOpen: boolean;
+  mcpOpen: boolean;
   memoryOpen: boolean;
   workspaceView: WorkspaceView;
   rightDrawerTab: RightDrawerTab;
@@ -25,6 +26,8 @@ export interface WorkbenchUiStoreState {
   closeAddProject: () => void;
   openSkills: () => void;
   closeSkills: () => void;
+  openMcp: () => void;
+  closeMcp: () => void;
   openMemory: () => void;
   closeMemory: () => void;
   setWorkspaceView: (view: WorkspaceView) => void;
@@ -38,6 +41,7 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   settingsOpen: false,
   addProjectOpen: false,
   skillsOpen: false,
+  mcpOpen: false,
   memoryOpen: false,
   workspaceView: "chat",
   rightDrawerTab: "files",
@@ -50,6 +54,8 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   closeAddProject: () => set({ addProjectOpen: false }),
   openSkills: () => set({ skillsOpen: true }),
   closeSkills: () => set({ skillsOpen: false }),
+  openMcp: () => set({ mcpOpen: true }),
+  closeMcp: () => set({ mcpOpen: false }),
   openMemory: () => set({ memoryOpen: true }),
   closeMemory: () => set({ memoryOpen: false }),
   setWorkspaceView: (workspaceView) => set({ workspaceView }),
@@ -65,6 +71,7 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
       settingsOpen: false,
       addProjectOpen: false,
       skillsOpen: false,
+      mcpOpen: false,
       memoryOpen: false,
       workspaceView: "chat",
       rightDrawerTab: "files",

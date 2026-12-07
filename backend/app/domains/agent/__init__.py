@@ -16,6 +16,7 @@ from backend.app.domains.agent.harness import (
     AgentRunRequest,
     DeepAgentHarness,
 )
+from backend.app.domains.agent.mcp import McpConfigStore, McpToolRuntime
 from backend.app.domains.agent.model_adapter import ModelFactory, ReasoningChatOpenAI
 from backend.app.domains.agent.prompt_inspector import PromptInspector
 from backend.app.domains.agent.router import router
@@ -29,6 +30,8 @@ __all__ = [
     "ArtifactStore",
     "DeepAgentHarness",
     "HarnessEvent",
+    "McpConfigStore",
+    "McpToolRuntime",
     "ModelFactory",
     "PromptInspector",
     "ReasoningChatOpenAI",

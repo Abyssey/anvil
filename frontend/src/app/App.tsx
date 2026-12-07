@@ -1,6 +1,6 @@
 import { Suspense, useEffect } from "react";
 import { AppErrorBoundary } from "@/shared/ui";
-import { LazySettingsDialog } from "@/features/agent";
+import { LazyMcpDialog, LazySettingsDialog } from "@/features/agent";
 import {
   LazyAddProjectDialog,
   LazyProjectMemoryDialog,
@@ -24,6 +24,8 @@ export function App() {
   const closeAddProject = useWorkbenchUiStore((s) => s.closeAddProject);
   const skillsOpen = useWorkbenchUiStore((s) => s.skillsOpen);
   const closeSkills = useWorkbenchUiStore((s) => s.closeSkills);
+  const mcpOpen = useWorkbenchUiStore((s) => s.mcpOpen);
+  const closeMcp = useWorkbenchUiStore((s) => s.closeMcp);
   const memoryOpen = useWorkbenchUiStore((s) => s.memoryOpen);
   const closeMemory = useWorkbenchUiStore((s) => s.closeMemory);
 
@@ -66,6 +68,14 @@ export function App() {
             workspacePath={workspacePath}
             projectId={activeProjectId}
             onClose={closeSkills}
+          />
+        )}
+        {mcpOpen && (
+          <LazyMcpDialog
+            isOpen={mcpOpen}
+            workspacePath={workspacePath}
+            projectId={activeProjectId}
+            onClose={closeMcp}
           />
         )}
         {memoryOpen && (
