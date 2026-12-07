@@ -47,7 +47,7 @@
 | 읽기·쓰기 판정 | 도구 호출 단위 `isReadOnly` / `isConcurrencySafe` (Bash 명령별) | — | `/teamwork` 파일 배타 소유권 | **`ShellGuard.is_read_only_command`** + 워크스페이스 쓰기 도구만 리스 |
 | Stale-Write 보호 | 엄격한 Read-before-Edit + `modified since read` 거부 | — | — | **엄격한 `FileReadTracker`** (`mtime_ns`, `size`, `sha256` 검증, `touch` 허용) |
 | 병렬 격리 | `--worktree` / `.claude/worktrees/` | 생성 시 **Local \| Worktree** (`$CODEX_HOME/worktrees`) | **Local \| New Worktree** | 빈 세션 **`Local \| Worktree`** (`DATA_DIR/worktrees/<sid>/`, `.worktreeinclude`) |
-| 병합/정리 | 수동 병합, clean 자동 삭제, 변경 있으면 Keep/Remove | 수동 병합 | 수동 병합 | 수동 병합, clean 자동 정리, 변경 있으면 **Keep / Remove** 모달 |
+| 병합/정리 | 수동 병합, clean 자동 삭제, 변경 있으면 Keep/Remove | 수동 병합 | 수동 병합 | clean 자동 정리·Keep/Remove 모달 + **무접촉 `git merge-tree --write-tree` 미리보기 & Squash/`--no-ff` 병합** |
 
 - **잘못된 부분 (원인)**:
   1. **이중 SQLite 락 분리**: 앱 저장소(`SQLiteDatabase`)와 LangGraph 체크포인터(`AsyncSqliteSaver`)가 같은 `.data/sessions.db`를 쓰면서 서로 다른 `asyncio.Lock`을 사용해 `DELETE` 저널(NAS 등) 동시 쓰기 충돌 위험이 있었습니다.
@@ -59,7 +59,7 @@
   - **실행 시작이 아니라 첫 변경성 도구 호출 시점에 리스를 잡아야 합니다**: `WorkspaceLeaseRegistry`를 도입해 `Ask` 및 탐색 단계(`ls`/`glob`/`grep`/`read_file`/조회용 `execute`)는 완전 병렬로 실행하고, 첫 `write_file`/`edit_file`/`delete` 또는 비조회 `execute` 시점에만 최대 `30초` 비동기 대기 후 리스를 잡습니다(초과 시 `ToolMessage(status=error)` + `workspace_busy` SSE 배너, 턴 `finally`에서 `asyncio.shield`로 반드시 해제).
   - **엄격한 Read-before-Edit로 stale 덮어쓰기를 원천 차단합니다**: `FileReadTracker`가 세션별(Ask 읽기 포함)·디스크 기준 `(mtime_ns, size, sha256)`를 추적해 읽지 않은 기존 파일 또는 읽은 뒤 내용이 바뀐 파일의 수정을 즉시 거부합니다.
   - **Codex/Antigravity 방식 `Local | Worktree` 단일 선택으로 진짜 병렬 구현을 지원합니다**: 빈 Git 세션에서 `Worktree`를 켜면 `DATA_DIR/worktrees/<session_id>/`(`worktree-<id8>`, `.worktreeinclude` 미추적 파일 복사)에서 독립 실행되고, 삭제 시 clean이면 자동 제거·변경 있으면 Keep/Remove를 묻습니다.
-- **관련 파일**: [`sqlite.py`](../backend/app/shared/sqlite.py), [`workspace_lease.py`](../backend/app/domains/agent/workspace_lease.py), [`file_read_state.py`](../backend/app/domains/agent/file_read_state.py), [`workspace_write_guard.py`](../backend/app/domains/agent/middleware/workspace_write_guard.py), [`worktrees.py`](../backend/app/domains/workspace/worktrees.py), [`service.py`](../backend/app/domains/sessions/service.py), [`test_parallel_sessions_api.py`](../tests/integration/test_parallel_sessions_api.py), [`test_workspace_lease.py`](../tests/unit/test_workspace_lease.py), [`test_workspace_write_guard.py`](../tests/unit/test_workspace_write_guard.py), [`test_worktree_sessions_api.py`](../tests/integration/test_worktree_sessions_api.py), [`worktreeAndNotice.test.tsx`](../frontend/src/features/sessions/__tests__/worktreeAndNotice.test.tsx)
+- **관련 파일**: [`sqlite.py`](../backend/app/shared/sqlite.py), [`workspace_lease.py`](../backend/app/domains/agent/sandbox/workspace_lease.py), [`file_read_state.py`](../backend/app/domains/agent/sandbox/file_read_state.py), [`workspace_write_guard.py`](../backend/app/domains/agent/middleware/workspace_write_guard.py), [`worktrees.py`](../backend/app/domains/workspace/worktrees.py), [`service.py`](../backend/app/domains/sessions/service.py), [`test_parallel_sessions_api.py`](../tests/integration/test_parallel_sessions_api.py), [`test_workspace_lease.py`](../tests/unit/test_workspace_lease.py), [`test_workspace_write_guard.py`](../tests/unit/test_workspace_write_guard.py), [`test_worktree_sessions_api.py`](../tests/integration/test_worktree_sessions_api.py), [`worktreeAndNotice.test.tsx`](../frontend/src/features/sessions/__tests__/worktreeAndNotice.test.tsx)
 
 ---
 
@@ -72,7 +72,7 @@
 - **해결 및 교훈 (L&L)**:
   - **`async def` 선언 자체가 논블로킹을 보장하지 않습니다.** 이벤트 루프 위에서 도는 동기 파일 I/O 한 줄이 모든 동시 사용자의 SSE 전송을 멈춥니다.
   - 동기 파일·디렉터리 I/O는 `asyncio.to_thread`로 스레드 풀에 오프로드하고, `list_projects()`는 `asyncio.gather`로 병렬화했으며, 파일 변경이 일어나지 않는 미승인 `Plan` 1단계에서는 `capture_baseline()` 호출 자체를 건너뛰도록 수정했습니다.
-- **관련 파일**: [`harness.py`](../backend/app/domains/agent/harness.py), [`artifact_workflow.py`](../backend/app/domains/agent/middleware/artifact_workflow.py), [`subdir_agents.py`](../backend/app/domains/agent/middleware/subdir_agents.py), [`service.py`](../backend/app/domains/projects/service.py), [`router.py`](../backend/app/domains/skills/router.py)
+- **관련 파일**: [`harness.py`](../backend/app/domains/agent/harness.py), [`artifact_workflow.py`](../backend/app/domains/agent/middleware/artifact_workflow.py), [`subdir_agents.py`](../backend/app/domains/agent/middleware/subdir_agents.py), [`project_service.py`](../backend/app/domains/workspace/project_service.py), [`router.py`](../backend/app/domains/skills/router.py)
 
 ---
 
@@ -89,7 +89,7 @@
   - **에이전트가 느릴 때는 스텝 상한부터 깎기 전에, 도구 1회 실행 시간(ms)과 반환 결과의 유효 신호/노이즈 비율부터 계측해야 합니다.**
   - `os.walk(..., followlinks=False)` 순회 시 `IGNORED_SEARCH_DIRS`(`.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, `dist`, `build`, `.next`, `.nuxt`, `.svelte-kit`, `coverage`, `.data`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `target`, `.tox` 등 17종) 진입 자체를 생략하는 `PrunedFilesystemBackend` · `PrunedLocalShellSandbox`와 `DEFAULT_GREP_MAX_COUNT=250`을 구현했습니다.
   - 동일 저장소 벤치마크 개선 결과: `glob("**/*.tsx")` **`28.9 ms` (`52`건, `truncated=False`, `131x` 단축)**, `grep("WorkspaceShell")` **`97.7 ms` (`6`건, `truncated=False`, `154x` 단축 및 누락 0)**.
-- **관련 파일**: [`workspace_search.py`](../backend/app/domains/agent/workspace_search.py), [`sandbox_mounts.py`](../backend/app/domains/agent/sandbox_mounts.py), [`test_workspace_search_and_loop_guard.py`](../tests/unit/test_workspace_search_and_loop_guard.py)
+- **관련 파일**: [`workspace_search.py`](../backend/app/domains/agent/sandbox/workspace_search.py), [`sandbox_mounts.py`](../backend/app/domains/agent/sandbox/sandbox_mounts.py), [`test_workspace_search_and_loop_guard.py`](../tests/unit/test_workspace_search_and_loop_guard.py)
 
 ---
 
@@ -101,7 +101,7 @@
 - **해결 및 교훈 (L&L)**:
   - **경량 2단계 Repo Map을 캐시해 프롬프트에 선주입하면 초반 블라인드 탐색 왕복을 크게 줄일 수 있습니다.** (단, 전체 파일 트리를 다 넣으면 컨텍스트를 낭비하므로 2단계 깊이까지만 요약합니다.)
   - `build_compact_repo_map`이 무시 디렉터리를 제외한 2단계 `<workspace_layout>` 요약을 LRU 캐시(`357 chars built in 0.5 ms`)로 생성해 실행 프롬프트에 주입하도록 개선했습니다.
-- **관련 파일**: [`workspace_search.py`](../backend/app/domains/agent/workspace_search.py), [`run_prompt.py`](../backend/app/domains/agent/middleware/run_prompt.py), [`prompt_inspector.py`](../backend/app/domains/agent/prompt_inspector.py)
+- **관련 파일**: [`workspace_search.py`](../backend/app/domains/agent/sandbox/workspace_search.py), [`run_prompt.py`](../backend/app/domains/agent/middleware/run_prompt.py), [`prompt_inspector.py`](../backend/app/domains/agent/prompt_inspector.py)
 
 ---
 

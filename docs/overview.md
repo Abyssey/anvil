@@ -12,8 +12,11 @@
    - **input**: 버그 수정, 기능 추가, 리팩토링, 코드베이스 구조 분석 요청 및 `/` 슬래시 명령(`/compact`, `/plan`, `/grill-me`, 스킬 호출)
    - **output**: 실시간 응답 및 `Trail` 실행 DAG, Git `Diff`, 구현 계획서(`implementation_plan.md`), 작업 목록(`task.md`), 작업/검증 요약(`walkthrough.md`), 파일/아티팩트 다운로드
    - **주요 특징**:
-     - 작업 성격에 따른 `Ask`(읽기 전용) · `Plan`(질의 및 계획 승인 후 수정) · `Auto`(자율 수행 + 비가역·파괴적 명령 승인) 모드 분리 (`cd` 및 가역 명령은 자동 허용)
-     - **오프라인 스킬 관리 & Antigravity 방식 프로젝트별 토글**: `.zip`/`.skill`/단일 `SKILL.md` 오프라인 업로드·`SKILL.md` 인라인 편집, 프로젝트별 Enable/Disable `<Switch>`(비활성 스킬은 시스템 프롬프트·`/skills/`·`/` 메뉴에서 완전 차단)
+     - **작업 성격에 따른 `Ask` · `Plan` · `Auto` 모드 분리**: `cd` 및 가역 명령은 자동 허용하고 비가역·파괴적 명령과 비읽기 전용 MCP 도구만 승인 요청
+     - **스킬 관리(`GitHub URL` · 오프라인 업로드 · `skills.sh`) & 프로젝트별 토글**: `GitHub URL` 단독 검사·다중 스킬 일괄 설치, `.zip`/`.skill`/`SKILL.md` 오프라인 업로드·인라인 편집, 프로젝트별 Enable/Disable `<Switch>`(비활성 스킬은 시스템 프롬프트·`/skills/`·`/` 메뉴에서 완전 차단)
+     - **MCP 외부 도구 연동 (`FastMCP` + `langchain.mcp`)**: `stdio`/`Streamable HTTP`/`SSE` 서버 등록·테스트·시크릿 마스킹(`Ask` 읽기 전용 필터링, `Plan`/`Auto` 쓰기 도구 HITL 승인)
+     - **Git Worktree 병렬 격리 & 무접촉 병합**: `Local | Worktree` 세션 선택, 아이콘 전용 Merge 버튼으로 `git merge-tree --write-tree` 충돌 미리보기 → 자동 커밋 → **Squash / `--no-ff` 병합** 및 워크트리 정리
+     - **AGY 스타일 워크벤치 · `Cmd/Ctrl+K` 검색 · Markdown 내보내기**: 프로젝트 폴더 그룹·우클릭 `ContextMenu`(`Rename` · `Pin to top` · 확인 모달 기반 `Delete`), `git grep` 워크스페이스 검색, 통합 4탭 `Settings` 모달(`LLM · Skills · MCP · Memory`), 우측 상단 라이트/다크 전환, GFM `.md` 내보내기 및 `Worked for` / 상태 배지 기반 점진적 `Trail` 진입
      - **가상 루트 `/`·`/artifacts/` 3대 문서 분리 & 버전 관리**: `/`를 활성 워크스페이스로 명확히 분리하고 `/artifacts/`는 3대 워크플로 문서(`implementation_plan.md`, `task.md`, `walkthrough.md`)만 허용, Plan 버전 히스토리(`v1..vN`) 전환 및 Walkthrough 멀티턴 누적 지원
      - 실시간 **컨텍스트 윈도우 점유율 미터**(`Context %` · `ProgressBar`), `deepagents` 85% 자동 요약 압축, 사용자 수동 `/compact [focus]` 요약 압축 지원
      - 채팅 입력창 **`/` 슬래시 커맨드 메뉴** (`/compact`, `/plan`, `/grill-me` 내장 스킬, 현재 프로젝트에 활성화된 `SKILL.md` 목록 필터링 및 키보드 선택)
@@ -26,7 +29,7 @@
    - **10월 말**: 학습 목표 수립, 최근 코딩 에이전트 내부 구조 조사 및 FastAPI · LangGraph 기본 환경 세팅
    - **11월 초**: 파일 탐색·부분 치환(`edit_file`)·셸 실행 백엔드 구성 및 실시간 SSE 스트리밍 루프 구현
    - **11월 중**: 실행 모드(`Ask` · `Plan` · `Auto`) 분리, HITL 인터럽트(`ask_user` · 위험 명령 승인), `SKILL.md` 및 프로젝트 메모리 구현
-   - **11월 말 ~ 12월 초**: Subagent 격리, 동기화 `Revert`, `Queue` · `Steer` 조율, **6개 Bounded Context + Bulletproof React v2 풀스택 리팩터링**, `Chat | Trail` 관측 뷰, 우측 드로어 다운로드, 컨텍스트 점유율 미터 · `/compact` · `/` 슬래시 커맨드(`/plan`, `/grill-me`) 완성
+   - **11월 말 ~ 12월 초**: Subagent 격리, 동기화 `Revert`, `Queue` · `Steer` 조율, **4개 백엔드 + 5개 프론트엔드 수직 슬라이스 정립**, 로드맵 Track 1~5(`Worktree 병합`, `GitHub URL` 스킬 설치, `MCP` 연동, `Cmd/Ctrl+K` 검색·Markdown 내보내기·번들 최적화) 및 AGY 스타일 워크벤치 UI 완성
 
 4. **개발 로그**
    - **(10/22)** 개발 환경 세팅, 코딩 에이전트 컨텍스트·도구 설계 조사 및 기본 FastAPI 서버 생성
@@ -47,8 +50,13 @@
      - **오프라인 스킬 업로드·인라인 편집 & Antigravity 스타일 토글**: `upload_parser.py` 및 `/api/skills/upload`·`PUT /api/skills/installed/{scope}/{name}`·`PATCH /api/skills/state` 구현, 레거시 Pin UI 제거 및 프로젝트별 `skill-settings.json` 기반 비활성 스킬 완전 격리
      - **경로 경계 명확화 & Plan/Walkthrough 고도화**: `/` = Active Workspace Path 명시, `VirtualWorkspaceRouter` · `ArtifactWorkflowMiddleware` `/artifacts/` 3대 문서 전용 가드(`implementation_plan.md`, `task.md`, `walkthrough.md`), Plan 버전 스냅샷(`v1..vN`) 및 Walkthrough 턴별 섹션 누적
      - **`ShellGuard` 비가역·파괴적 명령 중심 정제**: `cd` · `mkdir` · 가역 `git` 명령 등 자동 허용, 삭제(`rm`/`rmdir`)·`git push`/`reset --hard`/`clean` 등 비가역 명령 및 거버넌스 파일만 HITL 승인 유지
-     - **우측 `Files` 드로어 CRUD & 테마 전환 보완**: 파일/폴더 생성·인라인 편집·이동/이름변경·삭제(`409 WORKSPACE_BUSY` 리스 보호 및 Diff 자동 갱신) 구현, Astryx Light 모드 전환 시 탭/셀렉터 색상 트랜지션 보정
+   - **(12/06 ~ 12/08)**
+     - **아키텍처 4+5 수직 슬라이스 통합 & 백엔드/스토어 하드닝**: 백엔드 `workspace` · `skills` · `agent` · `sessions` 4슬라이스 + 프론트엔드 `workspace` · `skills` · `agent` · `sessions` · `trail` 5슬라이스 재정렬, `AgentGraphCache` · `WorkspaceSearch` 캐시 상한 및 고아 체크포인트 자동 GC, 프론트엔드 청크 지연 분할
+     - **Worktree 무접촉 충돌 미리보기·병합 & GitHub URL 스킬 인스톨러**: `git merge-tree --write-tree` + Squash/`--no-ff` 병합 다이얼로그(`WorktreeMergeDialog`), 모델 종속 기본값 제거(완전 모델 중립), `GitHub URL` 레포 직접 검사·선택 일괄 설치 구현
+     - **MCP 서버 연동 · `Cmd/Ctrl+K` 워크스페이스 검색 · Markdown 내보내기 · 번들/CI 최적화**: `FastMCP` + `langchain.mcp` 기반 전역/프로젝트 MCP 서버 관리·시크릿 마스킹·HITL 승인, Astryx `<CommandPalette>` + `git grep` 검색, GFM `.md` 내보내기, Rollup 초기 JS 번들 감량(`-11.2%` gzip) 및 `.github/workflows/ci.yml` 추가
+     - **AGY 스타일 UI 개편 & 이름변경/고정**: 프로젝트 폴더 단위 그룹화 및 우클릭 형제 `ContextMenu`(`Rename` · `Pin to top` · 안전 삭제), SQLite `is_pinned` 영속화, 상단 헤더 단순화(아이콘 전용 Merge·우상단 테마 토글·`[Chat | Trail]` 제거 후 점진적 `Trail` 진입), 하단 통합 4탭 `Settings` 모달(`LLM · Skills · MCP · Memory`) 구축
 
 5. **향후 확장 과제**
    - ~~초장기 세션을 위한 자동/수동 문맥 압축 (`Context Compaction`)~~ → *(12/03 구현 완료: 85% 자동 요약 + `/compact [focus]` 수동 압축 및 LangGraph 체크포인터 초기화)*
-   - ~~**Git Worktree 기반 병렬 에이전트 세션 격리**~~ → *(12/03 구현 완료: 빈 세션 `Local | Worktree` 선택, `DATA_DIR/worktrees/<session_id>/`, `.worktreeinclude` 복사, clean 자동 정리 및 `Keep | Remove` 삭제 다이얼로그, 병합은 수동)*
+   - ~~**Git Worktree 기반 병렬 에이전트 세션 격리**~~ → *(12/03 구현 완료, 12/07 무접촉 충돌 미리보기 및 Squash/`--no-ff` 병합 워크플로 완성)*
+   - **병합 충돌 대화형 해결 & 컨테이너 샌드박스 격리**: Worktree 병합 충돌 발생 시 에이전트 보조 해결 플로우 및 Docker/컨테이너 기반 셸 샌드박스 옵션 확장 검토
