@@ -12,14 +12,14 @@ import { useAgentStore, useArtifactsStore } from "@/features/agent";
 import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
 import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
 import {
-  MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
+  LazyWorktreeMergeDialog, MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
   useSessionsStore, type WorkspaceKind, WorktreeBadge,
   type WorktreeDeleteChoice, WorktreeDeleteDialog,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import {
   compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
-  loadOlderMessages, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
+  loadOlderMessages, mergeSessionWorktree, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
   revertFromMessage, selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
   setSessionWorkspaceMode, steerMessage, steerQueuedMessage, stopStream,
 } from "@/app/orchestration/workbenchActions";
@@ -66,6 +66,7 @@ export function WorkspaceShell() {
   const [pendingProjectDelete, setPendingProjectDelete] = useState<Project | null>(null);
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
   const [isSwitchingWorkspaceMode, setIsSwitchingWorkspaceMode] = useState(false);
+  const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
 
   useEffect(() => { if (!isCompactShell) setMobileSidebarOpen(false); }, [isCompactShell]);
 
@@ -256,7 +257,12 @@ export function WorkspaceShell() {
                           <StackItem size="fill">{activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}</StackItem>
                           {workspaceKind === "worktree" && activeSession?.worktree_branch && (
                             <StackItem size="static">
-                              <WorktreeBadge branch={activeSession.worktree_branch} workspacePath={activeSession.workspace_path} />
+                              <WorktreeBadge
+                                branch={activeSession.worktree_branch}
+                                workspacePath={activeSession.workspace_path}
+                                isDisabled={isStreaming || Boolean(pendingInterrupt)}
+                                onMergeClick={() => setMergeDialogOpen(true)}
+                              />
                             </StackItem>
                           )}
                         </HStack>
@@ -289,7 +295,12 @@ export function WorkspaceShell() {
                         <HStack gap={2} vAlign="center">
                           {activeTitle.length > 24 ? <Tooltip content={activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip> : titleText}
                           {workspaceKind === "worktree" && activeSession?.worktree_branch && (
-                            <WorktreeBadge branch={activeSession.worktree_branch} workspacePath={activeSession.workspace_path} />
+                            <WorktreeBadge
+                              branch={activeSession.worktree_branch}
+                              workspacePath={activeSession.workspace_path}
+                              isDisabled={isStreaming || Boolean(pendingInterrupt)}
+                              onMergeClick={() => setMergeDialogOpen(true)}
+                            />
                           )}
                         </HStack>
                       }
@@ -358,6 +369,17 @@ export function WorkspaceShell() {
         onClose={() => ui.setPendingWorktreeDelete(null)}
         onConfirmChoice={handleConfirmWorktreeDelete}
       />
+      {mergeDialogOpen && activeSession && workspaceKind === "worktree" && (
+        <Suspense fallback={null}>
+          <LazyWorktreeMergeDialog
+            isOpen={mergeDialogOpen}
+            sessionId={activeSession.id}
+            sessionTitle={activeTitle}
+            onClose={() => setMergeDialogOpen(false)}
+            onMerge={(params) => mergeSessionWorktree(activeSession.id, params)}
+          />
+        </Suspense>
+      )}
       {pendingProjectDelete && (
         <Suspense fallback={null}>
           <LazyDeleteProjectDialog

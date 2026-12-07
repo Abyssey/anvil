@@ -13,6 +13,7 @@ from backend.app.domains.sessions.entities import (
     SessionStatus,
     SteerSessionResult,
     StreamEvent,
+    WorktreeMergeSessionResult,
 )
 from backend.app.domains.sessions.repository import SessionRepository, SQLiteSessionRepository
 from backend.app.domains.sessions.router import router
@@ -32,5 +33,6 @@ __all__ = [
     "SessionStatus",
     "SteerSessionResult",
     "StreamEvent",
+    "WorktreeMergeSessionResult",
     "router",
 ]

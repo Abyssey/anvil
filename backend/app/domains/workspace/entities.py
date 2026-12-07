@@ -21,6 +21,8 @@ __all__ = [
     "WorkspaceDiffResponse",
     "WorkspaceInfo",
     "WorktreeInfo",
+    "WorktreeMergeOutcome",
+    "WorktreeMergePreview",
     "WorktreeStatus",
 ]
 
@@ -101,3 +103,24 @@ class WorktreeStatus(BaseModel):
     dirty: bool = False
     changed_files: int = 0
     ahead: int = 0
+
+
+class WorktreeMergePreview(BaseModel):
+    branch: str
+    target_branch: str
+    target_path: str
+    uncommitted_files: list[str] = Field(default_factory=list)
+    ahead_commits: int = 0
+    behind_commits: int = 0
+    target_dirty: bool = False
+    has_conflicts: bool = False
+    conflict_files: list[str] = Field(default_factory=list)
+    diff_stat: str = ""
+    can_merge: bool = False
+    suggested_commit_message: str = ""
+
+
+class WorktreeMergeOutcome(BaseModel):
+    merged_commit: str
+    target_branch: str
+    cleaned_up: bool

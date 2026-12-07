@@ -203,4 +203,98 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     await waitFor(() => expect(screen.queryByText("동시 쓰기 대기 초과")).toBeNull());
     expect(useSessionsStore.getState().noticeBySession["sess-1"]).toBeUndefined();
   });
+
+  it("opens WorktreeMergeDialog, previews changes, and submits squash merge", async () => {
+    const wtSession: Session = {
+      ...EMPTY_LOCAL_SESSION,
+      title: "Fix login",
+      workspace_kind: "worktree",
+      workspace_path: "/data/worktrees/sess-1",
+      source_workspace_path: "/repo",
+      worktree_branch: "worktree-sess-1",
+    };
+    useSessionsStore.setState({ sessions: [wtSession], activeSession: wtSession });
+
+    const previewSpy = vi.spyOn(sessionsApi, "previewWorktreeMerge").mockResolvedValue({
+      branch: "worktree-sess-1",
+      target_branch: "main",
+      target_path: "/repo",
+      uncommitted_files: ["src/login.ts"],
+      ahead_commits: 1,
+      behind_commits: 0,
+      target_dirty: false,
+      has_conflicts: false,
+      conflict_files: [],
+      diff_stat: " src/login.ts | 12 ++++++++++++\n 1 file changed, 12 insertions(+)",
+      can_merge: true,
+      suggested_commit_message: "Fix login",
+    });
+    const mergeSpy = vi.spyOn(sessionsApi, "mergeWorktree").mockResolvedValue({
+      session: {
+        ...EMPTY_LOCAL_SESSION,
+        title: "Fix login",
+        workspace_kind: "local",
+        workspace_path: "/repo",
+      },
+      merged_commit: "abc1234",
+      target_branch: "main",
+      strategy: "squash",
+      cleaned_up: true,
+    });
+
+    renderShell();
+    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledWith("sess-1"));
+    expect(await screen.findByText("Merge Worktree")).toBeTruthy();
+    expect(await screen.findByText("1 uncommitted")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Squash & Merge" }));
+    await waitFor(() =>
+      expect(mergeSpy).toHaveBeenCalledWith("sess-1", {
+        strategy: "squash",
+        commit_message: "Fix login",
+        cleanup: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(useSessionsStore.getState().activeSession?.workspace_kind).toBe("local"),
+    );
+  });
+
+  it("disables merge submission when WorktreeMergeDialog detects conflicts", async () => {
+    const wtSession: Session = {
+      ...EMPTY_LOCAL_SESSION,
+      workspace_kind: "worktree",
+      workspace_path: "/data/worktrees/sess-1",
+      source_workspace_path: "/repo",
+      worktree_branch: "worktree-sess-1",
+    };
+    useSessionsStore.setState({ sessions: [wtSession], activeSession: wtSession });
+
+    vi.spyOn(sessionsApi, "previewWorktreeMerge").mockResolvedValue({
+      branch: "worktree-sess-1",
+      target_branch: "main",
+      target_path: "/repo",
+      uncommitted_files: ["README.md"],
+      ahead_commits: 0,
+      behind_commits: 1,
+      target_dirty: false,
+      has_conflicts: true,
+      conflict_files: ["README.md"],
+      diff_stat: "",
+      can_merge: false,
+      suggested_commit_message: "Merge worktree-sess-1",
+    });
+
+    const mergeSpy = vi.spyOn(sessionsApi, "mergeWorktree");
+    renderShell();
+    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+
+    expect(await screen.findByText("병합 충돌이 감지되었습니다")).toBeTruthy();
+    const submitBtn = screen.getByRole("button", { name: "Squash & Merge" });
+    expect(submitBtn.getAttribute("aria-disabled") === "true" || (submitBtn as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(submitBtn);
+    expect(mergeSpy).not.toHaveBeenCalled();
+  });
 });

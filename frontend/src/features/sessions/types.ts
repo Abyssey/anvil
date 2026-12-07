@@ -1,6 +1,7 @@
 export type RunMode = "ask" | "plan" | "auto";
 export type WorkspaceKind = "local" | "worktree";
 export type WorktreeDeleteChoice = "keep" | "remove";
+export type WorktreeMergeStrategy = "squash" | "merge";
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
 export type VerificationStamp = "passed" | "failed" | "none" | "not_needed";
 export type ResumeDecision = "approve" | "deny" | "revise" | "answer" | "skip";
@@ -123,6 +124,29 @@ export interface PendingWorktreeDelete {
   worktreePath: string;
   changedFiles: number;
   ahead: number;
+}
+
+export interface WorktreeMergePreview {
+  branch: string;
+  target_branch: string;
+  target_path: string;
+  uncommitted_files: string[];
+  ahead_commits: number;
+  behind_commits: number;
+  target_dirty: boolean;
+  has_conflicts: boolean;
+  conflict_files: string[];
+  diff_stat: string;
+  can_merge: boolean;
+  suggested_commit_message: string;
+}
+
+export interface WorktreeMergeResponse {
+  session: Session;
+  merged_commit: string;
+  target_branch: string;
+  strategy: WorktreeMergeStrategy;
+  cleaned_up: boolean;
 }
 
 export interface SessionDetail {

@@ -1,18 +1,40 @@
-import { Badge, Tooltip } from "@astryxdesign/core";
+import { Badge, Button, HStack, Tooltip } from "@astryxdesign/core";
+import { ArrowDownOnSquareStackIcon } from "@heroicons/react/24/outline";
+import { renderCompactIcon } from "@/shared/ui";
 
 export interface WorktreeBadgeProps {
   branch: string;
   workspacePath: string;
+  onMergeClick?: () => void;
+  isDisabled?: boolean;
 }
 
-export function WorktreeBadge({ branch, workspacePath }: WorktreeBadgeProps) {
+export function WorktreeBadge({
+  branch,
+  workspacePath,
+  onMergeClick,
+  isDisabled = false,
+}: WorktreeBadgeProps) {
   return (
-    <Tooltip
-      content={`격리된 Git worktree (${workspacePath}). 변경 사항은 원본 브랜치로 자동 병합되지 않으므로 완료 후 직접 병합하세요.`}
-      placement="below"
-      hasHoverIndication={false}
-    >
-      <Badge variant="purple" label={branch} />
-    </Tooltip>
+    <HStack gap={1} vAlign="center">
+      <Tooltip
+        content={`격리된 Git worktree (${workspacePath}). 변경 사항을 검토한 뒤 원본 브랜치로 병합할 수 있습니다.`}
+        placement="below"
+        hasHoverIndication={false}
+      >
+        <Badge variant="purple" label={branch} />
+      </Tooltip>
+      {onMergeClick && (
+        <Button
+          label="Merge"
+          tooltip="Worktree 변경 사항 커밋 및 원본 브랜치로 병합"
+          variant="secondary"
+          size="sm"
+          icon={renderCompactIcon(ArrowDownOnSquareStackIcon)}
+          isDisabled={isDisabled}
+          onClick={onMergeClick}
+        />
+      )}
+    </HStack>
   );
 }

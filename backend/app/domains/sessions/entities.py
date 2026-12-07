@@ -148,3 +148,11 @@ class CompactSessionResult(BaseModel):
     after_tokens: int
     compacted_messages: int
     focus: str | None = None
+
+
+class WorktreeMergeSessionResult(BaseModel):
+    session: Session
+    merged_commit: str
+    target_branch: str
+    strategy: Literal["squash", "merge"]
+    cleaned_up: bool

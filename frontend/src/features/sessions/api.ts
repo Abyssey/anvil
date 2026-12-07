@@ -22,6 +22,9 @@ import type {
   SteerSessionResponse,
   StreamEvent,
   WorktreeDeleteChoice,
+  WorktreeMergePreview,
+  WorktreeMergeResponse,
+  WorktreeMergeStrategy,
 } from "./types";
 
 export const sessionsApi = {
@@ -56,6 +59,13 @@ export const sessionsApi = {
     postJson(`/api/sessions/${enc(sessionId)}/worktree`, {}),
   disableWorktree: (sessionId: string): Promise<Session> =>
     del(`/api/sessions/${enc(sessionId)}/worktree`),
+  previewWorktreeMerge: (sessionId: string): Promise<WorktreeMergePreview> =>
+    fetchJson(`/api/sessions/${enc(sessionId)}/worktree/merge-preview`),
+  mergeWorktree: (
+    sessionId: string,
+    body: { strategy: WorktreeMergeStrategy; commit_message: string; cleanup: boolean },
+  ): Promise<WorktreeMergeResponse> =>
+    postJson(`/api/sessions/${enc(sessionId)}/worktree/merge`, body),
   revertSessionTurn: (sessionId: string, messageId: string): Promise<RevertSessionResponse> =>
     postJson(`/api/sessions/${enc(sessionId)}/revert`, { message_id: messageId }),
   compactSession: (

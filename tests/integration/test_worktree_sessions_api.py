@@ -128,3 +128,120 @@ def test_worktree_lifecycle_errors_and_keep_remove_cleanup(tmp_path: Path) -> No
             check=True,
         ).stdout
         assert branches.strip() == ""
+
+
+def test_worktree_merge_preview_conflict_squash_and_merge_commit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cfg = AppConfig.for_data_dir(tmp_path / ".data", default_workspace_path=repo)
+    model = ScriptedReasoningChatModel(turns=[ScriptedTurn(content="ok")])
+    app = create_app(config=cfg, model_factory=_FakeModelFactory(model))
+
+    with TestClient(app) as client:
+        # 1. Create worktree session and verify clean preview cannot merge
+        s1 = client.post("/api/sessions", json={"workspace_path": str(repo), "mode": "auto"}).json()
+        s1_wt = client.post(f"/api/sessions/{s1['id']}/worktree").json()
+        wt1 = Path(s1_wt["workspace_path"])
+
+        clean_prev = client.get(f"/api/sessions/{s1['id']}/worktree/merge-preview")
+        assert clean_prev.status_code == 200
+        assert clean_prev.json()["can_merge"] is False
+        assert clean_prev.json()["uncommitted_files"] == []
+
+        # 2. Add uncommitted file -> preview reports uncommitted_files and can_merge=True
+        (wt1 / "feature_a.py").write_text("VALUE = 42\n", encoding="utf-8")
+        dirty_prev = client.get(f"/api/sessions/{s1['id']}/worktree/merge-preview").json()
+        assert dirty_prev["can_merge"] is True
+        assert "feature_a.py" in dirty_prev["uncommitted_files"]
+        assert dirty_prev["has_conflicts"] is False
+
+        # 3. Dirty source checkout blocks merge with 409 TARGET_WORKSPACE_DIRTY
+        (repo / "scratch.txt").write_text("untracked\n", encoding="utf-8")
+        target_dirty_prev = client.get(f"/api/sessions/{s1['id']}/worktree/merge-preview").json()
+        assert target_dirty_prev["target_dirty"] is True
+        assert target_dirty_prev["can_merge"] is False
+        dirty_merge = client.post(
+            f"/api/sessions/{s1['id']}/worktree/merge",
+            json={"strategy": "squash", "commit_message": "feat: add a", "cleanup": True},
+        )
+        assert dirty_merge.status_code == 409
+        assert dirty_merge.json()["error"]["code"] == "TARGET_WORKSPACE_DIRTY"
+        (repo / "scratch.txt").unlink()
+
+        # 4. Squash merge with auto-commit + cleanup returns session to local checkout
+        sq_res = client.post(
+            f"/api/sessions/{s1['id']}/worktree/merge",
+            json={
+                "strategy": "squash",
+                "commit_message": "feat: squash feature a",
+                "cleanup": True,
+            },
+        )
+        assert sq_res.status_code == 200
+        sq_body = sq_res.json()
+        assert sq_body["strategy"] == "squash"
+        assert sq_body["cleaned_up"] is True
+        assert sq_body["session"]["workspace_kind"] == "local"
+        assert sq_body["session"]["workspace_path"] == str(repo.resolve())
+        assert not wt1.exists()
+        assert (repo / "feature_a.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+        head_msg = subprocess.run(
+            ["git", "log", "-1", "--pretty=%s"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert head_msg == "feat: squash feature a"
+
+        # 5. Conflict detection via zero-touch git merge-tree (uncommitted change)
+        s_conf = client.post(
+            "/api/sessions", json={"workspace_path": str(repo), "mode": "auto"}
+        ).json()
+        s_conf_wt = client.post(f"/api/sessions/{s_conf['id']}/worktree").json()
+        wt_conf = Path(s_conf_wt["workspace_path"])
+        (wt_conf / "README.md").write_text("# Worktree Edit\n", encoding="utf-8")
+        (repo / "README.md").write_text("# Main Edit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-m", "main edit"], cwd=repo, check=True)
+
+        conf_prev = client.get(f"/api/sessions/{s_conf['id']}/worktree/merge-preview").json()
+        assert conf_prev["has_conflicts"] is True
+        assert "README.md" in conf_prev["conflict_files"]
+        assert conf_prev["can_merge"] is False
+        conf_merge = client.post(
+            f"/api/sessions/{s_conf['id']}/worktree/merge",
+            json={"strategy": "squash", "commit_message": "should fail", "cleanup": True},
+        )
+        assert conf_merge.status_code == 409
+        assert conf_merge.json()["error"]["code"] == "WORKTREE_MERGE_CONFLICT"
+        # Source repo remains clean and untouched
+        assert (repo / "README.md").read_text(encoding="utf-8") == "# Main Edit\n"
+
+        # 6. Regular merge commit (--no-ff) with cleanup=False keeps worktree & branch
+        s2 = client.post("/api/sessions", json={"workspace_path": str(repo), "mode": "auto"}).json()
+        s2_wt = client.post(f"/api/sessions/{s2['id']}/worktree").json()
+        wt2 = Path(s2_wt["workspace_path"])
+        (wt2 / "feature_b.py").write_text("B = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "feature_b.py"], cwd=wt2, check=True)
+        subprocess.run(["git", "commit", "-m", "add b"], cwd=wt2, check=True)
+
+        mg_res = client.post(
+            f"/api/sessions/{s2['id']}/worktree/merge",
+            json={"strategy": "merge", "commit_message": "merge: feature b", "cleanup": False},
+        )
+        assert mg_res.status_code == 200
+        mg_body = mg_res.json()
+        assert mg_body["strategy"] == "merge"
+        assert mg_body["cleaned_up"] is False
+        assert mg_body["session"]["workspace_kind"] == "worktree"
+        assert wt2.is_dir()
+        assert (repo / "feature_b.py").read_text(encoding="utf-8") == "B = 1\n"
+        parents = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip().split()
+        assert len(parents) == 3  # commit + 2 parents (--no-ff)

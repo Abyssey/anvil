@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
 async def run_git_checked(
-    cwd: Path, *args: str, strip_output: bool = True
+    cwd: Path,
+    *args: str,
+    strip_output: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Run non-interactive git in *cwd* returning ``(returncode, stdout, stderr)``."""
     proc = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        "git",
+        *args,
+        cwd=str(cwd),
+        env=dict(env) if env is not None else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await proc.communicate()
     out = stdout.decode("utf-8", errors="replace")

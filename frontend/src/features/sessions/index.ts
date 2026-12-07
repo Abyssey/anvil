@@ -1,3 +1,5 @@
+import { lazy } from "react";
+
 export { sessionsApi } from "./api";
 export { Composer, type ComposerProps } from "./components/Composer";
 export { MessageStream, type MessageStreamProps } from "./components/MessageStream";
@@ -9,6 +11,10 @@ export {
 } from "./components/SessionInteractionFooter";
 export { WorktreeBadge, type WorktreeBadgeProps } from "./components/WorktreeBadge";
 export { WorktreeDeleteDialog, type WorktreeDeleteDialogProps } from "./components/WorktreeDeleteDialog";
+export const LazyWorktreeMergeDialog = lazy(() =>
+  import("./components/WorktreeMergeDialog").then((m) => ({ default: m.WorktreeMergeDialog })),
+);
+export type { WorktreeMergeDialogProps } from "./components/WorktreeMergeDialog";
 export { useSessionsStore } from "./store";
 export {
   formatOptimisticQaSummary,
@@ -46,4 +52,7 @@ export type {
   VerificationStamp,
   WorkspaceKind,
   WorktreeDeleteChoice,
+  WorktreeMergePreview,
+  WorktreeMergeResponse,
+  WorktreeMergeStrategy,
 } from "./types";

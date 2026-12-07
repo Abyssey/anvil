@@ -25,7 +25,12 @@ from backend.app.domains.sessions.stream_orchestrator import (
     format_qa_answer,
 )
 from backend.app.domains.sessions.worktree_lifecycle import SessionWorktreeLifecycle
-from backend.app.domains.workspace import GitWorktreeStore, Project, WorkspaceInspector
+from backend.app.domains.workspace import (
+    GitWorktreeStore,
+    Project,
+    WorkspaceInspector,
+    WorktreeMergePreview,
+)
 from backend.app.shared import errors as err
 from backend.app.shared.config import AppConfig
 from backend.app.shared.llm_credentials import LLMCredentials
@@ -230,6 +235,48 @@ class SessionService:
         """Revert an empty worktree session back to the local workspace checkout."""
         async with self._get_session_lock(session_id):
             return await self._worktree_lifecycle.disable(session_id)
+
+    async def preview_worktree_merge(self, session_id: str) -> WorktreeMergePreview:
+        """Preview diff summary and zero-touch conflicts before merging a worktree."""
+        async with self._get_session_lock(session_id):
+            return await self._worktree_lifecycle.preview_merge(session_id)
+
+    async def merge_worktree(
+        self,
+        session_id: str,
+        *,
+        strategy: Literal["squash", "merge"] = "squash",
+        commit_message: str = "",
+        cleanup: bool = True,
+    ) -> e.WorktreeMergeSessionResult:
+        """Acquire both workspace leases, commit/merge worktree into base branch, and update DB."""
+        async with self._get_session_lock(session_id):
+            session = await self._repo.get_session(session_id)
+            paths = [session.workspace_path]
+            if session.source_workspace_path:
+                paths.append(session.source_workspace_path)
+            for ws_path in paths:
+                blocker = self._harness.try_acquire_workspace(ws_path, session.id)
+                if blocker is not None:
+                    await asyncio.shield(self._harness.release_workspace(session.id))
+                    raise err.DomainError(
+                        "다른 세션이 해당 워크스페이스를 수정 중입니다. 완료 후 병합해주세요.",
+                        409,
+                        "WORKSPACE_BUSY",
+                        {"workspace_path": ws_path, "blocking_session_id": blocker},
+                    )
+            try:
+                result = await self._worktree_lifecycle.merge(
+                    session_id,
+                    strategy=strategy,
+                    commit_message=commit_message,
+                    cleanup=cleanup,
+                )
+                if cleanup:
+                    await self._sync_walkthrough(result.session.id, result.session.workspace_path)
+                return result
+            finally:
+                await asyncio.shield(self._harness.release_workspace(session.id))
 
     async def delete_session(
         self, session_id: str, *, worktree: Literal["keep", "remove"] | None = None

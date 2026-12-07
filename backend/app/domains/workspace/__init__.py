@@ -13,6 +13,8 @@ from backend.app.domains.workspace.entities import (
     WorkspaceDiffResponse,
     WorkspaceInfo,
     WorktreeInfo,
+    WorktreeMergeOutcome,
+    WorktreeMergePreview,
     WorktreeStatus,
 )
 from backend.app.domains.workspace.inspector import WorkspaceInspector
@@ -46,6 +48,8 @@ __all__ = [
     "WorkspaceInspector",
     "GitWorktreeStore",
     "WorktreeInfo",
+    "WorktreeMergeOutcome",
+    "WorktreeMergePreview",
     "WorktreeStatus",
     "projects_router",
     "router",

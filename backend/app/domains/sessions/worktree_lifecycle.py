@@ -12,7 +12,7 @@ from typing import Literal
 
 from backend.app.domains.sessions import entities as e
 from backend.app.domains.sessions.repository import SessionRepository
-from backend.app.domains.workspace import GitWorktreeStore
+from backend.app.domains.workspace import GitWorktreeStore, WorktreeMergePreview
 from backend.app.shared import errors as err
 
 logger = logging.getLogger(__name__)
@@ -210,3 +210,85 @@ class SessionWorktreeLifecycle:
             source_hint=session.source_workspace_path,
         )
         return False
+
+    def _require_worktree_session(self, session: e.Session) -> tuple[str, str]:
+        if session.workspace_kind != "worktree" or not session.source_workspace_path:
+            raise err.DomainError(
+                "Worktree 세션에서만 병합을 실행할 수 있습니다.",
+                400,
+                "NOT_A_WORKTREE_SESSION",
+            )
+        return session.source_workspace_path, session.workspace_path
+
+    async def preview_merge(self, session_id: str) -> WorktreeMergePreview:
+        """Inspect uncommitted changes, diff stats, and zero-touch conflicts before merging."""
+        session = await self._repo.get_session(session_id)
+        source_path, wt_path = self._require_worktree_session(session)
+        suggested = (
+            session.title.strip()
+            if session.title and session.title.strip() and session.title.strip() != "New Session"
+            else f"Merge {session.worktree_branch or 'worktree'}"
+        )
+        return await self._worktree_store.preview_merge(
+            source_path,
+            wt_path,
+            branch=session.worktree_branch,
+            suggested_message=suggested,
+        )
+
+    async def merge(
+        self,
+        session_id: str,
+        *,
+        strategy: Literal["squash", "merge"] = "squash",
+        commit_message: str = "",
+        cleanup: bool = True,
+    ) -> e.WorktreeMergeSessionResult:
+        """Commit dirty worktree files, merge into base branch, and optionally return to local."""
+        session = await self._repo.get_session(session_id)
+        self._guard_idle(session.id, "Cannot merge worktree while streaming.")
+        if session.pending_interrupt is not None:
+            raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
+        source_path, wt_path = self._require_worktree_session(session)
+        default_msg = (
+            session.title.strip()
+            if session.title and session.title.strip() and session.title.strip() != "New Session"
+            else f"Merge {session.worktree_branch or 'worktree'}"
+        )
+        outcome = await self._worktree_store.commit_and_merge(
+            source_path,
+            wt_path,
+            branch=session.worktree_branch,
+            strategy=strategy,
+            commit_message=commit_message.strip() or default_msg,
+            cleanup=cleanup,
+        )
+        updated = session
+        if cleanup:
+            patched = await self._repo.patch_session(
+                session,
+                workspace_path=source_path,
+                workspace_kind="local",
+                source_workspace_path=None,
+                worktree_branch=None,
+                worktree_base_commit=None,
+            )
+            assert patched is not None
+            updated = patched
+        logger.info(
+            "session.worktree_merged",
+            extra={
+                "event": "session.worktree_merged",
+                "session_id": session.id,
+                "target_branch": outcome.target_branch,
+                "strategy": strategy,
+                "cleaned_up": cleanup,
+            },
+        )
+        return e.WorktreeMergeSessionResult(
+            session=updated,
+            merged_commit=outcome.merged_commit,
+            target_branch=outcome.target_branch,
+            strategy=strategy,
+            cleaned_up=outcome.cleaned_up,
+        )

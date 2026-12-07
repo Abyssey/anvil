@@ -12,6 +12,8 @@ import {
   useSessionsStore,
   type WorkspaceKind,
   type WorktreeDeleteChoice,
+  type WorktreeMergeResponse,
+  type WorktreeMergeStrategy,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useTrailStore } from "@/features/trail";
@@ -163,6 +165,30 @@ export async function setSessionWorkspaceMode(sessionId: string, kind: Workspace
   } catch (err) {
     useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to change workspace mode"));
   }
+}
+
+export async function mergeSessionWorktree(
+  sessionId: string,
+  params: { strategy: WorktreeMergeStrategy; commit_message: string; cleanup: boolean },
+): Promise<WorktreeMergeResponse> {
+  const sess = useSessionsStore.getState();
+  sess.setStreamError(null);
+  const res = await sessionsApi.mergeWorktree(sessionId, params);
+  const latest = useSessionsStore.getState();
+  if (latest.activeSession?.id === res.session.id) latest.applyActiveSession(res.session);
+  else latest.upsertSession(res.session);
+  useWorkspaceStore.getState().bumpTreeRevision();
+  const [info, diffData, artBundle] = await Promise.all([
+    workspaceApi.validateWorkspace(res.session.workspace_path).catch(() => null),
+    workspaceApi.getWorkspaceDiff(res.session.workspace_path).catch(() => null),
+    artifactsApi.listArtifacts(res.session.id).catch(() => null),
+  ]);
+  if (useSessionsStore.getState().activeSession?.id === res.session.id) {
+    useWorkspaceStore.getState().setWorkspace(res.session.workspace_path, info);
+    if (diffData) useWorkspaceStore.getState().setDiff(diffData);
+    if (artBundle) useArtifactsStore.getState().setArtifacts(artBundle);
+  }
+  return res;
 }
 
 export async function removeSession(

@@ -11,6 +11,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel
 
 from backend.app.domains.sessions import entities as e
+from backend.app.domains.workspace import WorktreeMergePreview
 from backend.app.shared.dependencies import LLMCredentialsDep, SessionServiceDep
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -28,6 +29,12 @@ class _UpdateReq(BaseModel):
     title: str | None = None
     workspace_path: str | None = None
     mode: e.RunMode | None = None
+
+
+class _MergeWorktreeReq(BaseModel):
+    strategy: Literal["squash", "merge"] = "squash"
+    commit_message: str = ""
+    cleanup: bool = True
 
 
 @router.get("")
@@ -80,6 +87,25 @@ async def enable_session_worktree(session_id: str, svc: SessionServiceDep) -> e.
 @router.delete("/{session_id}/worktree")
 async def disable_session_worktree(session_id: str, svc: SessionServiceDep) -> e.Session:
     return await svc.disable_worktree(session_id)
+
+
+@router.get("/{session_id}/worktree/merge-preview")
+async def preview_session_worktree_merge(
+    session_id: str, svc: SessionServiceDep
+) -> WorktreeMergePreview:
+    return await svc.preview_worktree_merge(session_id)
+
+
+@router.post("/{session_id}/worktree/merge")
+async def merge_session_worktree(
+    session_id: str, body: _MergeWorktreeReq, svc: SessionServiceDep
+) -> e.WorktreeMergeSessionResult:
+    return await svc.merge_worktree(
+        session_id,
+        strategy=body.strategy,
+        commit_message=body.commit_message,
+        cleanup=body.cleanup,
+    )
 
 
 @router.post("/{session_id}/revert")
