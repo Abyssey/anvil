@@ -1,5 +1,4 @@
 import {
-  Badge,
   ContextMenu,
   type ContextMenuOption,
   HStack,
@@ -15,8 +14,6 @@ import {
 import {
   BookmarkIcon,
   BookmarkSlashIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   FolderIcon,
   FolderOpenIcon,
   PlusIcon,
@@ -99,13 +96,9 @@ export function SidebarProjectGroup({
   ];
 
   const folderIcon = isCollapsed ? FolderIcon : FolderOpenIcon;
-  const projectEndContent =
-    project.is_pinned || sessions.length > 0 ? (
-      <HStack gap={1} vAlign="center">
-        {project.is_pinned && <Icon icon={BookmarkIcon} size="sm" color="secondary" />}
-        {sessions.length > 0 && <Badge label={String(sessions.length)} variant="neutral" />}
-      </HStack>
-    ) : undefined;
+  const projectEndContent = project.is_pinned ? (
+    <Icon icon={BookmarkIcon} size="sm" color="secondary" />
+  ) : undefined;
 
   return (
     <VStack gap={0.5} width="100%">
@@ -118,37 +111,23 @@ export function SidebarProjectGroup({
           isSelected={isCurrentProject && sessions.length === 0}
           endContent={projectEndContent}
           actions={
-            <HStack gap={0.5} vAlign="center">
-              <IconButton
-                label={`New session in ${project.name}`}
-                tooltip="New session"
-                variant="ghost"
-                size="sm"
-                icon={renderCompactIcon(PlusIcon)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCreateSession(project.id);
-                }}
-              />
-              <IconButton
-                label={isCollapsed ? `Expand ${project.name}` : `Collapse ${project.name}`}
-                tooltip={isCollapsed ? "Expand project" : "Collapse project"}
-                variant="ghost"
-                size="sm"
-                icon={renderCompactIcon(isCollapsed ? ChevronRightIcon : ChevronDownIcon)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleCollapse();
-                }}
-              />
-            </HStack>
+            <IconButton
+              label={`New session in ${project.name}`}
+              tooltip="New session"
+              variant="ghost"
+              size="sm"
+              icon={renderCompactIcon(PlusIcon)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCreateSession(project.id);
+              }}
+            />
           }
           onClick={() => {
-            if (!isCurrentProject) {
-              onSelectProject(project.id);
-              if (isCollapsed) onToggleCollapse();
-            } else {
+            if (sessions.length > 0) {
               onToggleCollapse();
+            } else {
+              onSelectProject(project.id);
             }
           }}
         />

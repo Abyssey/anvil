@@ -8,7 +8,6 @@ import {
   LayoutContent,
   SideNavHeading,
   SideNavItem,
-  StackItem,
   Text,
   VStack,
 } from "@astryxdesign/core";
@@ -16,9 +15,7 @@ import {
   Cog6ToothIcon,
   FolderPlusIcon,
   MagnifyingGlassIcon,
-  MoonIcon,
   PlusIcon,
-  SunIcon,
 } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
 import { renderCompactIcon } from "@/shared/ui";
@@ -38,7 +35,6 @@ export interface SidebarNavProps {
   sessions: Session[];
   activeSessionId: string | null;
   settingsOpen: boolean;
-  effectiveDark: boolean;
   onCloseMobileNav: () => void;
   onOpenCommandPalette: () => void;
   onOpenAddProject: () => void;
@@ -52,7 +48,6 @@ export interface SidebarNavProps {
   onTogglePinSession: (session: Session) => void;
   onRequestDeleteSession: (session: Session) => void;
   onOpenSettings: () => void;
-  onToggleColorMode: () => void;
 }
 
 export function SidebarNav(p: SidebarNavProps) {
@@ -61,7 +56,6 @@ export function SidebarNav(p: SidebarNavProps) {
     p.onCloseMobileNav();
     fn();
   };
-  const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
   const newSessionTargetId = p.activeProjectId ?? p.displayProjects[0]?.id ?? null;
 
   return (
@@ -154,27 +148,15 @@ export function SidebarNav(p: SidebarNavProps) {
       footer={
         <VStack gap={0} padding={0} width="100%">
           <Divider />
-          <HStack gap={1.5} vAlign="center" padding={2} width="100%">
-            <StackItem size="static">
-              <IconButton
-                label={themeLabel}
-                tooltip={themeLabel}
-                variant="ghost"
-                size="sm"
-                icon={renderCompactIcon(p.effectiveDark ? SunIcon : MoonIcon)}
-                onClick={p.onToggleColorMode}
-              />
-            </StackItem>
-            <StackItem size="fill">
-              <SideNavItem
-                size="sm"
-                label="Settings"
-                icon={renderCompactIcon(Cog6ToothIcon)}
-                isSelected={p.settingsOpen}
-                onClick={closeNavAnd(p.onOpenSettings)}
-              />
-            </StackItem>
-          </HStack>
+          <VStack gap={0} padding={2} width="100%">
+            <SideNavItem
+              size="sm"
+              label="Settings"
+              icon={renderCompactIcon(Cog6ToothIcon)}
+              isSelected={p.settingsOpen}
+              onClick={closeNavAnd(p.onOpenSettings)}
+            />
+          </VStack>
         </VStack>
       }
     />

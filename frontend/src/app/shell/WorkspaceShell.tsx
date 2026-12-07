@@ -139,7 +139,6 @@ export function WorkspaceShell() {
       sessions={sessions}
       activeSessionId={activeSession?.id ?? null}
       settingsOpen={ui.settingsTab !== null}
-      effectiveDark={effectiveDark}
       onCloseMobileNav={() => setMobileSidebarOpen(false)}
       onOpenCommandPalette={ui.openCommandPalette}
       onOpenAddProject={ui.openAddProject}
@@ -153,7 +152,6 @@ export function WorkspaceShell() {
       onTogglePinSession={(session) => void toggleSessionPin(session.id, !session.is_pinned)}
       onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
       onOpenSettings={() => ui.openSettings()}
-      onToggleColorMode={toggleColorMode}
     />
   );
 

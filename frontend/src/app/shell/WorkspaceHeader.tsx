@@ -221,34 +221,44 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           ) : undefined
         }
         endContent={
-          <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
-            {p.canExportMarkdown && (
-              <IconButton
-                label="Export session as Markdown"
-                tooltip="Export session as Markdown (.md)"
-                size="sm"
-                variant="ghost"
-                icon={renderCompactIcon(ArrowDownTrayIcon)}
-                onClick={p.onExportMarkdown}
-              />
-            )}
-            {(["files", "diff", "artifacts"] as const).map((tab) => (
-              <Button
-                key={tab}
-                label={DRAWER_TITLES[tab]}
-                size="sm"
-                variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
-                icon={renderCompactIcon(DRAWER_ICONS[tab])}
-                endContent={
-                  tab === "diff" && p.dirtyCount > 0 ? (
-                    <Badge label={String(p.dirtyCount)} variant="info" />
-                  ) : tab === "artifacts" && p.artifactCount > 0 ? (
-                    <Badge label={String(p.artifactCount)} variant="neutral" />
-                  ) : undefined
-                }
-                onClick={() => p.onToggleDrawer(tab)}
-              />
-            ))}
+          <HStack gap={1} vAlign="center">
+            <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
+              {p.canExportMarkdown && (
+                <IconButton
+                  label="Export session as Markdown"
+                  tooltip="Export session as Markdown (.md)"
+                  size="sm"
+                  variant="ghost"
+                  icon={renderCompactIcon(ArrowDownTrayIcon)}
+                  onClick={p.onExportMarkdown}
+                />
+              )}
+              {(["files", "diff", "artifacts"] as const).map((tab) => (
+                <Button
+                  key={tab}
+                  label={DRAWER_TITLES[tab]}
+                  size="sm"
+                  variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
+                  icon={renderCompactIcon(DRAWER_ICONS[tab])}
+                  endContent={
+                    tab === "diff" && p.dirtyCount > 0 ? (
+                      <Badge label={String(p.dirtyCount)} variant="info" />
+                    ) : tab === "artifacts" && p.artifactCount > 0 ? (
+                      <Badge label={String(p.artifactCount)} variant="neutral" />
+                    ) : undefined
+                  }
+                  onClick={() => p.onToggleDrawer(tab)}
+                />
+              ))}
+            </HStack>
+            <IconButton
+              label={themeLabel}
+              tooltip={themeLabel}
+              size="sm"
+              variant="ghost"
+              icon={renderCompactIcon(ThemeIcon)}
+              onClick={p.onToggleColorMode}
+            />
           </HStack>
         }
       />

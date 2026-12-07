@@ -361,8 +361,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     seedStores();
     renderWorkspace();
 
-    expect(screen.queryByRole("button", { name: /collapse (sidebar|navigation)/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Collapse repo" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /collapse/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Project/i })).toBeInTheDocument();
     expect(screen.getByRole("separator", { name: /Resize projects sidebar/i })).toBeInTheDocument();
   });
@@ -465,20 +464,31 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(within(sideNav).getByRole("button", { name: "New Session" })).toBeInTheDocument();
     expect(within(sideNav).getByRole("button", { name: "Add Project" })).toBeInTheDocument();
 
-    const themeBtn = within(sideNav).getByRole("button", {
-      name: /Switch to (light|dark) mode/i,
-    });
+    const projectRow = within(sideNav).getByRole("button", { name: "repo" });
+    expect(within(projectRow).queryByText("1")).not.toBeInTheDocument();
+    expect(within(sideNav).queryByRole("button", { name: /Collapse/i })).not.toBeInTheDocument();
+    expect(within(sideNav).getByRole("button", { name: /Code Onboarding/ })).toBeInTheDocument();
+    fireEvent.click(projectRow);
+    expect(within(sideNav).queryByRole("button", { name: /Code Onboarding/ })).not.toBeInTheDocument();
+    fireEvent.click(projectRow);
+    expect(within(sideNav).getByRole("button", { name: /Code Onboarding/ })).toBeInTheDocument();
+
+    expect(
+      within(sideNav).queryByRole("button", { name: /Switch to (light|dark) mode/i }),
+    ).not.toBeInTheDocument();
     const settingsBtn = within(sideNav).getByRole("button", { name: "Settings" });
-    expect(themeBtn).toBeInTheDocument();
     expect(settingsBtn).toBeInTheDocument();
     expect(within(sideNav).queryByRole("button", { name: "Memory" })).not.toBeInTheDocument();
     expect(within(sideNav).queryByRole("button", { name: "MCP Servers" })).not.toBeInTheDocument();
 
-    // Header has right inspector buttons only — no Chat/Trail SegmentedControl and no desktop Search button
+    // Header places theme toggle on top-right beside right inspector buttons — no Chat/Trail switcher or Search button
     const header = screen.getByRole("toolbar", { name: "Workspace header" });
     expect(within(header).queryByRole("radio", { name: "Chat" })).not.toBeInTheDocument();
     expect(within(header).queryByRole("radio", { name: "Trail" })).not.toBeInTheDocument();
     expect(within(header).queryByRole("button", { name: /Search/i })).not.toBeInTheDocument();
+    expect(
+      within(header).getByRole("button", { name: /Switch to (light|dark) mode/i }),
+    ).toBeInTheDocument();
 
     const panelsGroup = screen.getByRole("group", { name: "Right inspector panels" });
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Files" }));
