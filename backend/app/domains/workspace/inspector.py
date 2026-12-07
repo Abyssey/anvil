@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -17,14 +18,17 @@ from backend.app.domains.workspace.entities import (
     TreeNode,
     WorkspaceDiffResponse,
     WorkspaceInfo,
+    WorkspaceSearchMatch,
+    WorkspaceSearchResponse,
 )
 from backend.app.shared import fs
 from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
-from backend.app.shared.git_cli import run_git
+from backend.app.shared.git_cli import run_git, run_git_checked
 
 _MAX_PREVIEW_BYTES = 200_000
 _MAX_EDIT_BYTES = 1_000_000
+_MAX_SEARCH_FILE_BYTES = 512_000
 _WS_IGNORED = frozenset({
     ".git", "node_modules", ".venv", "__pycache__", "dist", ".data", ".pytest_cache"
 })
@@ -319,6 +323,136 @@ class WorkspaceInspector:
             if target.is_symlink() or target.is_file():
                 await asyncio.to_thread(target.unlink, True)
         return await self.get_diff(str(root))
+
+    async def search_workspace(
+        self, workspace_path: str, query: str, *, limit: int = 40
+    ) -> WorkspaceSearchResponse:
+        """Search workspace filenames and file contents via native git grep + safe fallback."""
+        root = self._resolve_root(workspace_path)
+        needle = query.strip()
+        if len(needle) < 2 or len(needle) > 200:
+            return WorkspaceSearchResponse(workspace_path=str(root), query=needle)
+        cap = max(1, min(limit, 100))
+        file_cap = min(15, cap)
+        matches: list[WorkspaceSearchMatch] = []
+        truncated = False
+        q_low = needle.lower()
+
+        if await self._is_git_repo(root):
+            rc_ls, ls_out, _ = await run_git_checked(
+                root,
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                strip_output=False,
+            )
+            if rc_ls == 0:
+                for rel in ls_out.splitlines():
+                    clean = rel.strip()
+                    if not clean or q_low not in clean.lower():
+                        continue
+                    if len(matches) >= file_cap:
+                        truncated = True
+                        break
+                    matches.append(WorkspaceSearchMatch(path=clean, kind="file"))
+
+            remaining = cap - len(matches)
+            if remaining > 0:
+                rc_g, grep_out, _ = await run_git_checked(
+                    root,
+                    "grep",
+                    "-n",
+                    "-I",
+                    "--untracked",
+                    "--no-color",
+                    "-i",
+                    "-F",
+                    "-m",
+                    "5",
+                    "--",
+                    needle,
+                    strip_output=False,
+                )
+                if rc_g == 0:
+                    for raw_line in grep_out.splitlines():
+                        parts = raw_line.split(":", 2)
+                        if len(parts) < 3 or not parts[1].isdigit():
+                            continue
+                        if len(matches) >= cap:
+                            truncated = True
+                            break
+                        matches.append(
+                            WorkspaceSearchMatch(
+                                path=parts[0],
+                                line=int(parts[1]),
+                                text=parts[2].strip()[:180],
+                                kind="content",
+                            )
+                        )
+            return WorkspaceSearchResponse(
+                workspace_path=str(root), query=needle, matches=matches, truncated=truncated
+            )
+
+        matches, truncated = await asyncio.to_thread(
+            self._search_non_git, root, q_low, file_cap, cap
+        )
+        return WorkspaceSearchResponse(
+            workspace_path=str(root), query=needle, matches=matches, truncated=truncated
+        )
+
+    @staticmethod
+    def _search_non_git(
+        root: Path, q_low: str, file_cap: int, cap: int
+    ) -> tuple[list[WorkspaceSearchMatch], bool]:
+        file_hits: list[WorkspaceSearchMatch] = []
+        content_hits: list[WorkspaceSearchMatch] = []
+        truncated = False
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _WS_IGNORED and not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                if q_low in rel.lower():
+                    if len(file_hits) < file_cap:
+                        file_hits.append(WorkspaceSearchMatch(path=rel, kind="file"))
+                    else:
+                        truncated = True
+                if len(content_hits) >= cap:
+                    truncated = True
+                    continue
+                with suppress(OSError):
+                    if fpath.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                        continue
+                    raw = fpath.read_bytes()
+                    if b"\x00" in raw[:4096]:
+                        continue
+                    per_file = 0
+                    for idx, line in enumerate(
+                        raw.decode("utf-8", errors="replace").splitlines(), start=1
+                    ):
+                        if q_low in line.lower():
+                            if len(content_hits) >= cap:
+                                truncated = True
+                                break
+                            content_hits.append(
+                                WorkspaceSearchMatch(
+                                    path=rel, line=idx, text=line.strip()[:180], kind="content"
+                                )
+                            )
+                            per_file += 1
+                            if per_file >= 5:
+                                break
+        combined = [*file_hits, *content_hits]
+        if len(combined) > cap:
+            return combined[:cap], True
+        return combined, truncated
 
     def _scan_dir(self, root: Path, current: Path, max_depth: int, depth: int) -> list[TreeNode]:
         if depth >= max_depth:

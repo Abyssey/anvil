@@ -33,9 +33,6 @@ export default defineConfig({
           ) {
             return "vendor-react";
           }
-          if (id.includes("/@astryxdesign/") || id.includes("/@stylexjs/")) {
-            return "vendor-astryx";
-          }
           if (id.includes("/@heroicons/")) {
             return "vendor-icons";
           }

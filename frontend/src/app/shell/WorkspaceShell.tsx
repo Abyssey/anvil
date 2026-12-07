@@ -3,6 +3,7 @@ import {
   AppShell, Drawer, Layout, LayoutContent, LayoutPanel,
   ResizeHandle, Spinner, useResizable, VStack,
 } from "@astryxdesign/core";
+import { useHotkeys } from "@astryxdesign/core/hooks";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
 import { ConfirmAlert, useMediaQuery } from "@/shared/ui";
@@ -10,7 +11,7 @@ import { useAgentStore, useArtifactsStore, useMcpStore } from "@/features/agent"
 import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
 import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
 import {
-  LazyWorktreeMergeDialog, MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
+  exportSessionAsMarkdown, LazyWorktreeMergeDialog, MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
   useSessionsStore, type WorkspaceKind, type WorktreeDeleteChoice, WorktreeDeleteDialog,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
@@ -61,6 +62,10 @@ export function WorkspaceShell() {
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
 
   useEffect(() => { if (!isCompactShell) setMobileSidebarOpen(false); }, [isCompactShell]);
+
+  useHotkeys([
+    { keys: "mod+k", allowInInputs: true, onPress: () => ui.toggleCommandPalette() },
+  ]);
 
   const handleConfirmSessionDelete = async () => {
     if (!pendingSessionDelete || isConfirmBusy) return;
@@ -251,6 +256,7 @@ export function WorkspaceShell() {
                   worktreeBranch={activeSession?.worktree_branch}
                   worktreePath={activeSession?.workspace_path}
                   isMergeDisabled={isStreaming || Boolean(pendingInterrupt)}
+                  canExportMarkdown={Boolean(activeSession && messages.length > 0)}
                   liveActivityLabel={liveActivityLabel}
                   isStreaming={isStreaming}
                   workspaceView={workspaceView}
@@ -260,6 +266,12 @@ export function WorkspaceShell() {
                   effectiveDark={effectiveDark}
                   onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
                   onOpenMergeDialog={() => setMergeDialogOpen(true)}
+                  onOpenCommandPalette={ui.openCommandPalette}
+                  onExportMarkdown={() => {
+                    if (activeSession && messages.length > 0) {
+                      exportSessionAsMarkdown(activeSession, messages);
+                    }
+                  }}
                   onToggleColorMode={toggleColorMode}
                   onFocusTrail={() => ui.focusTrailNode("")}
                   onChangeWorkspaceView={ui.setWorkspaceView}

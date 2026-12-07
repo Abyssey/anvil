@@ -66,3 +66,22 @@ export interface DiffFocus {
   path: string;
   hunkName?: string;
 }
+
+export interface FileFocus {
+  path: string;
+  seq: number;
+}
+
+export interface WorkspaceSearchMatch {
+  path: string;
+  line?: number | null;
+  text: string;
+  kind: "file" | "content";
+}
+
+export interface WorkspaceSearchResponse {
+  workspace_path: string;
+  query: string;
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
+}

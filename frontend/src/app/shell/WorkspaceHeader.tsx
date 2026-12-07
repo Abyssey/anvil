@@ -1,8 +1,16 @@
 import {
-  Badge, Button, HStack, IconButton, LayoutHeader, MoreMenu,
+  Badge, Button, HStack, IconButton, Kbd, LayoutHeader, MoreMenu,
   SegmentedControl, SegmentedControlItem, StackItem, StatusDot, Text, Toolbar, Tooltip,
 } from "@astryxdesign/core";
-import { CodeBracketSquareIcon, DocumentTextIcon, FolderIcon, MoonIcon, SunIcon } from "@heroicons/react/24/outline";
+import {
+  ArrowDownTrayIcon,
+  CodeBracketSquareIcon,
+  DocumentTextIcon,
+  FolderIcon,
+  MagnifyingGlassIcon,
+  MoonIcon,
+  SunIcon,
+} from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
 import { type WorkspaceKind, WorktreeBadge } from "@/features/sessions";
 import { type RightDrawerTab, type WorkspaceView } from "@/app/workbenchUiStore";
@@ -23,6 +31,7 @@ export interface WorkspaceHeaderProps {
   worktreeBranch?: string | null;
   worktreePath?: string;
   isMergeDisabled: boolean;
+  canExportMarkdown: boolean;
   liveActivityLabel: string | null;
   isStreaming: boolean;
   workspaceView: WorkspaceView;
@@ -32,6 +41,8 @@ export interface WorkspaceHeaderProps {
   effectiveDark: boolean;
   onOpenMobileSidebar: () => void;
   onOpenMergeDialog: () => void;
+  onOpenCommandPalette: () => void;
+  onExportMarkdown: () => void;
   onToggleColorMode: () => void;
   onFocusTrail: () => void;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
@@ -78,6 +89,10 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           <StackItem size="static">
             <HStack gap={1} vAlign="center">
               <IconButton
+                label="Search workspace" tooltip="Search (Ctrl+K)" variant="ghost" size="sm"
+                icon={renderCompactIcon(MagnifyingGlassIcon)} onClick={p.onOpenCommandPalette}
+              />
+              <IconButton
                 label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm"
                 icon={renderCompactIcon(ThemeIcon)} onClick={p.onToggleColorMode}
               />
@@ -85,6 +100,7 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
                 label="Workspace tools" alignment="end" size="sm"
                 items={[
                   { label: p.workspaceView === "trail" ? "Chat" : "Trail", onClick: () => p.onChangeWorkspaceView(p.workspaceView === "trail" ? "chat" : "trail") },
+                  ...(p.canExportMarkdown ? [{ label: "Export Markdown", onClick: p.onExportMarkdown }] : []),
                   { label: "Skills", onClick: p.onOpenSkills },
                   { label: "MCP Servers", onClick: p.onOpenMcp },
                   { label: "Memory", onClick: p.onOpenMemory },
@@ -140,7 +156,26 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           </HStack>
         }
         endContent={
-          <HStack gap={0.5} vAlign="center" role="group" aria-label="Right inspector panels">
+          <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
+            <Button
+              label="Search"
+              tooltip="Search sessions, files, and code"
+              size="sm"
+              variant="ghost"
+              icon={renderCompactIcon(MagnifyingGlassIcon)}
+              endContent={<Kbd keys="mod+k" />}
+              onClick={p.onOpenCommandPalette}
+            />
+            {p.canExportMarkdown && (
+              <IconButton
+                label="Export session as Markdown"
+                tooltip="Export session as Markdown (.md)"
+                size="sm"
+                variant="ghost"
+                icon={renderCompactIcon(ArrowDownTrayIcon)}
+                onClick={p.onExportMarkdown}
+              />
+            )}
             {(["files", "diff", "artifacts"] as const).map((tab) => (
               <Button
                 key={tab} label={DRAWER_TITLES[tab]} size="sm"

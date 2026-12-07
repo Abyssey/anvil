@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { workspaceApi } from "./api";
-import type { DiffFocus, WorkspaceDiff, WorkspaceInfo } from "./types";
+import type { DiffFocus, FileFocus, WorkspaceDiff, WorkspaceInfo } from "./types";
 
 export interface WorkspaceStoreState {
   workspacePath: string;
@@ -8,11 +8,13 @@ export interface WorkspaceStoreState {
   workspaceError: string | null;
   diff: WorkspaceDiff | null;
   diffFocus: DiffFocus | null;
+  fileFocus: FileFocus | null;
   treeRevision: number;
   setWorkspace: (workspacePath: string, workspaceInfo: WorkspaceInfo | null) => void;
   setWorkspaceError: (workspaceError: string | null) => void;
   setDiff: (diff: WorkspaceDiff | null) => void;
   setDiffFocus: (diffFocus: DiffFocus | null) => void;
+  setFileFocus: (fileFocus: FileFocus | null) => void;
   bumpTreeRevision: () => void;
   refreshDiff: (workspacePath?: string) => Promise<void>;
   reset: () => void;
@@ -24,11 +26,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   workspaceError: null,
   diff: null,
   diffFocus: null,
+  fileFocus: null,
   treeRevision: 0,
   setWorkspace: (workspacePath, workspaceInfo) => set({ workspacePath, workspaceInfo }),
   setWorkspaceError: (workspaceError) => set({ workspaceError }),
   setDiff: (diff) => set({ diff }),
   setDiffFocus: (diffFocus) => set({ diffFocus }),
+  setFileFocus: (fileFocus) => set({ fileFocus }),
   bumpTreeRevision: () => set((s) => ({ treeRevision: s.treeRevision + 1 })),
   refreshDiff: async (pathOverride) => {
     const target = pathOverride ?? get().workspacePath;
@@ -50,6 +54,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       workspaceError: null,
       diff: null,
       diffFocus: null,
+      fileFocus: null,
       treeRevision: 0,
     }),
 }));

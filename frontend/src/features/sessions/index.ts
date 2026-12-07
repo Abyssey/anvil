@@ -1,6 +1,7 @@
 import { lazy } from "react";
 
 export { sessionsApi } from "./api";
+export { exportSessionAsMarkdown, formatSessionMarkdown } from "./exportMarkdown";
 export { Composer, type ComposerProps } from "./components/Composer";
 export { MessageStream, type MessageStreamProps } from "./components/MessageStream";
 export {

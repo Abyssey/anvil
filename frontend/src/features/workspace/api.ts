@@ -6,6 +6,7 @@ import type {
   TreeNode,
   WorkspaceDiff,
   WorkspaceInfo,
+  WorkspaceSearchResponse,
 } from "./types";
 
 export const workspaceApi = {
@@ -53,4 +54,11 @@ export const workspaceApi = {
     fetchJson(`/api/workspace/diff?path=${enc(path)}`),
   revertWorkspaceDiff: (path: string, files?: string[]): Promise<WorkspaceDiff> =>
     postJson("/api/workspace/diff/revert", { path, files: files ?? null }),
+  searchWorkspace: (
+    path: string,
+    q: string,
+    limit = 40,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceSearchResponse> =>
+    fetchJson(`/api/workspace/search${buildQuery({ path, q, limit })}`, { signal }),
 };

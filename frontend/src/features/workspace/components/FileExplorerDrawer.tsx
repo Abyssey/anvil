@@ -39,6 +39,8 @@ export function FileExplorerDrawer() {
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
   const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
   const treeRevision = useWorkspaceStore((s) => s.treeRevision);
+  const fileFocus = useWorkspaceStore((s) => s.fileFocus);
+  const setFileFocus = useWorkspaceStore((s) => s.setFileFocus);
 
   const [nodes, setNodes] = useState<TreeNode[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
@@ -115,6 +117,13 @@ export function FileExplorerDrawer() {
     },
     [workspacePath],
   );
+
+  useEffect(() => {
+    if (!fileFocus || !workspacePath) return;
+    const targetPath = fileFocus.path;
+    setFileFocus(null);
+    void handleOpenFile(targetPath, false);
+  }, [fileFocus, workspacePath, setFileFocus, handleOpenFile]);
 
   const handleSaveFile = async (relPath: string, content: string) => {
     const saved = await workspaceApi.writeWorkspaceFile(workspacePath, relPath, content, false);

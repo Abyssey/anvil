@@ -1,4 +1,4 @@
-import { Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { AppErrorBoundary } from "@/shared/ui";
 import { LazyMcpDialog, LazySettingsDialog } from "@/features/agent";
 import {
@@ -17,6 +17,12 @@ import {
 import { WorkspaceShell } from "@/app/shell/WorkspaceShell";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
 
+const LazyWorkbenchCommandPalette = lazy(() =>
+  import("@/app/shell/WorkbenchCommandPalette").then((m) => ({
+    default: m.WorkbenchCommandPalette,
+  })),
+);
+
 export function App() {
   const settingsOpen = useWorkbenchUiStore((s) => s.settingsOpen);
   const closeSettings = useWorkbenchUiStore((s) => s.closeSettings);
@@ -28,6 +34,8 @@ export function App() {
   const closeMcp = useWorkbenchUiStore((s) => s.closeMcp);
   const memoryOpen = useWorkbenchUiStore((s) => s.memoryOpen);
   const closeMemory = useWorkbenchUiStore((s) => s.closeMemory);
+  const commandPaletteOpen = useWorkbenchUiStore((s) => s.commandPaletteOpen);
+  const closeCommandPalette = useWorkbenchUiStore((s) => s.closeCommandPalette);
 
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
   const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
@@ -84,6 +92,14 @@ export function App() {
             workspacePath={workspacePath}
             workspaceName={workspaceInfo?.name}
             onClose={closeMemory}
+          />
+        )}
+        {commandPaletteOpen && (
+          <LazyWorkbenchCommandPalette
+            isOpen={commandPaletteOpen}
+            onOpenChange={(open) => {
+              if (!open) closeCommandPalette();
+            }}
           />
         )}
       </Suspense>

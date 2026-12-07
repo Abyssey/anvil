@@ -15,6 +15,7 @@ export interface WorkbenchUiStoreState {
   skillsOpen: boolean;
   mcpOpen: boolean;
   memoryOpen: boolean;
+  commandPaletteOpen: boolean;
   workspaceView: WorkspaceView;
   rightDrawerTab: RightDrawerTab;
   trailFocusNode: TrailFocusRequest | null;
@@ -30,6 +31,9 @@ export interface WorkbenchUiStoreState {
   closeMcp: () => void;
   openMemory: () => void;
   closeMemory: () => void;
+  openCommandPalette: () => void;
+  closeCommandPalette: () => void;
+  toggleCommandPalette: () => void;
   setWorkspaceView: (view: WorkspaceView) => void;
   setRightDrawerTab: (tab: RightDrawerTab) => void;
   focusTrailNode: (nodeId: string) => void;
@@ -43,6 +47,7 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   skillsOpen: false,
   mcpOpen: false,
   memoryOpen: false,
+  commandPaletteOpen: false,
   workspaceView: "chat",
   rightDrawerTab: "files",
   trailFocusNode: null,
@@ -58,6 +63,9 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   closeMcp: () => set({ mcpOpen: false }),
   openMemory: () => set({ memoryOpen: true }),
   closeMemory: () => set({ memoryOpen: false }),
+  openCommandPalette: () => set({ commandPaletteOpen: true }),
+  closeCommandPalette: () => set({ commandPaletteOpen: false }),
+  toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
   setWorkspaceView: (workspaceView) => set({ workspaceView }),
   setRightDrawerTab: (rightDrawerTab) => set({ rightDrawerTab }),
   focusTrailNode: (nodeId) =>
@@ -73,6 +81,7 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
       skillsOpen: false,
       mcpOpen: false,
       memoryOpen: false,
+      commandPaletteOpen: false,
       workspaceView: "chat",
       rightDrawerTab: "files",
       trailFocusNode: null,

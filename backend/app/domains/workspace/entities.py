@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,6 +21,8 @@ __all__ = [
     "TreeNode",
     "WorkspaceDiffResponse",
     "WorkspaceInfo",
+    "WorkspaceSearchMatch",
+    "WorkspaceSearchResponse",
     "WorktreeInfo",
     "WorktreeMergeOutcome",
     "WorktreeMergePreview",
@@ -124,3 +127,17 @@ class WorktreeMergeOutcome(BaseModel):
     merged_commit: str
     target_branch: str
     cleaned_up: bool
+
+
+class WorkspaceSearchMatch(BaseModel):
+    path: str
+    line: int | None = None
+    text: str = ""
+    kind: Literal["file", "content"] = "content"
+
+
+class WorkspaceSearchResponse(BaseModel):
+    workspace_path: str
+    query: str
+    matches: list[WorkspaceSearchMatch] = Field(default_factory=list)
+    truncated: bool = False

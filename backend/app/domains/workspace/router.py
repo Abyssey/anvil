@@ -157,6 +157,16 @@ async def get_workspace_diff(path: ReqStr, inspector: Inspector) -> e.WorkspaceD
     return await inspector.get_diff(path)
 
 
+@router.get("/search")
+async def search_workspace(
+    path: ReqStr,
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    inspector: Inspector,
+    limit: Annotated[int, Query(ge=1, le=100)] = 40,
+) -> e.WorkspaceSearchResponse:
+    return await inspector.search_workspace(path, q, limit=limit)
+
+
 @router.post("/diff/revert")
 async def revert_diff(
     body: RevertWorkspaceDiffRequest, ins: Inspector

@@ -31,8 +31,11 @@ export type {
   DirectoryBrowseResponse,
   DirectoryEntry,
   FileDiff,
+  FileFocus,
   FilePreview,
   TreeNode,
   WorkspaceDiff,
   WorkspaceInfo,
+  WorkspaceSearchMatch,
+  WorkspaceSearchResponse,
 } from "./types";
