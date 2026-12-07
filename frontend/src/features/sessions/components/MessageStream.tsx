@@ -34,6 +34,7 @@ export interface MessageStreamProps {
   onRevertFromMessage: (messageId: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenPlanArtifact: () => void;
+  onInspectTrail?: () => void;
   workspaceKind?: WorkspaceKind;
   showWorkspaceModePicker?: boolean;
   isSwitchingWorkspaceMode?: boolean;
@@ -44,7 +45,7 @@ export interface MessageStreamProps {
 
 export function MessageStream({
   workspacePath, isLlmConfigured, isArtifactsDrawerOpen, composerProps, onLoadOlderMessages,
-  onRevertFromMessage, onOpenSettings, onOpenPlanArtifact,
+  onRevertFromMessage, onOpenSettings, onOpenPlanArtifact, onInspectTrail,
   workspaceKind = "local", showWorkspaceModePicker = false, isSwitchingWorkspaceMode = false,
   onSetWorkspaceMode, sessionNotice = null, onDismissNotice,
 }: MessageStreamProps) {
@@ -264,7 +265,16 @@ export function MessageStream({
                   key={msg.id}
                   metadata={durationMs !== null || stampBadge !== null || canRevert ? (
                     <HStack gap={2} vAlign="center" wrap="wrap">
-                      {durationMs !== null && <Text type="supporting" color="secondary" hasTabularNumbers>{formatWorkedDuration(durationMs)}</Text>}
+                      {durationMs !== null && (
+                        onInspectTrail ? (
+                          <Button
+                            size="sm" variant="ghost" label={formatWorkedDuration(durationMs)}
+                            tooltip="Inspect execution trail" onClick={onInspectTrail}
+                          />
+                        ) : (
+                          <Text type="supporting" color="secondary" hasTabularNumbers>{formatWorkedDuration(durationMs)}</Text>
+                        )
+                      )}
                       {stampBadge}
                       {canRevert && (
                         <Button

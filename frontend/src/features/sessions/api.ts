@@ -51,7 +51,7 @@ export const sessionsApi = {
     ),
   updateSession: (
     sessionId: string,
-    patch: { title?: string; workspace_path?: string; mode?: RunMode },
+    patch: { title?: string; workspace_path?: string; mode?: RunMode; is_pinned?: boolean },
   ): Promise<Session> => sendJson("PATCH", `/api/sessions/${enc(sessionId)}`, patch),
   deleteSession: (sessionId: string, worktree?: WorktreeDeleteChoice): Promise<void> =>
     del(`/api/sessions/${enc(sessionId)}${buildQuery({ worktree })}`),

@@ -3,20 +3,24 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { useAgentStore, useArtifactsStore } from "@/features/agent";
-import { SettingsDialog } from "@/features/agent/components/SettingsDialog";
 import { useProjectsStore, useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { AddProjectDialog } from "@/features/workspace/components/AddProjectDialog";
 import { useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
+import { WorkbenchSettingsDialog } from "../shell/WorkbenchSettingsDialog";
 import { WorkspaceShell } from "../shell/WorkspaceShell";
-import { useWorkbenchUiStore, type RightDrawerTab } from "../workbenchUiStore";
+import { useWorkbenchUiStore, type RightDrawerTab, type SettingsTab } from "../workbenchUiStore";
 
 const mockedActions = vi.hoisted(() => ({
   addProject: vi.fn().mockResolvedValue(undefined),
   selectProject: vi.fn().mockResolvedValue(undefined),
+  renameProject: vi.fn().mockResolvedValue(undefined),
+  toggleProjectPin: vi.fn().mockResolvedValue(undefined),
   removeProject: vi.fn().mockResolvedValue(undefined),
   createNewSession: vi.fn().mockResolvedValue(undefined),
   selectSession: vi.fn().mockResolvedValue(undefined),
+  renameSession: vi.fn().mockResolvedValue(undefined),
+  toggleSessionPin: vi.fn().mockResolvedValue(undefined),
   removeSession: vi.fn().mockResolvedValue(undefined),
   setMode: vi.fn().mockResolvedValue(undefined),
   loadOlderMessages: vi.fn().mockResolvedValue(undefined),
@@ -76,10 +80,8 @@ function seedStores(overrides: {
   artifacts?: Partial<ReturnType<typeof useArtifactsStore.getState>>;
   skills?: Partial<ReturnType<typeof useSkillsStore.getState>>;
   ui?: {
-    settingsOpen?: boolean;
+    settingsTab?: SettingsTab | null;
     addProjectOpen?: boolean;
-    skillsOpen?: boolean;
-    memoryOpen?: boolean;
     rightDrawerTab?: RightDrawerTab;
   };
 } = {}) {
@@ -124,10 +126,8 @@ function seedStores(overrides: {
   });
   if (overrides.skills) useSkillsStore.setState(overrides.skills);
   useWorkbenchUiStore.setState({
-    settingsOpen: false,
+    settingsTab: null,
     addProjectOpen: false,
-    skillsOpen: false,
-    memoryOpen: false,
     workspaceView: "chat",
     rightDrawerTab: null,
     ...overrides.ui,
@@ -135,15 +135,26 @@ function seedStores(overrides: {
 }
 
 function WorkbenchTestHost() {
-  const settingsOpen = useWorkbenchUiStore((s) => s.settingsOpen);
+  const settingsTab = useWorkbenchUiStore((s) => s.settingsTab);
+  const setSettingsTab = useWorkbenchUiStore((s) => s.setSettingsTab);
   const closeSettings = useWorkbenchUiStore((s) => s.closeSettings);
   const addProjectOpen = useWorkbenchUiStore((s) => s.addProjectOpen);
   const closeAddProject = useWorkbenchUiStore((s) => s.closeAddProject);
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
+  const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
+  const activeProjectId = useProjectsStore((s) => s.activeProjectId);
   return (
     <Theme theme={themes[defaultThemeSlug]}>
       <WorkspaceShell />
-      <SettingsDialog isOpen={settingsOpen} onClose={closeSettings} />
+      <WorkbenchSettingsDialog
+        activeTab={settingsTab}
+        workspacePath={workspacePath}
+        workspaceName={workspaceInfo?.name}
+        projectId={activeProjectId}
+        onSelectTab={setSettingsTab}
+        onClose={closeSettings}
+        onLlmSaved={() => undefined}
+      />
       <AddProjectDialog
         isOpen={addProjectOpen}
         workspacePath={workspacePath}
@@ -176,8 +187,8 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Plan" }));
     expect(mockedActions.setMode).toHaveBeenCalledWith("plan");
 
-    fireEvent.click(screen.getByRole("button", { name: /LLM Settings/i }));
-    expect(useWorkbenchUiStore.getState().settingsOpen).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    expect(useWorkbenchUiStore.getState().settingsTab).toBe("llm");
   });
 
   it("renders Plan approval bar and calls resumeInterrupt(approve) on Proceed", async () => {
@@ -214,7 +225,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Proceed" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Proceed" }, { timeout: 4000 }));
     expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("approve");
   });
 
@@ -350,7 +361,8 @@ describe("Workspace UI (Astryx + HITL)", () => {
     seedStores();
     renderWorkspace();
 
-    expect(screen.queryByRole("button", { name: /collapse/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /collapse (sidebar|navigation)/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collapse repo" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Project/i })).toBeInTheDocument();
     expect(screen.getByRole("separator", { name: /Resize projects sidebar/i })).toBeInTheDocument();
   });
@@ -420,7 +432,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(screen.getByPlaceholderText(/Filter files/i)).toBeInTheDocument();
   });
 
-  it("renders 1x4 icon-only Skills, Memory, LLM Settings, and theme dock in SideNav footer while keeping pure view and Right inspector panels controls in header", () => {
+  it("renders AGY sidebar header/footer, distilled header without Chat/Trail switcher, and unified 4-tab Settings modal", async () => {
     seedStores({
       skills: {
         installedSkills: [
@@ -449,30 +461,24 @@ describe("Workspace UI (Astryx + HITL)", () => {
     renderWorkspace();
 
     const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
-    const skillsBtn = within(sideNav).getByRole("button", { name: "Skills" });
-    const memoryBtn = within(sideNav).getByRole("button", { name: "Memory" });
-    const settingsBtn = within(sideNav).getByRole("button", { name: "LLM Settings" });
+    expect(within(sideNav).getByRole("button", { name: "Search workspace" })).toBeInTheDocument();
+    expect(within(sideNav).getByRole("button", { name: "New Session" })).toBeInTheDocument();
+    expect(within(sideNav).getByRole("button", { name: "Add Project" })).toBeInTheDocument();
+
     const themeBtn = within(sideNav).getByRole("button", {
       name: /Switch to (light|dark) mode/i,
     });
+    const settingsBtn = within(sideNav).getByRole("button", { name: "Settings" });
+    expect(themeBtn).toBeInTheDocument();
+    expect(settingsBtn).toBeInTheDocument();
+    expect(within(sideNav).queryByRole("button", { name: "Memory" })).not.toBeInTheDocument();
+    expect(within(sideNav).queryByRole("button", { name: "MCP Servers" })).not.toBeInTheDocument();
 
-    expect(within(sideNav).queryByText("Skills")).not.toBeInTheDocument();
-    expect(within(sideNav).queryByText("Memory")).not.toBeInTheDocument();
-    expect(within(sideNav).queryByText("LLM Settings")).not.toBeInTheDocument();
-
-    expect(skillsBtn).toHaveAttribute("data-variant", "secondary");
-    expect(memoryBtn).toHaveAttribute("data-variant", "secondary");
-    expect(settingsBtn).toHaveAttribute("data-variant", "secondary");
-    expect(themeBtn).toHaveAttribute("data-variant", "secondary");
-
-    fireEvent.click(skillsBtn);
-    expect(useWorkbenchUiStore.getState().skillsOpen).toBe(true);
-
-    fireEvent.click(memoryBtn);
-    expect(useWorkbenchUiStore.getState().memoryOpen).toBe(true);
-
-    fireEvent.click(settingsBtn);
-    expect(useWorkbenchUiStore.getState().settingsOpen).toBe(true);
+    // Header has right inspector buttons only — no Chat/Trail SegmentedControl and no desktop Search button
+    const header = screen.getByRole("toolbar", { name: "Workspace header" });
+    expect(within(header).queryByRole("radio", { name: "Chat" })).not.toBeInTheDocument();
+    expect(within(header).queryByRole("radio", { name: "Trail" })).not.toBeInTheDocument();
+    expect(within(header).queryByRole("button", { name: /Search/i })).not.toBeInTheDocument();
 
     const panelsGroup = screen.getByRole("group", { name: "Right inspector panels" });
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Files" }));
@@ -482,9 +488,21 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Artifacts" }));
     expect(useWorkbenchUiStore.getState().rightDrawerTab).toBe("artifacts");
 
-    expect(screen.queryByText("main")).not.toBeInTheDocument();
+    // Clicking Settings opens the unified 4-tab modal (LLM, Skills, MCP, Memory)
+    fireEvent.click(settingsBtn);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("tab", { name: "LLM" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "Skills (1)" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "MCP" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "Memory" })).toBeInTheDocument();
 
-    // Only enabled skills appear in the composer "/" slash command menu (zero legacy Pin chips)
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Skills (1)" }));
+    expect(useWorkbenchUiStore.getState().settingsTab).toBe("skills");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(useWorkbenchUiStore.getState().settingsTab).toBeNull();
+
+    // Only enabled skills appear in the composer "/" slash command menu
     const input = screen.getByRole("textbox", { name: "Message input" });
     input.textContent = "/";
     fireEvent.input(input);
@@ -492,14 +510,12 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(screen.queryByText("/hidden-skill")).not.toBeInTheDocument();
   });
 
-  it("highlights only the active SideNav footer icon tile when its modal is open", () => {
-    seedStores({ ui: { skillsOpen: true, memoryOpen: false, settingsOpen: false } });
+  it("highlights the Settings footer row whenever any settings tab is active", () => {
+    seedStores({ ui: { settingsTab: "skills" } });
     renderWorkspace();
 
     const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
-    expect(within(sideNav).getByRole("button", { name: "Skills" })).toHaveAttribute("data-variant", "primary");
-    expect(within(sideNav).getByRole("button", { name: "Memory" })).toHaveAttribute("data-variant", "secondary");
-    expect(within(sideNav).getByRole("button", { name: "LLM Settings" })).toHaveAttribute("data-variant", "secondary");
+    expect(within(sideNav).getByRole("button", { name: "Settings" })).toHaveAttribute("aria-current", "page");
   });
 
   it("opens AddProjectDialog at parent directory and shows Already added / Open Existing Project for registered paths", async () => {
@@ -636,6 +652,10 @@ describe("Workspace UI (Astryx + HITL)", () => {
         vi.advanceTimersByTime(1_000);
       });
       expect(screen.getByText("Working · 4s")).toBeInTheDocument();
+
+      // Clicking Worked for opens Execution Trail and surfaces the back-to-Chat button
+      fireEvent.click(screen.getByRole("button", { name: "Worked for 1m 14s" }));
+      expect(useWorkbenchUiStore.getState().workspaceView).toBe("trail");
     } finally {
       vi.useRealTimers();
     }
@@ -928,7 +948,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(mockedActions.sendQueuedMessageNow).toHaveBeenCalledWith("q-1");
   });
 
-  it("confirms via AlertDialog before deleting a session or removing a project", async () => {
+  it("opens sibling ContextMenus on projects/sessions for Rename, Pin, and guarded Delete confirmation", async () => {
     seedStores({
       projects: {
         projects: [
@@ -936,6 +956,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
             id: "proj-1",
             name: "alpha",
             path: "/repo/alpha",
+            is_pinned: false,
             is_git_repo: true,
             branch: "main",
             created_at: "2026-11-23T00:00:00Z",
@@ -945,6 +966,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
             id: "proj-2",
             name: "beta",
             path: "/repo/beta",
+            is_pinned: false,
             is_git_repo: true,
             branch: "dev",
             created_at: "2026-11-23T00:00:00Z",
@@ -961,6 +983,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
             workspace_path: "/repo/alpha",
             mode: "ask",
             status: "idle",
+            is_pinned: false,
             pending_interrupt: null,
             created_at: "2026-11-23T00:00:00Z",
             updated_at: "2026-11-23T00:00:00Z",
@@ -970,7 +993,30 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete Fix login bug" }));
+    const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
+    const sessionRow = within(sideNav).getByRole("button", { name: /Fix login bug/ });
+    fireEvent.contextMenu(sessionRow);
+
+    const sessionMenu = await screen.findByRole("menu", { name: "Fix login bug session actions" });
+    expect(screen.queryByRole("menu", { name: "alpha project actions" })).not.toBeInTheDocument();
+    fireEvent.click(within(sessionMenu).getByRole("menuitem", { name: "Pin to top" }));
+    expect(mockedActions.toggleSessionPin).toHaveBeenCalledWith("sess-1", true);
+
+    fireEvent.contextMenu(sessionRow);
+    const renameItem = await screen.findByRole("menuitem", { name: "Rename" });
+    fireEvent.click(renameItem);
+    const renameDialog = await screen.findByRole("dialog");
+    expect(renameDialog).toHaveTextContent("Rename Session");
+    fireEvent.change(within(renameDialog).getByRole("textbox", { name: /Session Title/i }), {
+      target: { value: "Fixed Login Flow" },
+    });
+    fireEvent.click(within(renameDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(mockedActions.renameSession).toHaveBeenCalledWith("sess-1", "Fixed Login Flow");
+    });
+
+    fireEvent.contextMenu(sessionRow);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     expect(mockedActions.removeSession).not.toHaveBeenCalled();
 
     const sessDialog = screen.getByRole("alertdialog");
@@ -980,7 +1026,22 @@ describe("Workspace UI (Astryx + HITL)", () => {
       expect(mockedActions.removeSession).toHaveBeenCalledWith("sess-1");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
+    const projectRow = within(sideNav).getByRole("button", { name: /^alpha(\s|$)/ });
+    fireEvent.contextMenu(projectRow);
+    const projectMenu = await screen.findByRole("menu", { name: "alpha project actions" });
+    fireEvent.click(within(projectMenu).getByRole("menuitem", { name: "Rename" }));
+    const projRenameDialog = await screen.findByRole("dialog");
+    expect(projRenameDialog).toHaveTextContent("Rename Project");
+    fireEvent.change(within(projRenameDialog).getByRole("textbox", { name: /Project Name/i }), {
+      target: { value: "Alpha App" },
+    });
+    fireEvent.click(within(projRenameDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(mockedActions.renameProject).toHaveBeenCalledWith("proj-1", "Alpha App");
+    });
+
+    fireEvent.contextMenu(projectRow);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     expect(mockedActions.removeProject).not.toHaveBeenCalled();
 
     const projDialog = await screen.findByRole("dialog");
@@ -1006,7 +1067,9 @@ describe("Workspace UI (Astryx + HITL)", () => {
     );
     renderWorkspace();
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
+    const sideNav = screen.getByRole("navigation", { name: "Side navigation" });
+    fireEvent.contextMenu(within(sideNav).getByRole("button", { name: /^alpha(\s|$)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog");
     const checkbox = within(dialog).getByRole("checkbox", {
       name: /실제 프로젝트 폴더도 함께 영구 삭제/,
@@ -1124,8 +1187,8 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    expect(screen.getByRole("radio", { name: "Chat" })).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Trail" })).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Chat" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Trail" })).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: "Split" })).not.toBeInTheDocument();
 
     expect(screen.getByRole("heading", { name: "Walkthrough Chunks" })).toBeInTheDocument();

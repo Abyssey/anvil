@@ -208,6 +208,7 @@ class SessionService:
     async def update_session(
         self, session_id: str, *, title: str | None = None,
         workspace_path: str | None = None, mode: e.RunMode | None = None,
+        is_pinned: bool | None = None,
     ) -> e.Session:
         s = await self._repo.get_session(session_id)
         if workspace_path is not None:
@@ -223,8 +224,27 @@ class SessionService:
             self._guard_idle(s.id, "Cannot change mode while streaming.")
             if s.pending_interrupt is not None:
                 raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
-        nt = title.strip() if title and title.strip() else s.title
-        return await self._patch(s, title=nt, mode=mode or s.mode)
+        changes: dict[str, object] = {}
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise err.DomainError(
+                    "Session title cannot be empty.", 422, "INVALID_SESSION_TITLE"
+                )
+            if len(clean_title) > 120:
+                raise err.DomainError(
+                    "Session title must be 120 characters or fewer.",
+                    422,
+                    "INVALID_SESSION_TITLE",
+                )
+            changes["title"] = clean_title
+        if mode is not None:
+            changes["mode"] = mode
+        if is_pinned is not None:
+            changes["is_pinned"] = is_pinned
+        if not changes:
+            return s
+        return await self._patch(s, **changes)
 
     async def enable_worktree(self, session_id: str) -> e.Session:
         """Convert an empty local session into an isolated Git worktree session."""

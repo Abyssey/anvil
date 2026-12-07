@@ -20,6 +20,10 @@ export const LazyProjectMemoryDialog = lazy(() =>
   import("./components/ProjectMemoryDialog").then((m) => ({ default: m.ProjectMemoryDialog })),
 );
 export type { ProjectMemoryDialogProps } from "./components/ProjectMemoryDialog";
+export const LazyProjectMemoryPane = lazy(() =>
+  import("./components/ProjectMemoryPane").then((m) => ({ default: m.ProjectMemoryPane })),
+);
+export type { ProjectMemoryPaneProps } from "./components/ProjectMemoryPane";
 export { projectsApi } from "./projectsApi";
 export { useProjectsStore, type ProjectsStoreState } from "./projectsStore";
 export type { Project, ProjectMemory } from "./projectTypes";

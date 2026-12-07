@@ -22,10 +22,18 @@ export const LazySettingsDialog = lazy(() =>
   import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
 );
 export type { SettingsDialogProps } from "./components/SettingsDialog";
+export const LazyLlmSettingsPane = lazy(() =>
+  import("./components/LlmSettingsPane").then((m) => ({ default: m.LlmSettingsPane })),
+);
+export type { LlmSettingsPaneProps } from "./components/LlmSettingsPane";
 export const LazyMcpDialog = lazy(() =>
   import("./components/McpDialog").then((m) => ({ default: m.McpDialog })),
 );
 export type { McpDialogProps } from "./components/McpDialog";
+export const LazyMcpSettingsPane = lazy(() =>
+  import("./components/McpSettingsPane").then((m) => ({ default: m.McpSettingsPane })),
+);
+export type { McpSettingsPaneProps } from "./components/McpSettingsPane";
 export { mcpApi } from "./mcpApi";
 export { useMcpStore, type McpStoreState } from "./mcpStore";
 export type {

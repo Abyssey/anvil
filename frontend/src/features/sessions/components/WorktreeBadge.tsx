@@ -1,4 +1,4 @@
-import { Badge, Button, HStack, Tooltip } from "@astryxdesign/core";
+import { Badge, HStack, IconButton, Tooltip } from "@astryxdesign/core";
 import { ArrowDownOnSquareStackIcon } from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
 
@@ -25,8 +25,8 @@ export function WorktreeBadge({
         <Badge variant="purple" label={branch} />
       </Tooltip>
       {onMergeClick && (
-        <Button
-          label="Merge"
+        <IconButton
+          label="Merge worktree"
           tooltip="Worktree 변경 사항 커밋 및 원본 브랜치로 병합"
           variant="secondary"
           size="sm"

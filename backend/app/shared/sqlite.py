@@ -13,15 +13,16 @@ import aiosqlite
 
 from backend.app.shared.config import normalize_sqlite_journal_mode
 
-_PROJ_COLS = "(id,name,path,created_at,updated_at)"
+_PROJ_COLS = "(id,name,path,is_pinned,created_at,updated_at)"
 _DDL = (
     "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
-    "path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "path TEXT NOT NULL UNIQUE, is_pinned INTEGER NOT NULL DEFAULT 0, "
+    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, "
     "project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, "
     "workspace_path TEXT NOT NULL, workspace_kind TEXT NOT NULL DEFAULT 'local', "
     "source_workspace_path TEXT, worktree_branch TEXT, worktree_base_commit TEXT, "
-    "mode TEXT NOT NULL, status TEXT NOT NULL, "
+    "mode TEXT NOT NULL, status TEXT NOT NULL, is_pinned INTEGER NOT NULL DEFAULT 0, "
     "pending_interrupt_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, "
     "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, "
@@ -120,6 +121,8 @@ class SQLiteDatabase:
                 ("sessions", "source_workspace_path", "source_workspace_path TEXT"),
                 ("sessions", "worktree_branch", "worktree_branch TEXT"),
                 ("sessions", "worktree_base_commit", "worktree_base_commit TEXT"),
+                ("projects", "is_pinned", "is_pinned INTEGER NOT NULL DEFAULT 0"),
+                ("sessions", "is_pinned", "is_pinned INTEGER NOT NULL DEFAULT 0"),
                 ("messages", "metadata_json", "metadata_json TEXT NOT NULL DEFAULT '{}'"),
             ):
                 async with db.execute(f"PRAGMA table_info({tbl})") as cur:
@@ -134,8 +137,9 @@ class SQLiteDatabase:
                     ex = await pc.fetchone()
                 pid = str(ex["id"]) if ex else uuid.uuid4().hex[:12]
                 if not ex:
-                    vals = (pid, Path(rp).name or rp, rp, now_iso, now_iso)
-                    await db.execute(f"INSERT INTO projects {_PROJ_COLS} VALUES (?,?,?,?,?)", vals)
+                    vals = (pid, Path(rp).name or rp, rp, 0, now_iso, now_iso)
+                    sql = f"INSERT INTO projects {_PROJ_COLS} VALUES (?,?,?,?,?,?)"
+                    await db.execute(sql, vals)
                 q = "UPDATE sessions SET project_id=? WHERE project_id IS NULL AND workspace_path=?"
                 await db.execute(q, (pid, rp))
             for idx in (

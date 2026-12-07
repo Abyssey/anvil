@@ -2,6 +2,7 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  is_pinned?: boolean;
   is_git_repo: boolean;
   branch: string;
   created_at: string;

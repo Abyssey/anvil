@@ -38,6 +38,7 @@ class Project(BaseModel):
     id: str
     name: str
     path: str
+    is_pinned: bool = False
     is_git_repo: bool = False
     branch: str = ""
     created_at: datetime = Field(default_factory=_now)

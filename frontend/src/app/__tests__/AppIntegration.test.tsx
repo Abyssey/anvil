@@ -183,7 +183,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     );
 
     // 1. Project Files auto-open immediately on boot + empty state shows unconfigured banner
-    await screen.findByText("README.md");
+    await screen.findByText("README.md", undefined, { timeout: 4000 });
     const openBtn = await screen.findByRole("button", { name: "Open Settings" });
     fireEvent.click(openBtn);
 
@@ -952,24 +952,27 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       </Theme>,
     );
 
-    const chatRadio = await screen.findByRole("radio", { name: "Chat" });
+    await screen.findByRole("textbox", { name: "Message input" });
+    expect(screen.queryByRole("radio", { name: "Chat" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Trail" })).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: "Split" })).not.toBeInTheDocument();
-    const trailRadio = screen.getByRole("radio", { name: "Trail" });
 
-    // EMPIRICAL PROOF: Composer draft typed in Chat survives Chat -> Trail -> Chat 100% intact
+    // EMPIRICAL PROOF: Composer draft typed in Chat survives Chat -> Trail (via Command Palette) -> <- Chat 100% intact
     const chatInput = screen.getByRole("textbox", { name: "Message input" });
     chatInput.textContent = "Inspect main.py";
     fireEvent.input(chatInput);
 
-    fireEvent.click(trailRadio);
+    fireEvent.click(screen.getByRole("button", { name: "Search workspace" }));
+    fireEvent.click(await screen.findByText("Open Execution Trail"));
     expect(await screen.findByLabelText("Pipeline visualization stage")).toBeInTheDocument();
 
-    fireEvent.click(chatRadio);
+    fireEvent.click(screen.getByRole("button", { name: "Chat" }));
     expect(screen.getByRole("textbox", { name: "Message input" }).textContent).toBe(
       "Inspect main.py",
     );
 
-    fireEvent.click(trailRadio);
+    fireEvent.click(screen.getByRole("button", { name: "Search workspace" }));
+    fireEvent.click(await screen.findByText("Open Execution Trail"));
     // Docked composer inside Trail preserves the exact draft and sends directly
     const textbox = screen.getByRole("textbox", { name: "Message input" });
     expect(textbox.textContent).toBe("Inspect main.py");

@@ -106,6 +106,7 @@ export interface Session {
   worktree_base_commit?: string | null;
   mode: RunMode;
   status: SessionStatus;
+  is_pinned?: boolean;
   pending_interrupt: PendingInterrupt | null;
   created_at: string;
   updated_at: string;

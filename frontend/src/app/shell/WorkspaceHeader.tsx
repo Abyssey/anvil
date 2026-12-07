@@ -1,9 +1,19 @@
 import {
-  Badge, Button, HStack, IconButton, Kbd, LayoutHeader, MoreMenu,
-  SegmentedControl, SegmentedControlItem, StackItem, StatusDot, Text, Toolbar, Tooltip,
+  Badge,
+  Button,
+  HStack,
+  IconButton,
+  LayoutHeader,
+  MoreMenu,
+  StackItem,
+  StatusDot,
+  Text,
+  Toolbar,
+  Tooltip,
 } from "@astryxdesign/core";
 import {
   ArrowDownTrayIcon,
+  ArrowLeftIcon,
   CodeBracketSquareIcon,
   DocumentTextIcon,
   FolderIcon,
@@ -47,13 +57,15 @@ export interface WorkspaceHeaderProps {
   onFocusTrail: () => void;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
   onToggleDrawer: (tab: DrawerKey) => void;
-  onOpenSkills: () => void;
-  onOpenMcp: () => void;
-  onOpenMemory: () => void;
+  onOpenSettings: () => void;
 }
 
 export function WorkspaceHeader(p: WorkspaceHeaderProps) {
-  const titleText = <Text type="label" weight="semibold" maxLines={1}>{p.activeTitle}</Text>;
+  const titleText = (
+    <Text type="label" weight="semibold" maxLines={1}>
+      {p.activeTitle}
+    </Text>
+  );
   const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
   const ThemeIcon = p.effectiveDark ? SunIcon : MoonIcon;
 
@@ -65,14 +77,33 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
             <HStack gap={2} vAlign="center" width="100%">
               <StackItem size="static">
                 <IconButton
-                  label="Open projects sidebar" variant="ghost" size="sm"
-                  icon={renderCompactIcon("menu")} onClick={p.onOpenMobileSidebar}
+                  label="Open projects sidebar"
+                  variant="ghost"
+                  size="sm"
+                  icon={renderCompactIcon("menu")}
+                  onClick={p.onOpenMobileSidebar}
                 />
               </StackItem>
+              {p.workspaceView === "trail" && (
+                <StackItem size="static">
+                  <IconButton
+                    label="Back to chat"
+                    tooltip="Back to chat"
+                    variant="ghost"
+                    size="sm"
+                    icon={renderCompactIcon(ArrowLeftIcon)}
+                    onClick={() => p.onChangeWorkspaceView("chat")}
+                  />
+                </StackItem>
+              )}
               <StackItem size="fill">
-                {p.activeTitle.length > 24
-                  ? <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip>
-                  : titleText}
+                {p.activeTitle.length > 24 ? (
+                  <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>
+                    {titleText}
+                  </Tooltip>
+                ) : (
+                  titleText
+                )}
               </StackItem>
               {p.workspaceKind === "worktree" && p.worktreeBranch && (
                 <StackItem size="static">
@@ -89,24 +120,44 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           <StackItem size="static">
             <HStack gap={1} vAlign="center">
               <IconButton
-                label="Search workspace" tooltip="Search (Ctrl+K)" variant="ghost" size="sm"
-                icon={renderCompactIcon(MagnifyingGlassIcon)} onClick={p.onOpenCommandPalette}
+                label="Search workspace"
+                tooltip="Search (Ctrl+K)"
+                variant="ghost"
+                size="sm"
+                icon={renderCompactIcon(MagnifyingGlassIcon)}
+                onClick={p.onOpenCommandPalette}
               />
               <IconButton
-                label={themeLabel} tooltip={themeLabel} variant="ghost" size="sm"
-                icon={renderCompactIcon(ThemeIcon)} onClick={p.onToggleColorMode}
+                label={themeLabel}
+                tooltip={themeLabel}
+                variant="ghost"
+                size="sm"
+                icon={renderCompactIcon(ThemeIcon)}
+                onClick={p.onToggleColorMode}
               />
               <MoreMenu
-                label="Workspace tools" alignment="end" size="sm"
+                label="Workspace tools"
+                alignment="end"
+                size="sm"
                 items={[
-                  { label: p.workspaceView === "trail" ? "Chat" : "Trail", onClick: () => p.onChangeWorkspaceView(p.workspaceView === "trail" ? "chat" : "trail") },
-                  ...(p.canExportMarkdown ? [{ label: "Export Markdown", onClick: p.onExportMarkdown }] : []),
-                  { label: "Skills", onClick: p.onOpenSkills },
-                  { label: "MCP Servers", onClick: p.onOpenMcp },
-                  { label: "Memory", onClick: p.onOpenMemory },
-                  { label: p.artifactCount > 0 ? `Artifacts (${p.artifactCount})` : "Artifacts", onClick: () => p.onToggleDrawer("artifacts") },
+                  {
+                    label: p.workspaceView === "trail" ? "Back to Chat" : "Open Trail",
+                    onClick: () =>
+                      p.onChangeWorkspaceView(p.workspaceView === "trail" ? "chat" : "trail"),
+                  },
+                  ...(p.canExportMarkdown
+                    ? [{ label: "Export Markdown", onClick: p.onExportMarkdown }]
+                    : []),
+                  { label: "Settings", onClick: p.onOpenSettings },
+                  {
+                    label: p.artifactCount > 0 ? `Artifacts (${p.artifactCount})` : "Artifacts",
+                    onClick: () => p.onToggleDrawer("artifacts"),
+                  },
                   { label: "Files", onClick: () => p.onToggleDrawer("files") },
-                  { label: p.dirtyCount > 0 ? `Diff (${p.dirtyCount})` : "Diff", onClick: () => p.onToggleDrawer("diff") },
+                  {
+                    label: p.dirtyCount > 0 ? `Diff (${p.dirtyCount})` : "Diff",
+                    onClick: () => p.onToggleDrawer("diff"),
+                  },
                 ]}
               />
             </HStack>
@@ -124,9 +175,23 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
         dividers={["bottom"]}
         startContent={
           <HStack gap={2} vAlign="center">
-            {p.activeTitle.length > 24
-              ? <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>{titleText}</Tooltip>
-              : titleText}
+            {p.workspaceView === "trail" && (
+              <Button
+                label="Chat"
+                tooltip="Back to chat"
+                variant="ghost"
+                size="sm"
+                icon={renderCompactIcon(ArrowLeftIcon)}
+                onClick={() => p.onChangeWorkspaceView("chat")}
+              />
+            )}
+            {p.activeTitle.length > 24 ? (
+              <Tooltip content={p.activeTitle} placement="below" hasHoverIndication={false}>
+                {titleText}
+              </Tooltip>
+            ) : (
+              titleText
+            )}
             {p.workspaceKind === "worktree" && p.worktreeBranch && (
               <WorktreeBadge
                 branch={p.worktreeBranch}
@@ -138,34 +203,25 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           </HStack>
         }
         centerContent={
-          <HStack gap={2} vAlign="center">
-            {p.liveActivityLabel && (
-              <Button
-                label={p.liveActivityLabel} tooltip="클릭하여 Trail에서 현재 실행 단계 보기" variant="secondary" size="sm"
-                icon={<StatusDot variant={p.isStreaming ? "accent" : "warning"} label="Active step" isPulsing={p.isStreaming} />}
-                onClick={p.onFocusTrail}
-              />
-            )}
-            <SegmentedControl
-              label="Workspace view" size="sm" value={p.workspaceView}
-              onChange={(val) => p.onChangeWorkspaceView(val as WorkspaceView)}
-            >
-              <SegmentedControlItem value="chat" label="Chat" />
-              <SegmentedControlItem value="trail" label="Trail" />
-            </SegmentedControl>
-          </HStack>
+          p.liveActivityLabel ? (
+            <Button
+              label={p.liveActivityLabel}
+              tooltip="클릭하여 Trail에서 현재 실행 단계 보기"
+              variant="secondary"
+              size="sm"
+              icon={
+                <StatusDot
+                  variant={p.isStreaming ? "accent" : "warning"}
+                  label="Active step"
+                  isPulsing={p.isStreaming}
+                />
+              }
+              onClick={p.onFocusTrail}
+            />
+          ) : undefined
         }
         endContent={
           <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
-            <Button
-              label="Search"
-              tooltip="Search sessions, files, and code"
-              size="sm"
-              variant="ghost"
-              icon={renderCompactIcon(MagnifyingGlassIcon)}
-              endContent={<Kbd keys="mod+k" />}
-              onClick={p.onOpenCommandPalette}
-            />
             {p.canExportMarkdown && (
               <IconButton
                 label="Export session as Markdown"
@@ -178,15 +234,17 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
             )}
             {(["files", "diff", "artifacts"] as const).map((tab) => (
               <Button
-                key={tab} label={DRAWER_TITLES[tab]} size="sm"
+                key={tab}
+                label={DRAWER_TITLES[tab]}
+                size="sm"
                 variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
                 icon={renderCompactIcon(DRAWER_ICONS[tab])}
                 endContent={
-                  tab === "diff" && p.dirtyCount > 0
-                    ? <Badge label={String(p.dirtyCount)} variant="info" />
-                    : tab === "artifacts" && p.artifactCount > 0
-                      ? <Badge label={String(p.artifactCount)} variant="neutral" />
-                      : undefined
+                  tab === "diff" && p.dirtyCount > 0 ? (
+                    <Badge label={String(p.dirtyCount)} variant="info" />
+                  ) : tab === "artifacts" && p.artifactCount > 0 ? (
+                    <Badge label={String(p.artifactCount)} variant="neutral" />
+                  ) : undefined
                 }
                 onClick={() => p.onToggleDrawer(tab)}
               />

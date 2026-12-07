@@ -29,6 +29,7 @@ class _UpdateReq(BaseModel):
     title: str | None = None
     workspace_path: str | None = None
     mode: e.RunMode | None = None
+    is_pinned: bool | None = None
 
 
 class _MergeWorktreeReq(BaseModel):

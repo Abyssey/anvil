@@ -6,8 +6,8 @@ import {
 import { useHotkeys } from "@astryxdesign/core/hooks";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
-import { ConfirmAlert, useMediaQuery } from "@/shared/ui";
-import { useAgentStore, useArtifactsStore, useMcpStore } from "@/features/agent";
+import { ConfirmAlert, RenameDialog, useMediaQuery } from "@/shared/ui";
+import { useAgentStore, useArtifactsStore } from "@/features/agent";
 import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
 import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
 import {
@@ -17,9 +17,10 @@ import {
 import { useSkillsStore } from "@/features/skills";
 import {
   compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
-  loadOlderMessages, mergeSessionWorktree, removeProject, removeQueuedMessage, removeSession, resumeInterrupt,
-  revertFromMessage, selectProject, selectSession, sendMessage, sendQueuedMessageNow, setMode,
-  setSessionWorkspaceMode, steerMessage, steerQueuedMessage, stopStream,
+  loadOlderMessages, mergeSessionWorktree, removeProject, removeQueuedMessage, removeSession,
+  renameProject, renameSession, resumeInterrupt, revertFromMessage, selectProject, selectSession,
+  sendMessage, sendQueuedMessageNow, setMode, setSessionWorkspaceMode, steerMessage,
+  steerQueuedMessage, stopStream, toggleProjectPin, toggleSessionPin,
 } from "@/app/orchestration/workbenchActions";
 import { useWorkbenchUiStore, type WorkspaceView } from "@/app/workbenchUiStore";
 import { RightInspectorDrawer } from "./RightInspectorDrawer";
@@ -46,10 +47,8 @@ export function WorkspaceShell() {
   const settings = useAgentStore((s) => s.settings);
   const artifacts = useArtifactsStore((s) => s.artifacts);
   const setActiveArtifactTab = useArtifactsStore((s) => s.setActiveArtifactTab);
-  const mcpServers = useMcpStore((s) => s.servers);
   const installedSkills = useSkillsStore((s) => s.installedSkills);
   const enabledSkills = installedSkills.filter((s) => s.enabled !== false);
-  const enabledMcpCount = mcpServers.filter((s) => s.enabled).length;
 
   const ui = useWorkbenchUiStore();
   const { effectiveDark, toggleColorMode } = useColorMode();
@@ -57,6 +56,7 @@ export function WorkspaceShell() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [pendingSessionDelete, setPendingSessionDelete] = useState<Session | null>(null);
   const [pendingProjectDelete, setPendingProjectDelete] = useState<Project | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ kind: "project"; item: Project } | { kind: "session"; item: Session } | null>(null);
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
   const [isSwitchingWorkspaceMode, setIsSwitchingWorkspaceMode] = useState(false);
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
@@ -131,18 +131,29 @@ export function WorkspaceShell() {
 
   const sidebarNode = (
     <SidebarNav
-      displayProjects={displayProjects} canDeleteProject={projects.length > 1} activeProjectId={activeProjectId}
-      workspacePath={workspacePath} workspaceError={workspaceError} sessions={sessions} activeSessionId={activeSession?.id ?? null}
-      skillsOpen={ui.skillsOpen} mcpOpen={ui.mcpOpen} memoryOpen={ui.memoryOpen} settingsOpen={ui.settingsOpen}
-      enabledSkillsCount={enabledSkills.length} enabledMcpCount={enabledMcpCount}
-      isLlmConfigured={configured} modelName={settings.model} effectiveDark={effectiveDark}
-      onCloseMobileNav={() => setMobileSidebarOpen(false)} onOpenAddProject={ui.openAddProject}
-      onCreateSession={(pid) => void createNewSession(pid)} onSelectSession={(sid) => void selectSession(sid)}
+      displayProjects={displayProjects}
+      canDeleteProject={projects.length > 1}
+      activeProjectId={activeProjectId}
+      workspacePath={workspacePath}
+      workspaceError={workspaceError}
+      sessions={sessions}
+      activeSessionId={activeSession?.id ?? null}
+      settingsOpen={ui.settingsTab !== null}
+      effectiveDark={effectiveDark}
+      onCloseMobileNav={() => setMobileSidebarOpen(false)}
+      onOpenCommandPalette={ui.openCommandPalette}
+      onOpenAddProject={ui.openAddProject}
+      onCreateSession={(pid) => void createNewSession(pid)}
+      onSelectSession={(sid) => void selectSession(sid)}
       onSelectProject={(pid) => void selectProject(pid)}
-      onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
+      onRequestRenameProject={(project) => setRenameTarget({ kind: "project", item: project })}
+      onTogglePinProject={(project) => void toggleProjectPin(project.id, !project.is_pinned)}
       onRequestDeleteProject={(project) => setPendingProjectDelete(project)}
-      onOpenSkills={ui.openSkills} onOpenMcp={ui.openMcp} onOpenMemory={ui.openMemory}
-      onOpenSettings={ui.openSettings} onToggleColorMode={toggleColorMode}
+      onRequestRenameSession={(session) => setRenameTarget({ kind: "session", item: session })}
+      onTogglePinSession={(session) => void toggleSessionPin(session.id, !session.is_pinned)}
+      onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
+      onOpenSettings={() => ui.openSettings()}
+      onToggleColorMode={toggleColorMode}
     />
   );
 
@@ -184,7 +195,8 @@ export function WorkspaceShell() {
     <MessageStream
       composerProps={composerProps} workspacePath={workspacePath} isLlmConfigured={configured}
       isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"} onLoadOlderMessages={loadOlderMessages}
-      onRevertFromMessage={revertFromMessage} onOpenSettings={ui.openSettings} onOpenPlanArtifact={openArtifactsPlan}
+      onRevertFromMessage={revertFromMessage} onOpenSettings={() => ui.openSettings()}
+      onOpenPlanArtifact={openArtifactsPlan} onInspectTrail={() => ui.focusTrailNode("")}
       workspaceKind={workspaceKind} showWorkspaceModePicker={showWorkspacePicker}
       isSwitchingWorkspaceMode={isSwitchingWorkspaceMode} onSetWorkspaceMode={handleSetWorkspaceMode}
       sessionNotice={sessionNotice} onDismissNotice={dismissNotice}
@@ -276,9 +288,7 @@ export function WorkspaceShell() {
                   onFocusTrail={() => ui.focusTrailNode("")}
                   onChangeWorkspaceView={ui.setWorkspaceView}
                   onToggleDrawer={toggleDrawer}
-                  onOpenSkills={ui.openSkills}
-                  onOpenMcp={ui.openMcp}
-                  onOpenMemory={ui.openMemory}
+                  onOpenSettings={() => ui.openSettings()}
                 />
               }
               content={
@@ -338,6 +348,33 @@ export function WorkspaceShell() {
           />
         </Suspense>
       )}
+      <RenameDialog
+        isOpen={renameTarget !== null}
+        title={renameTarget?.kind === "project" ? "Rename Project" : "Rename Session"}
+        label={renameTarget?.kind === "project" ? "Project Name" : "Session Title"}
+        initialValue={
+          renameTarget
+            ? renameTarget.kind === "project"
+              ? renameTarget.item.name
+              : renameTarget.item.title
+            : ""
+        }
+        maxLength={renameTarget?.kind === "project" ? 80 : 120}
+        helperText={
+          renameTarget?.kind === "project"
+            ? "Updates the display name in Anvil only; your disk folder is unchanged."
+            : undefined
+        }
+        onClose={() => setRenameTarget(null)}
+        onSubmit={async (nextValue) => {
+          if (!renameTarget) return;
+          if (renameTarget.kind === "project") {
+            await renameProject(renameTarget.item.id, nextValue);
+          } else {
+            await renameSession(renameTarget.item.id, nextValue);
+          }
+        }}
+      />
     </AppShell>
   );
 }

@@ -244,7 +244,8 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     });
 
     renderShell();
-    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    expect(screen.queryByText("Merge")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Merge worktree" }));
 
     await waitFor(() => expect(previewSpy).toHaveBeenCalledWith("sess-1"));
     expect(await screen.findByText("Merge Worktree")).toBeTruthy();
@@ -290,7 +291,7 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
 
     const mergeSpy = vi.spyOn(sessionsApi, "mergeWorktree");
     renderShell();
-    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    fireEvent.click(screen.getByRole("button", { name: "Merge worktree" }));
 
     expect(await screen.findByText("병합 충돌이 감지되었습니다")).toBeTruthy();
     const submitBtn = screen.getByRole("button", { name: "Squash & Merge" });

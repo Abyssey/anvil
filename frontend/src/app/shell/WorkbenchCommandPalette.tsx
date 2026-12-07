@@ -70,6 +70,9 @@ export function WorkbenchCommandPalette({
     addAction("action:memory", "Project Memory", "Edit per-project persistent memory notes", "Memory", () => {
       ui.openMemory();
     });
+    addAction("action:trail", "Open Execution Trail", "Inspect tool timeline and execution graph", "Trail", () => {
+      ui.focusTrailNode("");
+    });
     addAction("action:diff", "Open Git Diff Drawer", "Inspect working tree changes", "Drawer", () => {
       ui.setRightDrawerTab("diff");
       void useWorkspaceStore.getState().refreshDiff();

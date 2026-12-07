@@ -3,7 +3,7 @@ import { isLLMConfigured } from "@/shared/settings";
 import { formatErrorMessage } from "@/shared/errors";
 import { useAgentStore } from "@/features/agent";
 import { artifactsApi, useArtifactsStore } from "@/features/agent";
-import { type Project, useProjectsStore } from "@/features/workspace";
+import { type Project, projectsApi, useProjectsStore } from "@/features/workspace";
 import {
   mergeMessagePage,
   type RunMode,
@@ -256,6 +256,42 @@ export async function setMode(nextMode: RunMode): Promise<void> {
   } catch (err) {
     if (useSessionsStore.getState().activeSession?.id === cur.id) useSessionsStore.getState().setMode(cur.mode ?? prevMode);
     useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to update execution mode"));
+  }
+}
+
+export async function renameSession(sessionId: string, title: string): Promise<void> {
+  const updated = await sessionsApi.updateSession(sessionId, { title });
+  const sess = useSessionsStore.getState();
+  if (sess.activeSession?.id === updated.id) sess.applyActiveSession(updated);
+  else sess.upsertSession(updated);
+}
+
+export async function toggleSessionPin(sessionId: string, isPinned: boolean): Promise<void> {
+  try {
+    const updated = await sessionsApi.updateSession(sessionId, { is_pinned: isPinned });
+    const sess = useSessionsStore.getState();
+    if (sess.activeSession?.id === updated.id) sess.applyActiveSession(updated);
+    else sess.upsertSession(updated);
+  } catch (err) {
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to update session pin"));
+  }
+}
+
+export async function renameProject(projectId: string, name: string): Promise<void> {
+  const updated = await projectsApi.updateProject(projectId, { name });
+  useProjectsStore.getState().upsertProject(updated);
+  const ws = useWorkspaceStore.getState();
+  if (ws.workspacePath === updated.path && ws.workspaceInfo) {
+    ws.setWorkspace(updated.path, { ...ws.workspaceInfo, name: updated.name });
+  }
+}
+
+export async function toggleProjectPin(projectId: string, isPinned: boolean): Promise<void> {
+  try {
+    const updated = await projectsApi.updateProject(projectId, { is_pinned: isPinned });
+    useProjectsStore.getState().upsertProject(updated);
+  } catch (err) {
+    useSessionsStore.getState().setStreamError(formatErrorMessage(err, "Failed to update project pin"));
   }
 }
 

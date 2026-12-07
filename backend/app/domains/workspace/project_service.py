@@ -87,7 +87,7 @@ class ProjectService:
         try:
             workspace_info = await self._validate_workspace(project.path)
             updates = {
-                "name": workspace_info.name,
+                "name": project.name.strip() or workspace_info.name,
                 "is_git_repo": workspace_info.is_git_repo,
                 "branch": workspace_info.branch,
             }
@@ -126,6 +126,28 @@ class ProjectService:
         if project_id:
             return await self._repo.get_project(project_id)
         return await self.create_project(workspace_path or str(self._default_workspace_path))
+
+    async def update_project(
+        self, project_id: str, *, name: str | None = None, is_pinned: bool | None = None
+    ) -> e.Project:
+        project = await self._repo.get_project(project_id)
+        clean_name: str | None = None
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise DomainError(
+                    "Project name cannot be empty.", status_code=422, code="INVALID_PROJECT_NAME"
+                )
+            if len(clean_name) > 80:
+                raise DomainError(
+                    "Project name must be 80 characters or fewer.",
+                    status_code=422,
+                    code="INVALID_PROJECT_NAME",
+                )
+        if clean_name is None and is_pinned is None:
+            return await self._sync_project_meta(project)
+        updated = await self._repo.patch_project(project, name=clean_name, is_pinned=is_pinned)
+        return await self._sync_project_meta(updated)
 
     def _assert_workspace_deletable(
         self, project: e.Project, all_projects: list[e.Project]

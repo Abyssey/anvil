@@ -18,7 +18,8 @@ from backend.app.shared.sqlite import SQLiteDatabase
 _STAMPS = frozenset({"passed", "failed", "none", "not_needed"})
 _SESS_COLS = (
     "(id,project_id,title,workspace_path,workspace_kind,source_workspace_path,"
-    "worktree_branch,worktree_base_commit,mode,status,pending_interrupt_json,created_at,updated_at)"
+    "worktree_branch,worktree_base_commit,mode,status,is_pinned,"
+    "pending_interrupt_json,created_at,updated_at)"
 )
 _MSG_COLS = "(id,session_id,role,content,thinking,tool_calls_json,metadata_json,created_at)"
 
@@ -76,12 +77,15 @@ class SQLiteSessionRepository:
             return int(row["rowid"]) if (row := await cur.fetchone()) else None
 
     async def list_sessions(self) -> list[e.Session]:
-        rows = await self._db.fetch_all("SELECT * FROM sessions ORDER BY updated_at DESC")
+        rows = await self._db.fetch_all(
+            "SELECT * FROM sessions ORDER BY is_pinned DESC, updated_at DESC"
+        )
         return [self._to_session(row) for row in rows]
 
     async def list_sessions_for_project(self, project_id: str) -> list[e.Session]:
         rows = await self._db.fetch_all(
-            "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC", (project_id,)
+            "SELECT * FROM sessions WHERE project_id = ? ORDER BY is_pinned DESC, updated_at DESC",
+            (project_id,),
         )
         return [self._to_session(row) for row in rows]
 
@@ -93,10 +97,11 @@ class SQLiteSessionRepository:
             session.id, session.project_id, session.title, session.workspace_path,
             session.workspace_kind, session.source_workspace_path, session.worktree_branch,
             session.worktree_base_commit, session.mode.value, session.status.value,
-            pending_json, session.created_at.isoformat(), session.updated_at.isoformat(),
+            int(session.is_pinned), pending_json,
+            session.created_at.isoformat(), session.updated_at.isoformat(),
         )
         await self._db.execute(
-            f"INSERT INTO sessions {_SESS_COLS} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", values
+            f"INSERT INTO sessions {_SESS_COLS} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values
         )
         return session
 
@@ -115,6 +120,8 @@ class SQLiteSessionRepository:
                 db_cols["pending_interrupt_json"] = (
                     v.model_dump_json() if isinstance(v, e.PendingInterrupt) else None
                 )
+            elif k == "is_pinned":
+                db_cols["is_pinned"] = int(bool(v))
             else:
                 db_cols[k] = v.value if isinstance(v, StrEnum) else v
         sets = ", ".join(f"{col}=?" for col in db_cols)
@@ -216,4 +223,5 @@ class SQLiteSessionRepository:
         raw = d.pop("pending_interrupt_json", None)
         d["pending_interrupt"] = e.PendingInterrupt.model_validate_json(raw) if raw else None
         d["workspace_kind"] = d.get("workspace_kind") or "local"
+        d["is_pinned"] = bool(d.get("is_pinned", False))
         return e.Session.model_validate(d)

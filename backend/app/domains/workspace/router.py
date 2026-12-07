@@ -25,11 +25,23 @@ async def list_projects(svc: deps.ProjectServiceDep) -> list[e.Project]:
     return await svc.list_projects()
 
 
+class UpdateProjectRequest(BaseModel):
+    name: str | None = None
+    is_pinned: bool | None = None
+
+
 @projects_router.post("", status_code=status.HTTP_201_CREATED)
 async def create_project(
     path: Annotated[str, Body(embed=True, min_length=1)], svc: deps.ProjectServiceDep
 ) -> e.Project:
     return await svc.create_project(path)
+
+
+@projects_router.patch("/{project_id}")
+async def update_project(
+    project_id: str, body: UpdateProjectRequest, svc: deps.ProjectServiceDep
+) -> e.Project:
+    return await svc.update_project(project_id, name=body.name, is_pinned=body.is_pinned)
 
 
 @projects_router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)

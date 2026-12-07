@@ -86,6 +86,15 @@ export interface SessionsStoreState {
   reset: () => void;
 }
 
+const sortSessions = (items: Session[]): Session[] =>
+  [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const tb = Date.parse(b.updated_at);
+    const ta = Date.parse(a.updated_at);
+    return Number.isFinite(tb) && Number.isFinite(ta) ? tb - ta : 0;
+  });
+
 const syncActiveFields = (
   s: SessionsStoreState,
   session: Session | null,
@@ -126,15 +135,17 @@ export const useSessionsStore = create<SessionsStoreState>((set, get) => ({
 
   setSessions: (sessions) =>
     set((s) => ({
-      sessions: sessions.map((item) =>
-        s.streamingBySession[item.id] && item.status !== "running"
-          ? { ...item, status: "running" as const }
-          : item,
+      sessions: sortSessions(
+        sessions.map((item) =>
+          s.streamingBySession[item.id] && item.status !== "running"
+            ? { ...item, status: "running" as const }
+            : item,
+        ),
       ),
     })),
   upsertSession: (session) =>
     set((s) => ({
-      sessions: [session, ...s.sessions.filter((x) => x.id !== session.id)],
+      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
     })),
   setSessionStatus: (sessionId, status, pendingInterrupt) =>
     set((s) => {
@@ -158,7 +169,9 @@ export const useSessionsStore = create<SessionsStoreState>((set, get) => ({
       const effective = synced.activeSession ?? updated;
       return {
         ...synced,
-        sessions: s.sessions.map((item) => (item.id === updated.id ? effective : item)),
+        sessions: sortSessions(
+          s.sessions.map((item) => (item.id === updated.id ? effective : item)),
+        ),
       };
     }),
   setMessages: (messages) => set({ messages }),

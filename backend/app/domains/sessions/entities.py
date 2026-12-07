@@ -117,6 +117,7 @@ class Session(BaseModel):
     worktree_base_commit: str | None = None
     mode: RunMode = RunMode.ASK
     status: SessionStatus = SessionStatus.IDLE
+    is_pinned: bool = False
     pending_interrupt: PendingInterrupt | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)

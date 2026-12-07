@@ -3,6 +3,7 @@ import type { PendingWorktreeDelete } from "@/features/sessions";
 
 export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
 export type WorkspaceView = "chat" | "trail";
+export type SettingsTab = "llm" | "skills" | "mcp" | "memory";
 
 export interface TrailFocusRequest {
   nodeId: string;
@@ -10,27 +11,22 @@ export interface TrailFocusRequest {
 }
 
 export interface WorkbenchUiStoreState {
-  settingsOpen: boolean;
+  settingsTab: SettingsTab | null;
   addProjectOpen: boolean;
-  skillsOpen: boolean;
-  mcpOpen: boolean;
-  memoryOpen: boolean;
   commandPaletteOpen: boolean;
   workspaceView: WorkspaceView;
   rightDrawerTab: RightDrawerTab;
   trailFocusNode: TrailFocusRequest | null;
   pendingWorktreeDelete: PendingWorktreeDelete | null;
 
-  openSettings: () => void;
+  openSettings: (tab?: SettingsTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
   closeSettings: () => void;
   openAddProject: () => void;
   closeAddProject: () => void;
   openSkills: () => void;
-  closeSkills: () => void;
   openMcp: () => void;
-  closeMcp: () => void;
   openMemory: () => void;
-  closeMemory: () => void;
   openCommandPalette: () => void;
   closeCommandPalette: () => void;
   toggleCommandPalette: () => void;
@@ -42,27 +38,22 @@ export interface WorkbenchUiStoreState {
 }
 
 export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
-  settingsOpen: false,
+  settingsTab: null,
   addProjectOpen: false,
-  skillsOpen: false,
-  mcpOpen: false,
-  memoryOpen: false,
   commandPaletteOpen: false,
   workspaceView: "chat",
   rightDrawerTab: "files",
   trailFocusNode: null,
   pendingWorktreeDelete: null,
 
-  openSettings: () => set({ settingsOpen: true }),
-  closeSettings: () => set({ settingsOpen: false }),
+  openSettings: (tab = "llm") => set({ settingsTab: tab }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+  closeSettings: () => set({ settingsTab: null }),
   openAddProject: () => set({ addProjectOpen: true }),
   closeAddProject: () => set({ addProjectOpen: false }),
-  openSkills: () => set({ skillsOpen: true }),
-  closeSkills: () => set({ skillsOpen: false }),
-  openMcp: () => set({ mcpOpen: true }),
-  closeMcp: () => set({ mcpOpen: false }),
-  openMemory: () => set({ memoryOpen: true }),
-  closeMemory: () => set({ memoryOpen: false }),
+  openSkills: () => set({ settingsTab: "skills" }),
+  openMcp: () => set({ settingsTab: "mcp" }),
+  openMemory: () => set({ settingsTab: "memory" }),
   openCommandPalette: () => set({ commandPaletteOpen: true }),
   closeCommandPalette: () => set({ commandPaletteOpen: false }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
@@ -76,11 +67,8 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   setPendingWorktreeDelete: (pendingWorktreeDelete) => set({ pendingWorktreeDelete }),
   reset: () =>
     set({
-      settingsOpen: false,
+      settingsTab: null,
       addProjectOpen: false,
-      skillsOpen: false,
-      mcpOpen: false,
-      memoryOpen: false,
       commandPaletteOpen: false,
       workspaceView: "chat",
       rightDrawerTab: "files",
