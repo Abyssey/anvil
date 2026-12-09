@@ -2,8 +2,6 @@ import { useEffect, useRef } from "react";
 import {
   Badge,
   Card,
-  HStack,
-  Kbd,
   List,
   ListItem,
   ScrollableArea,
@@ -53,16 +51,11 @@ export function SlashCommandMenu({ items, activeIndex, onSelect }: SlashCommandM
   return (
     <Card padding={1.5} elevation="med" width="100%">
       <VStack ref={listContainerRef} gap={1} width="100%">
-        <HStack hAlign="between" vAlign="center" paddingInline={2} paddingBlock={1} width="100%">
+        <VStack paddingInline={2} paddingBlock={1} width="100%">
           <Text type="supporting" weight="semibold" color="secondary">
             Slash Commands
           </Text>
-          <HStack gap={1} vAlign="center">
-            <Kbd keys="↑↓" />
-            <Kbd keys="Tab" />
-            <Kbd keys="Enter" />
-          </HStack>
-        </HStack>
+        </VStack>
         {items.length > 5 ? (
           <ScrollableArea axis="block" label="Slash commands" overscroll="contain" height={240}>
             {listEl}
