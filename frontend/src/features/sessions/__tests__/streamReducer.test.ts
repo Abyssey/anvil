@@ -113,8 +113,14 @@ describe("streamReducer", () => {
       mentionedSkills: [],
     });
     expect(parseLeadingSkillMentions("/astryx   ", ["astryx"])).toEqual({
-      cleanedContent: "/astryx",
+      cleanedContent:
+        "선택한 스킬(/astryx)의 지침에 따라 현재 워크스페이스와 대화 맥락을 파악해 작업을 수행해줘.",
       mentionedSkills: ["astryx"],
+    });
+    expect(parseLeadingSkillMentions("/ui-improve /grill-me", ["ui-improve", "grill-me"])).toEqual({
+      cleanedContent:
+        "선택한 스킬(/ui-improve, /grill-me)의 지침에 따라 현재 워크스페이스와 대화 맥락을 파악해 작업을 수행해줘.",
+      mentionedSkills: ["ui-improve", "grill-me"],
     });
   });
 });

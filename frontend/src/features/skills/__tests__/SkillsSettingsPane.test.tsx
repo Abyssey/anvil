@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { ApiError } from "@/shared/http";
 import { skillsApi } from "../api";
-import { SkillsDialog } from "../components/SkillsDialog";
+import { SkillsSettingsPane } from "../components/SkillsSettingsPane";
 import { useSkillsStore } from "../store";
 import type { InstalledSkill } from "../types";
 
@@ -42,7 +42,7 @@ function seedSkillsStore() {
   return { refreshSpy };
 }
 
-describe("SkillsDialog", () => {
+describe("SkillsSettingsPane", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     useSkillsStore.getState().reset();
@@ -82,7 +82,7 @@ describe("SkillsDialog", () => {
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
@@ -161,7 +161,7 @@ describe("SkillsDialog", () => {
 
     const { container } = render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
@@ -248,7 +248,7 @@ describe("SkillsDialog", () => {
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
@@ -288,7 +288,7 @@ describe("SkillsDialog", () => {
     const { refreshSpy } = seedSkillsStore();
     const { rerender } = render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
@@ -299,14 +299,14 @@ describe("SkillsDialog", () => {
     useSkillsStore.setState({ installedSkills: [...DEFAULT_SKILLS] });
     rerender(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
     expect(refreshSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("closes cleanly via both footer Done and header Close buttons and exposes active tabpanel", async () => {
+  it("exposes active tabpanel across inner Skills tabs", async () => {
     seedSkillsStore();
     vi.spyOn(skillsApi, "browseSkillsCatalog").mockResolvedValue({
       tab: "all-time",
@@ -315,25 +315,17 @@ describe("SkillsDialog", () => {
       has_more: false,
       skills: [],
     });
-    const onClose = vi.fn();
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={onClose} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByRole("tabpanel")).toBeInTheDocument();
+    expect(screen.getByRole("tabpanel")).toBeInTheDocument();
 
-    fireEvent.click(within(dialog).getByRole("tab", { name: "Discover (skills.sh)" }));
-    await waitFor(() => expect(within(dialog).getByRole("tabpanel")).toBeInTheDocument());
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-    expect(onClose).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("tab", { name: "Discover (skills.sh)" }));
+    await waitFor(() => expect(screen.getByRole("tabpanel")).toBeInTheDocument());
   });
 
   it("inspects a GitHub URL, lets the user pick skills, previews, and batch installs without skills.sh", async () => {
@@ -382,7 +374,7 @@ describe("SkillsDialog", () => {
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <SkillsDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <SkillsSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 

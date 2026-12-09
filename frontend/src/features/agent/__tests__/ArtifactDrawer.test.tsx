@@ -58,4 +58,62 @@ describe("ArtifactDrawer plan version selector", () => {
     expect(await screen.findByText(/Initial draft steps\./)).toBeInTheDocument();
     expect(screen.getByText(/Archived plan version v1/i)).toBeInTheDocument();
   });
+
+  it("syncs default save path per artifact tab until customized by the user", async () => {
+    useArtifactsStore.setState({
+      activeArtifactTab: "implementation_plan",
+      artifacts: {
+        artifacts: [
+          {
+            kind: "implementation_plan",
+            title: "Plan",
+            content: "# Plan",
+            updated_at: "2026-12-09T00:00:00Z",
+          },
+          {
+            kind: "task",
+            title: "Tasks",
+            content: "- [x] Done",
+            updated_at: "2026-12-09T00:00:00Z",
+          },
+          {
+            kind: "walkthrough",
+            title: "Walkthrough",
+            content: "# Summary",
+            updated_at: "2026-12-09T00:00:00Z",
+          },
+        ],
+        walkthrough_plan: null,
+        plan_versions: [],
+      },
+    });
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <ArtifactDrawer
+          activeSessionId="sess-paths"
+          isStreaming={false}
+          isPlanReviewPending={false}
+          onResumePlanReview={vi.fn()}
+          onSaveArtifactToWorkspace={vi.fn().mockResolvedValue("/repo/docs/PLAN.md")}
+          onJumpToDiffHunk={vi.fn().mockResolvedValue(undefined)}
+        />
+      </Theme>,
+    );
+
+    fireEvent.click(screen.getByText("Save to Workspace"));
+    const pathInput = screen.getByLabelText("Target workspace path");
+    expect(pathInput).toHaveValue("docs/PLAN.md");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Tasks" }));
+    expect(pathInput).toHaveValue("docs/TASKS.md");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Walkthrough" }));
+    expect(pathInput).toHaveValue("docs/WALKTHROUGH.md");
+
+    // Once edited manually, switching tabs preserves user's custom path
+    fireEvent.change(pathInput, { target: { value: "docs/CUSTOM.md" } });
+    fireEvent.click(screen.getByRole("tab", { name: "Plan" }));
+    expect(pathInput).toHaveValue("docs/CUSTOM.md");
+  });
 });

@@ -4,9 +4,7 @@ import { ModalFrame } from "@/shared/ui";
 import {
   LazyLlmSettingsPane,
   LazyMcpSettingsPane,
-  LazyUiQualitySettingsPane,
   useMcpStore,
-  useUiQualityStore,
 } from "@/features/agent";
 import { LazySkillsSettingsPane, useSkillsStore } from "@/features/skills";
 import { LazyProjectMemoryPane } from "@/features/workspace";
@@ -34,11 +32,6 @@ export function WorkbenchSettingsDialog({
   const baseId = useId();
   const enabledSkillsCount = useSkillsStore((s) => s.installedSkills.filter((sk) => sk.enabled !== false).length);
   const enabledMcpCount = useMcpStore((s) => s.servers.filter((srv) => srv.enabled).length);
-  const uiQualityMode = useUiQualityStore(
-    (s) => s.stateByProject[projectId || "__default"]?.mode ?? "off",
-  );
-  const uiQualityLabel =
-    uiQualityMode === "off" ? "UI Quality" : `UI Quality (${uiQualityMode})`;
   const currentTab: SettingsTab = activeTab ?? "llm";
 
   const paneFallback = (
@@ -83,7 +76,6 @@ export function WorkbenchSettingsDialog({
             label={enabledMcpCount > 0 ? `MCP (${enabledMcpCount})` : "MCP"}
           />
           <Tab value="memory" panelId={`${baseId}-memory`} label="Memory" />
-          <Tab value="ui_quality" panelId={`${baseId}-ui-quality`} label={uiQualityLabel} />
         </TabList>
         <Suspense fallback={paneFallback}>
           {currentTab === "llm" ? (
@@ -106,20 +98,12 @@ export function WorkbenchSettingsDialog({
                 projectId={projectId}
               />
             </VStack>
-          ) : currentTab === "memory" ? (
+          ) : (
             <VStack id={`${baseId}-memory`} role="tabpanel" width="100%">
               <LazyProjectMemoryPane
                 isActive={activeTab === "memory"}
                 workspacePath={workspacePath}
                 workspaceName={workspaceName}
-              />
-            </VStack>
-          ) : (
-            <VStack id={`${baseId}-ui-quality`} role="tabpanel" width="100%">
-              <LazyUiQualitySettingsPane
-                isActive={activeTab === "ui_quality"}
-                workspacePath={workspacePath}
-                projectId={projectId}
               />
             </VStack>
           )}

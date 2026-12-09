@@ -17,7 +17,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from backend.app.domains.agent import run_context as rc
-from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner, UiQualityMode
+from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner
 from backend.app.shared import fs
 from backend.app.shared.errors import PathEscapeError
 
@@ -38,7 +38,6 @@ def _resolve_target(workspace_path: Path, raw_path: object) -> Path | None:
 
 @dataclass
 class UiQualityTracker:
-    mode: UiQualityMode = "off"
     auto_fix: bool = True
     max_fix_rounds: int = 2
     modified_ui_files: set[Path] = field(default_factory=set)
@@ -65,7 +64,7 @@ class UiQualityMiddleware(AgentMiddleware):
         if (cat := rc.RunContext.current_or_none()) is None:
             return res
         tracker, runner = cat.ui_quality_tracker, cat.ui_quality_runner
-        if tracker is None or runner is None or tracker.mode == "off":
+        if tracker is None or runner is None:
             return res
         tname = str(request.tool_call.get("name") or "")
         if tname not in {"write_file", "edit_file"}:
@@ -84,7 +83,6 @@ class UiQualityMiddleware(AgentMiddleware):
         lint_res = await runner.lint_files(
             [real],
             workspace_root=cat.workspace_path,
-            mode=tracker.mode,
             auto_fix=tracker.auto_fix,
         )
         if lint_res.auto_fixed_files:
@@ -95,9 +93,7 @@ class UiQualityMiddleware(AgentMiddleware):
                 await cat.git_tracker.refresh()
 
         if lint_res.auto_fixed_files or lint_res.diagnostics:
-            feedback = lint_res.format_feedback(
-                heading=f"[UI Quality Guard · systomic:{tracker.mode}]",
-            )
+            feedback = lint_res.format_feedback(heading="[UI Quality Guard · systomic]")
             txt = res.content if isinstance(res.content, str) else str(res.content)
             return res.model_copy(
                 update={"content": f"{txt}\n\n{feedback}", "name": res.name or tname}
@@ -116,7 +112,7 @@ class UiQualityMiddleware(AgentMiddleware):
             return None
         tracker: UiQualityTracker | None = cat.ui_quality_tracker
         runner: SystomicRunner | None = cat.ui_quality_runner
-        if tracker is None or runner is None or tracker.mode == "off":
+        if tracker is None or runner is None:
             return None
         existing = await asyncio.to_thread(
             lambda: sorted(p for p in tracker.modified_ui_files if p.is_file())
@@ -127,7 +123,6 @@ class UiQualityMiddleware(AgentMiddleware):
         lint_res = await runner.lint_files(
             existing,
             workspace_root=cat.workspace_path,
-            mode=tracker.mode,
             auto_fix=False,
         )
         tracker.last_error_count = lint_res.error_count

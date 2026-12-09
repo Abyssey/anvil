@@ -199,13 +199,11 @@ export function MessageStream({
               />
             )}
             <Button
-              label={ONBOARDING_PROMPT}
+              label={ONBOARDING_LABEL}
               tooltip={ONBOARDING_PROMPT}
               variant="secondary"
               onClick={() => void composerProps.onSendMessage(ONBOARDING_PROMPT)}
-            >
-              {ONBOARDING_LABEL}
-            </Button>
+            />
           </VStack>
         ) : undefined}
       >

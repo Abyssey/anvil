@@ -10,6 +10,7 @@ import {
 } from "@astryxdesign/core";
 import type { SearchableItem, SearchSource } from "@astryxdesign/core/Typeahead";
 import { exportSessionAsMarkdown, useSessionsStore } from "@/features/sessions";
+import { useSkillsStore } from "@/features/skills";
 import { useProjectsStore, useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { createNewSession, selectSession } from "@/app/orchestration/workbenchActions";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
@@ -36,6 +37,7 @@ export function WorkbenchCommandPalette({
   const sessions = useSessionsStore((s) => s.sessions);
   const activeSession = useSessionsStore((s) => s.activeSession);
   const messages = useSessionsStore((s) => s.messages);
+  const installedSkills = useSkillsStore((s) => s.installedSkills);
 
   const actionsRef = useRef<Map<string, () => void>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
@@ -70,9 +72,6 @@ export function WorkbenchCommandPalette({
     addAction("action:memory", "Project Memory", "Edit per-project persistent memory notes", "Memory", () => {
       ui.openMemory();
     });
-    addAction("action:ui-quality", "UI Quality Guard", "Configure Systomic Oxlint + Stylelint guard per project", "UI Quality", () => {
-      ui.openUiQuality();
-    });
     addAction("action:trail", "Open Execution Trail", "Inspect tool timeline and execution graph", "Trail", () => {
       ui.focusTrailNode("");
     });
@@ -83,6 +82,25 @@ export function WorkbenchCommandPalette({
     addAction("action:files", "Open Files Drawer", "Browse workspace files", "Drawer", () => {
       ui.setRightDrawerTab("files");
     });
+
+    for (const sk of installedSkills) {
+      if (sk.enabled === false) continue;
+      const skillId = `skill:${sk.name}`;
+      map.set(skillId, () => {
+        const uiStore = useWorkbenchUiStore.getState();
+        if (uiStore.workspaceView !== "chat") uiStore.setWorkspaceView("chat");
+        useSessionsStore.getState().setComposerDraft(`/${sk.name} `);
+      });
+      items.push({
+        id: skillId,
+        label: `/${sk.name}`,
+        auxiliaryData: {
+          group: "Skills",
+          subtitle: sk.description || `Insert /${sk.name} skill`,
+          badge: "SKILL",
+        },
+      });
+    }
 
     for (const s of sessions.slice(0, 15)) {
       const sid = `session:${s.id}`;
@@ -102,7 +120,7 @@ export function WorkbenchCommandPalette({
 
     actionsRef.current = map;
     return items;
-  }, [activeProjectId, activeSession, messages, sessions]);
+  }, [activeProjectId, activeSession, installedSkills, messages, sessions]);
 
   const searchSource = useMemo<SearchSource<PaletteItem>>(() => ({
     cancel() {

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { projectsApi } from "../projectsApi";
-import { ProjectMemoryDialog } from "../components/ProjectMemoryDialog";
+import { ProjectMemoryPane } from "../components/ProjectMemoryPane";
 import { useProjectsStore } from "../projectsStore";
 
 function seedAlphaProject() {
@@ -26,17 +26,16 @@ function seedAlphaProject() {
 function renderMemoryDialog() {
   return render(
     <Theme theme={themes[defaultThemeSlug]}>
-      <ProjectMemoryDialog
-        isOpen
+      <ProjectMemoryPane
+        isActive
         workspacePath="/work/alpha-service"
         workspaceName="alpha-service"
-        onClose={vi.fn()}
       />
     </Theme>,
   );
 }
 
-describe("ProjectMemoryDialog", () => {
+describe("ProjectMemoryPane", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     useProjectsStore.getState().reset();
@@ -64,7 +63,7 @@ describe("ProjectMemoryDialog", () => {
 
     await screen.findByDisplayValue(/Run pytest -q/);
     expect(getSpy).toHaveBeenCalledWith("proj-alpha");
-    expect(screen.getByText(/Project Memory · alpha-service/)).toBeInTheDocument();
+    expect(screen.getByText("alpha-service")).toBeInTheDocument();
     expect(screen.getByText("Project-scoped")).toBeInTheDocument();
     expect(screen.getByText("Repo AGENTS.md detected")).toBeInTheDocument();
 

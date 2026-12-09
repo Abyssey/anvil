@@ -16,7 +16,6 @@ from backend.app.domains.agent import (
     ModelFactory,
     PromptInspector,
     SystomicRunner,
-    UiQualitySettingsStore,
     artifacts_router,
     open_checkpointer,
 )
@@ -77,17 +76,14 @@ def create_app(
                 project_settings_root=cfg.memories_root / "projects",
             )
             mcp_runtime = McpToolRuntime()
-            ui_quality_store = UiQualitySettingsStore(
-                project_settings_root=cfg.memories_root / "projects",
-            )
             ui_quality_runner = SystomicRunner(ui_lint_dir=cfg.ui_lint_dir)
             harness = DeepAgentHarness(
                 config=cfg, artifact_store=artifacts, model_factory=factory, checkpointer=cp,
                 global_skills_dir=cfg.skills_root, memories_root=cfg.memories_root,
                 get_disabled_skills=skills.get_disabled_skills,
+                is_guard_enabled=skills.is_guard_enabled,
                 mcp_store=mcp_store,
                 mcp_runtime=mcp_runtime,
-                ui_quality_store=ui_quality_store,
                 ui_quality_runner=ui_quality_runner,
             )
 
@@ -139,8 +135,6 @@ def create_app(
                 skill_store=skills,
                 mcp_store=mcp_store,
                 mcp_runtime=mcp_runtime,
-                ui_quality_store=ui_quality_store,
-                ui_quality_runner=ui_quality_runner,
             )
             logger.info("app.startup", extra={
                 "event": "app.startup", "version": APP_VERSION, "data_dir": str(cfg.data_dir),

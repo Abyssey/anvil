@@ -204,7 +204,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
 
     // 3. Trigger [6] Code Onboarding sample prompt
     const sampleBtn = await screen.findByRole("button", {
-      name: "이 프로젝트 구조와 핵심 의존성을 파악해서 온보딩 문서로 정리해줘",
+      name: "프로젝트 구조 분석 · 온보딩 문서 정리",
     });
     await act(async () => {
       fireEvent.click(sampleBtn);

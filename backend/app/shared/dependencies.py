@@ -20,8 +20,6 @@ if TYPE_CHECKING:
         McpToolRuntime,
         ModelFactory,
         PromptInspector,
-        SystomicRunner,
-        UiQualitySettingsStore,
     )
     from backend.app.domains.sessions import SessionService
     from backend.app.domains.skills import SkillStore
@@ -41,8 +39,6 @@ class AppContainer:
     skill_store: SkillStore
     mcp_store: McpConfigStore
     mcp_runtime: McpToolRuntime
-    ui_quality_store: UiQualitySettingsStore
-    ui_quality_runner: SystomicRunner
 
 
 def _attr(name: str) -> Callable[[Request], object]:
@@ -65,8 +61,4 @@ ModelFactoryDep = Annotated["ModelFactory", Depends(_attr("model_factory"))]
 SkillStoreDep = Annotated["SkillStore", Depends(get_skill_store)]
 McpConfigStoreDep = Annotated["McpConfigStore", Depends(_attr("mcp_store"))]
 McpToolRuntimeDep = Annotated["McpToolRuntime", Depends(_attr("mcp_runtime"))]
-UiQualitySettingsStoreDep = Annotated[
-    "UiQualitySettingsStore", Depends(_attr("ui_quality_store"))
-]
-SystomicRunnerDep = Annotated["SystomicRunner", Depends(_attr("ui_quality_runner"))]
 LLMCredentialsDep = Annotated[LLMCredentials, Depends(extract_llm_credentials)]

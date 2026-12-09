@@ -16,10 +16,6 @@ export type { DiffDrawerProps } from "./components/DiffDrawer";
 export const LazyFileExplorerDrawer = lazy(() =>
   import("./components/FileExplorerDrawer").then((m) => ({ default: m.FileExplorerDrawer })),
 );
-export const LazyProjectMemoryDialog = lazy(() =>
-  import("./components/ProjectMemoryDialog").then((m) => ({ default: m.ProjectMemoryDialog })),
-);
-export type { ProjectMemoryDialogProps } from "./components/ProjectMemoryDialog";
 export const LazyProjectMemoryPane = lazy(() =>
   import("./components/ProjectMemoryPane").then((m) => ({ default: m.ProjectMemoryPane })),
 );

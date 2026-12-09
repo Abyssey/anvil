@@ -172,6 +172,51 @@ class SkillStore:
                     )
         return frozenset()
 
+    def is_guard_enabled(
+        self,
+        project_id: str | None,
+        guard_name: str,
+        workspace_path: str | None = None,
+    ) -> bool:
+        """Return True if any enabled active skill declares `metadata.guard == guard_name`."""
+        roots: list[tuple[Path, Path]] = [(self._bundled_dir, self._bundled_dir)]
+        if self._global_dir != self._bundled_dir:
+            roots.append((self._global_dir, self._global_dir))
+        if workspace_path and workspace_path.strip():
+            ws = Path(workspace_path).expanduser().resolve()
+            if ws.is_dir():
+                roots.extend(
+                    ((ws / ".claude" / "skills", ws), (ws / ".agents" / "skills", ws))
+                )
+        active: dict[str, fm_mod.ParsedSkillFrontmatter] = {}
+        seen_roots: set[Path] = set()
+        for cand, bound in roots:
+            if cand.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                root = cand.resolve()
+                bound_res = bound.resolve()
+                if not root.is_dir() or not root.is_relative_to(bound_res) or root in seen_roots:
+                    continue
+                seen_roots.add(root)
+                for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    res = entry.resolve()
+                    md = res / "SKILL.md"
+                    is_valid_dir = res.is_dir() and res.is_relative_to(root)
+                    if not is_valid_dir or md.is_symlink() or not md.is_file():
+                        continue
+                    with contextlib.suppress(OSError, ValueError):
+                        if md.stat().st_size > fm_mod.MAX_SKILL_FILE_SIZE:
+                            continue
+                        raw_md = md.read_text("utf-8")
+                        fm = fm_mod.parse_skill_frontmatter(raw_md, strict_name=False)
+                        active[fm.name] = fm
+        for disabled_name in self.get_disabled_skills(project_id):
+            active.pop(disabled_name, None)
+        return any(fm.metadata.get("guard") == guard_name for fm in active.values())
+
     def set_skill_enabled(self, project_id: str, name: str, enabled: bool) -> list[str]:
         sname = _safe_name(name)
         path = self._settings_file(project_id)

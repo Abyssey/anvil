@@ -389,9 +389,13 @@ def test_no_web_ui_settings_exposed_for_data_dir_or_sqlite_journal_mode() -> Non
     settings_ts = (repo_root / "frontend" / "src" / "shared" / "settings.ts").read_text(
         encoding="utf-8"
     )
-    settings_dialog = (
-        repo_root / "frontend" / "src" / "features" / "agent" / "components" / "SettingsDialog.tsx"
+    llm_pane = (
+        repo_root / "frontend" / "src" / "features" / "agent" / "components" / "LlmSettingsPane.tsx"
+    ).read_text(encoding="utf-8")
+    workbench_dialog = (
+        repo_root / "frontend" / "src" / "app" / "shell" / "WorkbenchSettingsDialog.tsx"
     ).read_text(encoding="utf-8")
     for forbidden in ("DATA_DIR", "SQLITE_JOURNAL_MODE", "journalMode", "sqliteJournalMode"):
         assert forbidden not in settings_ts
-        assert forbidden not in settings_dialog
+        assert forbidden not in llm_pane
+        assert forbidden not in workbench_dialog

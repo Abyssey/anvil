@@ -25,7 +25,7 @@ export const useMcpStore = create<McpStoreState>((set) => ({
       const servers = await mcpApi.listServers(workspacePath, projectId);
       set({ servers });
     } catch {
-      // Errors surfaced directly inside McpDialog when open
+      // Errors surfaced directly inside McpSettingsPane when open
     } finally {
       set({ isLoading: false });
     }

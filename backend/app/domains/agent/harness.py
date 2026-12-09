@@ -39,11 +39,7 @@ from backend.app.domains.agent.sandbox.checkpoints import CheckpointCapture, Tur
 from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
 from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
 from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
-from backend.app.domains.agent.sandbox.ui_quality import (
-    SystomicRunner,
-    UiQualitySettings,
-    UiQualitySettingsStore,
-)
+from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner
 from backend.app.domains.agent.sandbox.workspace_lease import WorkspaceLeaseRegistry
 from backend.app.domains.agent.stream_events import (
     HarnessEvent,
@@ -143,9 +139,9 @@ class DeepAgentHarness:
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         global_skills_dir: Path | None = None, memories_root: Path | None = None,
         get_disabled_skills: Callable[[str | None], frozenset[str]] | None = None,
+        is_guard_enabled: Callable[[str | None, str, str | None], bool] | None = None,
         mcp_store: McpConfigStore | None = None,
         mcp_runtime: McpToolRuntime | None = None,
-        ui_quality_store: UiQualitySettingsStore | None = None,
         ui_quality_runner: SystomicRunner | None = None,
         max_cached_graphs: int = 8,
     ) -> None:
@@ -155,9 +151,9 @@ class DeepAgentHarness:
         self._global_skills_dir = (global_skills_dir or config.skills_root).resolve()
         self._memories_root = (memories_root or config.memories_root).resolve()
         self._get_disabled_skills = get_disabled_skills
+        self._is_guard_enabled = is_guard_enabled
         self._mcp_store = mcp_store
         self._mcp_runtime = mcp_runtime or McpToolRuntime()
-        self._ui_quality_store = ui_quality_store
         self._ui_quality_runner = ui_quality_runner or SystomicRunner(
             ui_lint_dir=config.ui_lint_dir
         )
@@ -338,7 +334,7 @@ class DeepAgentHarness:
         *,
         mcp_read_only_tools: frozenset[str] = frozenset(),
         extra_secrets: Sequence[str] = (),
-        ui_quality_settings: UiQualitySettings | None = None,
+        systomic_enabled: bool = False,
     ) -> rc.RunCatalog:
         resolved_workspace = request.workspace_path.resolve()
         memory_dir: Path | None = None
@@ -381,17 +377,13 @@ class DeepAgentHarness:
             ),
             verification_tracker=verification.VerificationTracker() if is_coding_mode else None,
             ui_quality_tracker=(
-                ui_quality_mw.UiQualityTracker(
-                    mode=ui_quality_settings.mode,
-                    auto_fix=ui_quality_settings.auto_fix,
-                    max_fix_rounds=ui_quality_settings.max_fix_rounds,
-                )
-                if is_coding_mode
-                and ui_quality_settings is not None
-                and ui_quality_settings.mode != "off"
+                ui_quality_mw.UiQualityTracker()
+                if is_coding_mode and systomic_enabled
                 else None
             ),
-            ui_quality_runner=self._ui_quality_runner if is_coding_mode else None,
+            ui_quality_runner=(
+                self._ui_quality_runner if is_coding_mode and systomic_enabled else None
+            ),
             steering_inbox=[],
             cjk_allowance=allowance,
             loop_tracker=loop_guard.LoopTracker(),
@@ -459,10 +451,15 @@ class DeepAgentHarness:
             for v in (*srv.env.values(), *srv.headers.values())
             if isinstance(v, str) and len(v) >= 4
         )
-        ui_settings = (
-            await asyncio.to_thread(self._ui_quality_store.get_settings, request.project_id)
-            if request.mode in {"plan", "auto"} and self._ui_quality_store is not None
-            else None
+        systomic_enabled = (
+            await asyncio.to_thread(
+                self._is_guard_enabled,
+                request.project_id,
+                "systomic",
+                str(request.workspace_path),
+            )
+            if request.mode in {"plan", "auto"} and self._is_guard_enabled is not None
+            else (request.mode in {"plan", "auto"})
         )
         async with self._mcp_runtime.open_session_tools(
             active_mcp, mode=mode
@@ -473,7 +470,7 @@ class DeepAgentHarness:
                 cjk_texts,
                 mcp_read_only_tools=mcp_ro_names,
                 extra_secrets=mcp_secrets,
-                ui_quality_settings=ui_settings,
+                systomic_enabled=systomic_enabled,
             )
             async for event in self._run_graph_stream(
                 request, graph, catalog, graph_input

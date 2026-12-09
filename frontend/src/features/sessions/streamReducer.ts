@@ -210,5 +210,9 @@ export function parseLeadingSkillMentions(
     if (!mentionedSkills.includes(m[1])) mentionedSkills.push(m[1]);
     remaining = (m[2] ?? "").trim();
   }
-  return { cleanedContent: remaining || input.trim(), mentionedSkills };
+  const fallback =
+    mentionedSkills.length > 0
+      ? `선택한 스킬(${mentionedSkills.map((s) => `/${s}`).join(", ")})의 지침에 따라 현재 워크스페이스와 대화 맥락을 파악해 작업을 수행해줘.`
+      : input.trim();
+  return { cleanedContent: remaining || fallback, mentionedSkills };
 }

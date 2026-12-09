@@ -2,7 +2,7 @@ import { Theme } from "@astryxdesign/core/theme";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
-import { uiQualityApi, useAgentStore, useArtifactsStore } from "@/features/agent";
+import { useAgentStore, useArtifactsStore } from "@/features/agent";
 import { useProjectsStore, useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { AddProjectDialog } from "@/features/workspace/components/AddProjectDialog";
 import { useSessionsStore } from "@/features/sessions";
@@ -295,7 +295,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(screen.getByText("Configure your LLM endpoint")).toBeInTheDocument();
 
     const onboardingBtn = screen.getByRole("button", {
-      name: "이 프로젝트 구조와 핵심 의존성을 파악해서 온보딩 문서로 정리해줘",
+      name: "프로젝트 구조 분석 · 온보딩 문서 정리",
     });
     fireEvent.click(onboardingBtn);
     expect(mockedActions.sendMessage).toHaveBeenCalledTimes(1);
@@ -498,35 +498,17 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Artifacts" }));
     expect(useWorkbenchUiStore.getState().rightDrawerTab).toBe("artifacts");
 
-    // Clicking Settings opens the unified 5-tab modal (LLM, Skills, MCP, Memory, UI Quality)
-    vi.spyOn(uiQualityApi, "getState").mockResolvedValue({
-      project_id: "proj-1",
-      mode: "off",
-      auto_fix: true,
-      max_fix_rounds: 2,
-      sidecar_available: true,
-      oxlint_available: true,
-      stylelint_available: true,
-      systomic_version: "0.4.0",
-      target_has_custom_config: false,
-      setup_hint: null,
-    });
+    // Clicking Settings opens the unified 4-tab modal (LLM, Skills, MCP, Memory) without a separate UI Quality tab
     fireEvent.click(settingsBtn);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("tab", { name: "LLM" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "Skills (1)" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "MCP" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "Memory" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("tab", { name: "UI Quality" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("tab", { name: /UI Quality/i })).not.toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("tab", { name: "Skills (1)" }));
     expect(useWorkbenchUiStore.getState().settingsTab).toBe("skills");
-
-    fireEvent.click(within(dialog).getByRole("tab", { name: "UI Quality" }));
-    expect(useWorkbenchUiStore.getState().settingsTab).toBe("ui_quality");
-    expect(
-      await within(dialog).findByText("Systomic v0.4.0 ready", {}, { timeout: 4000 }),
-    ).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(useWorkbenchUiStore.getState().settingsTab).toBeNull();
@@ -1463,23 +1445,37 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(compactBtn);
     expect(mockedActions.compactSession).toHaveBeenCalledTimes(1);
 
-    // Typing "/" opens slash command menu with /compact, /plan, /grill-me, and /verify
+    // Typing "/" opens slash command menu with /compact, /plan, and enabled skills (/grill-me, /verify)
     const input = screen.getByRole("textbox", { name: "Message input" });
     input.textContent = "/";
     fireEvent.input(input);
     expect(await screen.findByText("/compact [focus]")).toBeInTheDocument();
     expect(screen.getByText("/plan [요청]")).toBeInTheDocument();
-    expect(screen.getByText("/grill-me [주제]")).toBeInTheDocument();
+    expect(screen.getByText("/grill-me")).toBeInTheDocument();
     expect(screen.getByText("/verify")).toBeInTheDocument();
 
-    // Clicking /plan switches mode via setMode
-    fireEvent.click(screen.getByText("/plan [요청]"));
+    // Typing chained slash "/plan /ve" offers only remaining skill match "/verify"
+    input.textContent = "/plan /ve";
+    fireEvent.input(input);
+    expect(screen.getByText("/verify")).toBeInTheDocument();
+    expect(screen.queryByText("/plan [요청]")).not.toBeInTheDocument();
+
+    // Closing slash menu via "/" trigger button clears partial token cleanly back to "/plan "
+    const slashBtn = screen.getByRole("button", { name: "Slash commands" });
+    fireEvent.click(slashBtn);
+    expect(input).toHaveTextContent("/plan");
+    expect(screen.queryByText("Slash Commands")).not.toBeInTheDocument();
+
+    // Clicking /plan from "/" switches mode via setMode
+    input.textContent = "/";
+    fireEvent.input(input);
+    fireEvent.click(await screen.findByText("/plan [요청]"));
     expect(mockedActions.setMode).toHaveBeenCalledWith("plan");
 
-    // Submitting /grill-me directly triggers sendMessage with grill-me skill pin
+    // Submitting "/grill-me 로그인 구조 정리해줘" forwards full prompt to sendMessage uniformly
     input.textContent = "/grill-me 로그인 구조 정리해줘";
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
-    expect(mockedActions.sendMessage).toHaveBeenCalledWith("로그인 구조 정리해줘", ["grill-me"]);
+    expect(mockedActions.sendMessage).toHaveBeenCalledWith("/grill-me 로그인 구조 정리해줘");
   });
 });

@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 import { inferModelContextWindow, resolveContextWindow } from "@/shared/settings";
 import { computeContextUsage, formatCompactTokenCount } from "../contextUsage";
 import {
+  applySlashCompletion,
   buildSlashCommandList,
   filterSlashCommands,
+  getCompletedLeadingSlashNames,
   getSlashQuery,
   parseSlashCommandInvocation,
+  toggleSlashTriggerDraft,
 } from "../slashCommands";
 import type { ChatMessage } from "../types";
 
@@ -102,16 +105,34 @@ describe("context usage estimation and slash commands", () => {
     expect(formatCompactTokenCount(128_000)).toBe("128K");
   });
 
-  it("parses and filters built-in slash commands plus skills without duplicating grill-me", () => {
+  it("treats only /compact and /plan as built-in commands and scales uniformly across dynamic skills + chained slashes", () => {
     const items = buildSlashCommandList([
       { name: "grill-me", description: "Built-in grill-me" },
+      { name: "ui-improve", description: "UI quality guard skill" },
       { name: "verify", description: "Verification skill" },
     ]);
-    expect(items.map((i) => i.name)).toEqual(["compact", "plan", "grill-me", "verify"]);
+    expect(items.map((i) => ({ name: i.name, kind: i.kind }))).toEqual([
+      { name: "compact", kind: "command" },
+      { name: "plan", kind: "command" },
+      { name: "grill-me", kind: "skill" },
+      { name: "ui-improve", kind: "skill" },
+      { name: "verify", kind: "skill" },
+    ]);
     expect(getSlashQuery("/co")).toBe("co");
     expect(getSlashQuery("/compact focus")).toBeNull();
     expect(getSlashQuery("hello /co")).toBeNull();
-    expect(filterSlashCommands(items, "co").map((i) => i.name)).toEqual(["compact"]);
+    expect(getSlashQuery("/plan /ui")).toBe("ui");
+    expect(getSlashQuery("/plan /")).toBe("");
+    expect(getCompletedLeadingSlashNames("/plan /ui")).toEqual(new Set(["plan"]));
+    expect(
+      filterSlashCommands(items, "p", new Set(["plan"])).map((i) => i.name),
+    ).toEqual(["compact", "ui-improve"]);
+    expect(applySlashCompletion("/plan /ui", "/ui-improve")).toBe("/plan /ui-improve ");
+    expect(applySlashCompletion("/ui", "/ui-improve")).toBe("/ui-improve ");
+    expect(toggleSlashTriggerDraft("", false)).toBe("/");
+    expect(toggleSlashTriggerDraft("/", true)).toBe("");
+    expect(toggleSlashTriggerDraft("/plan ", false)).toBe("/plan /");
+    expect(toggleSlashTriggerDraft("/plan /ui", true)).toBe("/plan ");
 
     expect(parseSlashCommandInvocation("/compact JWT 예외만 남겨줘")).toEqual({
       kind: "compact",
@@ -121,10 +142,8 @@ describe("context usage estimation and slash commands", () => {
       kind: "plan",
       prompt: "auth 리팩터링",
     });
-    expect(parseSlashCommandInvocation("/grill-me")).toEqual({
-      kind: "grill-me",
-      prompt: "",
-    });
+    expect(parseSlashCommandInvocation("/grill-me")).toBeNull();
+    expect(parseSlashCommandInvocation("/ui-improve")).toBeNull();
     expect(parseSlashCommandInvocation("/verify run tests")).toBeNull();
   });
 });

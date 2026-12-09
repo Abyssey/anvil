@@ -1,4 +1,4 @@
-"""Tests for Systomic UI Quality Guard sidecar, settings store, middleware, and endpoints."""
+"""Tests for Systomic UI Quality Guard sidecar, monorepo resolution, skill binding & middleware."""
 
 from __future__ import annotations
 
@@ -6,20 +6,19 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from fastapi.testclient import TestClient
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from backend.app.domains.agent import run_context as rc
+from backend.app.domains.agent.artifacts.store import ArtifactStore
+from backend.app.domains.agent.harness import AgentRunRequest, DeepAgentHarness
 from backend.app.domains.agent.middleware.ui_quality import UiQualityMiddleware, UiQualityTracker
 from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
 from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
-from backend.app.domains.agent.sandbox.ui_quality import (
-    SystomicRunner,
-    UiQualitySettingsStore,
-    UiQualityUpdateRequest,
-)
-from backend.app.main import create_app
+from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner
+from backend.app.domains.skills.registry_client import SkillsShClient
+from backend.app.domains.skills.store import SkillStore
 from backend.app.shared.config import AppConfig
+from backend.app.shared.llm_credentials import LLMCredentials
 
 _REPO_UI_LINT = Path(__file__).resolve().parents[2] / "tools" / "ui-lint"
 
@@ -30,22 +29,6 @@ def _make_request(name: str, file_path: str) -> object:
             self.tool_call = {"id": "tc-1", "name": name, "args": {"file_path": file_path}}
 
     return _Req()
-
-
-def test_ui_quality_settings_store_defaults_and_isolation(tmp_path: Path) -> None:
-    store = UiQualitySettingsStore(project_settings_root=tmp_path / "projects")
-    default_cfg = store.get_settings("proj-a")
-    assert default_cfg.mode == "off"
-    assert default_cfg.auto_fix is True
-    assert default_cfg.max_fix_rounds == 2
-
-    saved = store.update_settings(
-        UiQualityUpdateRequest(project_id="proj-a", mode="balanced", auto_fix=False)
-    )
-    assert saved.mode == "balanced"
-    assert saved.auto_fix is False
-    assert store.get_settings("proj-a").mode == "balanced"
-    assert store.get_settings("proj-b").mode == "off"
 
 
 def test_systomic_sidecar_detects_and_autofixes_real_ui_defects(tmp_path: Path) -> None:
@@ -86,7 +69,7 @@ def test_systomic_sidecar_detects_and_autofixes_real_ui_defects(tmp_path: Path) 
 
     res = asyncio.run(
         runner.lint_files(
-            [tsx, css, py_file, util_ts], workspace_root=tmp_path, mode="balanced", auto_fix=True
+            [tsx, css, py_file, util_ts], workspace_root=tmp_path, auto_fix=True
         )
     )
     assert "src/BadCard.tsx" in res.checked_files
@@ -99,14 +82,14 @@ def test_systomic_sidecar_detects_and_autofixes_real_ui_defects(tmp_path: Path) 
     assert "systomic/concentric-radius" in rules
     assert "systomic/no-hardcoded-values" in rules
 
-    # Without --fix, focus-visible CSS and TSX violations appear as diagnostics
+    # Without --fix, focus-visible CSS and input-font-size appear as diagnostics
     css2 = src / "check_only.css"
     css2.write_text(
         ".link:focus { outline: none; }\ninput { font-size: 12px; }\n",
         encoding="utf-8",
     )
     res_check = asyncio.run(
-        runner.lint_files([css2], workspace_root=tmp_path, mode="balanced", auto_fix=False)
+        runner.lint_files([css2], workspace_root=tmp_path, auto_fix=False)
     )
     css_rules = {d.rule for d in res_check.diagnostics}
     assert "systomic/focus-visible" in css_rules
@@ -116,10 +99,88 @@ def test_systomic_sidecar_detects_and_autofixes_real_ui_defects(tmp_path: Path) 
     missing_runner = SystomicRunner(ui_lint_dir=tmp_path / "missing")
     assert missing_runner.check_status().available is False
     noop = asyncio.run(
-        missing_runner.lint_files([tsx], workspace_root=tmp_path, mode="balanced", auto_fix=True)
+        missing_runner.lint_files([tsx], workspace_root=tmp_path, auto_fix=True)
     )
     assert noop.unavailable_reason is not None
     assert noop.error_count == 0
+
+
+def test_systomic_monorepo_subpackage_discovery_and_relative_paths(tmp_path: Path) -> None:
+    runner = SystomicRunner(ui_lint_dir=_REPO_UI_LINT)
+    web_dir = tmp_path / "apps" / "web"
+    src_dir = web_dir / "src"
+    src_dir.mkdir(parents=True)
+    (web_dir / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    plugin_js = (_REPO_UI_LINT / "node_modules" / "systomic" / "lib" / "index.js").as_posix()
+    (web_dir / ".oxlintrc.json").write_text(
+        f'{{"jsPlugins": ["{plugin_js}"], "rules": {{"systomic/focus-visible": "error"}}}}\n',
+        encoding="utf-8",
+    )
+    card = src_dir / "Card.tsx"
+    card.write_text(
+        'export const Card = () => <button className="focus:outline-none">Go</button>;\n',
+        encoding="utf-8",
+    )
+
+    res = asyncio.run(runner.lint_files([card], workspace_root=tmp_path, auto_fix=False))
+    assert res.used_custom_config is True
+    assert res.checked_files == ("apps/web/src/Card.tsx",)
+    assert len(res.diagnostics) >= 1
+    assert res.diagnostics[0].file == "apps/web/src/Card.tsx"
+    assert res.diagnostics[0].rule == "systomic/focus-visible"
+
+
+def test_skill_store_guard_binding_and_per_project_disable(tmp_path: Path) -> None:
+    cfg = AppConfig.for_data_dir(tmp_path / ".data", ui_lint_dir=_REPO_UI_LINT)
+    store = SkillStore(
+        bundled_dir=cfg.bundled_skills_dir,
+        global_dir=tmp_path / "global-skills",
+        registry_client=SkillsShClient(),
+        project_settings_root=tmp_path / "projects",
+    )
+    assert store.is_guard_enabled("proj-a", "systomic") is True
+    assert store.is_guard_enabled("proj-a", "nonexistent-guard") is False
+
+    # Disabling ui-improve in proj-a turns off systomic only for proj-a
+    store.set_skill_enabled("proj-a", "ui-improve", False)
+    assert store.is_guard_enabled("proj-a", "systomic") is False
+    assert store.is_guard_enabled("proj-b", "systomic") is True
+
+    # Workspace skill declaring metadata.guard: systomic re-enables guard cleanly
+    ws = tmp_path / "repo"
+    custom = ws / ".claude" / "skills" / "custom-ui"
+    custom.mkdir(parents=True)
+    (custom / "SKILL.md").write_text(
+        "---\nname: custom-ui\ndescription: Custom UI rules\n"
+        "metadata:\n  guard: systomic\n---\nBody\n",
+        encoding="utf-8",
+    )
+    assert store.is_guard_enabled("proj-a", "systomic", str(ws)) is True
+
+    # Verify harness _build_run_catalog honours systomic_enabled flag & ShellGuard rules
+    sg = ShellGuard()
+    assert sg.is_verification_command("oxlint src/") is True
+    assert sg.is_verification_command("stylelint src/*.css") is True
+    assert sg.evaluate("oxlint src/", mode="auto").action.value == "allow"
+
+    harness = DeepAgentHarness(
+        config=cfg,
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+        is_guard_enabled=store.is_guard_enabled,
+        ui_quality_runner=SystomicRunner(ui_lint_dir=_REPO_UI_LINT),
+    )
+    req = AgentRunRequest(
+        session_id="s1",
+        workspace_path=ws,
+        mode="auto",
+        user_message="hi",
+        creds=LLMCredentials(base_url="http://localhost:8000/v1", model="m", api_key="k"),
+        project_id="proj-a",
+    )
+    cat_on = harness._build_run_catalog(req, [], systomic_enabled=True)
+    cat_off = harness._build_run_catalog(req, [], systomic_enabled=False)
+    assert cat_on.ui_quality_tracker is not None
+    assert cat_off.ui_quality_tracker is None
 
 
 def test_ui_quality_middleware_syncs_read_tracker_and_caps_after_agent_rounds(
@@ -143,7 +204,7 @@ def test_ui_quality_middleware_syncs_read_tracker_and_caps_after_agent_rounds(
 
     read_tracker = FileReadTracker()
     read_tracker.record(comp)
-    ui_tracker = UiQualityTracker(mode="balanced", auto_fix=True, max_fix_rounds=2)
+    ui_tracker = UiQualityTracker(auto_fix=True, max_fix_rounds=2)
     cat = rc.RunCatalog(
         session_id="sess-ui",
         workspace_path=ws,
@@ -165,7 +226,7 @@ def test_ui_quality_middleware_syncs_read_tracker_and_caps_after_agent_rounds(
                 AsyncMock(return_value=tool_msg),
             )
             assert isinstance(out, ToolMessage)
-            assert "[UI Quality Guard · systomic:balanced]" in str(out.content)
+            assert "[UI Quality Guard · systomic]" in str(out.content)
             assert "systomic/concentric-radius" in str(out.content)
             # FileReadTracker MUST remain valid right after --fix without stale-write false positive
             assert read_tracker.check_writable(comp) is None
@@ -184,44 +245,3 @@ def test_ui_quality_middleware_syncs_read_tracker_and_caps_after_agent_rounds(
             assert r3 is None
 
     asyncio.run(_run())
-
-
-def test_ui_quality_endpoints_and_shell_guard_verification_rules(tmp_path: Path) -> None:
-    sg = ShellGuard()
-    assert sg.is_verification_command("oxlint src/") is True
-    assert sg.is_verification_command("stylelint src/*.css") is True
-    assert sg.evaluate("oxlint src/", mode="auto").action.value == "allow"
-    assert sg._eval_ast("oxlint src/", depth=0).action.value == "allow"
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / ".oxlintrc.json").write_text('{"jsPlugins": ["systomic"]}', encoding="utf-8")
-    cfg = AppConfig.for_data_dir(
-        tmp_path / ".data",
-        default_workspace_path=ws,
-        ui_lint_dir=_REPO_UI_LINT,
-    )
-    with TestClient(create_app(config=cfg)) as client:
-        st0 = client.get(
-            "/api/agent/ui-quality/state",
-            params={"project_id": "p1", "workspace_path": str(ws)},
-        )
-        assert st0.status_code == 200
-        body0 = st0.json()
-        assert body0["mode"] == "off"
-        assert body0["sidecar_available"] is True
-        assert body0["target_has_custom_config"] is True
-
-        upd = client.patch(
-            "/api/agent/ui-quality/state",
-            json={"project_id": "p1", "mode": "strict", "auto_fix": False},
-        )
-        assert upd.status_code == 200
-        assert upd.json()["mode"] == "strict"
-        assert upd.json()["auto_fix"] is False
-
-        bad = client.patch(
-            "/api/agent/ui-quality/state",
-            json={"project_id": "p1", "mode": "ultra"},
-        )
-        assert bad.status_code == 422

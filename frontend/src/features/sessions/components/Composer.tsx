@@ -15,13 +15,16 @@ import { StopIcon } from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
 import { computeContextUsage } from "../contextUsage";
 import {
+  applySlashCompletion,
   buildSlashCommandList,
+  COMPOSER_PLACEHOLDER_BY_MODE,
   filterSlashCommands,
+  getCompletedLeadingSlashNames,
   getSlashQuery,
-  GRILL_ME_DEFAULT_PROMPT,
   type ParsedSlashCommand,
   parseSlashCommandInvocation,
   type SlashCommandItem,
+  toggleSlashTriggerDraft,
 } from "../slashCommands";
 import { useSessionsStore } from "../store";
 import type { QuestionAnswer, QueuedPrompt, ResumeDecision, RunMode } from "../types";
@@ -33,12 +36,6 @@ import { UserQuestionCard } from "./UserQuestionCard";
 const EMPTY_QUEUED: QueuedPrompt[] = [];
 const EMPTY_SKILLS: readonly { name: string; description: string }[] = [];
 const NARROW_COMPOSER_THRESHOLD_PX = 460;
-
-const PLACEHOLDER_BY_MODE: Record<RunMode, string> = {
-  ask: "코드베이스 구조나 동작 원리를 질문하거나 / 명령어를 입력해보세요...",
-  plan: "구현 계획을 세우고 승인 후 실행할 작업을 설명해주세요 (/plan, /grill-me)...",
-  auto: "탐색부터 수정·검증까지 자율 수행할 작업을 입력해주세요 (/compact, /plan)...",
-};
 
 export interface ComposerProps {
   availableSkills?: readonly { name: string; description: string }[];
@@ -131,9 +128,13 @@ export function Composer({
 
   const slashItems = useMemo(() => buildSlashCommandList(availableSkills), [availableSkills]);
   const slashQuery = !isStreaming && !hasPendingInterrupt ? getSlashQuery(composerDraft) : null;
+  const completedSlashNames = useMemo(
+    () => getCompletedLeadingSlashNames(composerDraft),
+    [composerDraft],
+  );
   const filteredSlash = useMemo(
-    () => filterSlashCommands(slashItems, slashQuery),
-    [slashItems, slashQuery],
+    () => filterSlashCommands(slashItems, slashQuery, completedSlashNames),
+    [slashItems, slashQuery, completedSlashNames],
   );
   const isSlashMenuOpen =
     slashQuery !== null && filteredSlash.length > 0 && dismissedSlashDraft !== composerDraft;
@@ -156,34 +157,29 @@ export function Composer({
       void onCompactSession(cmd.focus || undefined);
       return;
     }
-    if (cmd.kind === "plan") {
-      void (async () => {
-        await onSetMode("plan");
-        if (cmd.prompt) await onSendMessage(cmd.prompt);
-      })();
-      return;
-    }
-    void onSendMessage(cmd.prompt || GRILL_ME_DEFAULT_PROMPT, ["grill-me"]);
+    void (async () => {
+      await onSetMode("plan");
+      if (cmd.prompt) await onSendMessage(cmd.prompt);
+    })();
   };
 
   const handleSelectSlashItem = (item: SlashCommandItem, action: "complete" | "execute") => {
     setDismissedSlashDraft(null);
     setSlashActiveIdx(0);
     if (action === "execute") {
-      if (item.name === "compact") {
-        runParsedSlash({ kind: "compact", focus: "" });
+      if (item.kind === "command" && completedSlashNames.size === 0) {
+        runParsedSlash(
+          item.name === "compact" ? { kind: "compact", focus: "" } : { kind: "plan", prompt: "" },
+        );
         return;
       }
-      if (item.name === "plan") {
-        runParsedSlash({ kind: "plan", prompt: "" });
-        return;
-      }
-      if (item.name === "grill-me" && trimmedDraft.toLowerCase() === "/grill-me") {
-        runParsedSlash({ kind: "grill-me", prompt: "" });
+      const lastToken = composerDraft.split(/\s+/).at(-1) ?? "";
+      if (lastToken.toLowerCase() === item.command.toLowerCase()) {
+        handleSubmit(composerDraft);
         return;
       }
     }
-    setComposerDraft(`${item.command} `);
+    setComposerDraft(applySlashCompletion(composerDraft, item.command));
   };
 
   const slashHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -259,6 +255,9 @@ export function Composer({
     else void onSendMessage(trimmed);
   };
 
+  const canToggleSlashMenu = !isStreaming && !hasPendingInterrupt && !isCompacting;
+  const hasPromptOrEmpty = !trimmedDraft || slashQuery !== null;
+
   return (
     <VStack ref={composerRef} gap={2} width="100%">
       {trimmedError && (
@@ -306,7 +305,7 @@ export function Composer({
               ? "위 질문에 먼저 답변해주세요..."
               : isStreaming
                 ? "후속 메시지 대기열 추가 (Enter) 또는 즉시 방향 수정 (Steer)..."
-                : PLACEHOLDER_BY_MODE[mode]
+                : COMPOSER_PLACEHOLDER_BY_MODE[mode]
         }
         drawer={
           queuedMessages.length > 0 ? (
@@ -362,6 +361,22 @@ export function Composer({
               <SegmentedControlItem value="plan" label="Plan" />
               <SegmentedControlItem value="auto" label="Auto" />
             </SegmentedControl>
+            {(isSlashMenuOpen || hasPromptOrEmpty) && (
+              <Button
+                label="Slash commands"
+                tooltip="슬래시 명령어 및 스킬 (/)"
+                variant={isSlashMenuOpen ? "secondary" : "ghost"}
+                size="sm"
+                isDisabled={!canToggleSlashMenu}
+                onClick={() => {
+                  setDismissedSlashDraft(null);
+                  setSlashActiveIdx(0);
+                  setComposerDraft(toggleSlashTriggerDraft(composerDraft, isSlashMenuOpen));
+                }}
+              >
+                /
+              </Button>
+            )}
             <ContextUsageMeter
               usage={contextUsage}
               isNarrow={isNarrowComposer}

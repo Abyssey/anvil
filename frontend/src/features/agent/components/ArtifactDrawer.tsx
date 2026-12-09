@@ -31,6 +31,12 @@ const ARTIFACT_TABS: ReadonlyArray<{ value: ArtifactKind; label: string }> = [
   { value: "walkthrough", label: "Walkthrough" },
 ];
 
+const DEFAULT_SAVE_PATHS: Record<ArtifactKind, string> = {
+  implementation_plan: "docs/PLAN.md",
+  task: "docs/TASKS.md",
+  walkthrough: "docs/WALKTHROUGH.md",
+};
+
 export interface ArtifactDrawerProps {
   activeSessionId: string | null;
   isStreaming: boolean;
@@ -54,7 +60,8 @@ export function ArtifactDrawer({
 
   const baseId = useId();
   const [feedback, setFeedback] = useState("");
-  const [saveRelPath, setSaveRelPath] = useState("docs/ONBOARDING.md");
+  const [saveRelPath, setSaveRelPath] = useState(DEFAULT_SAVE_PATHS[activeArtifactTab]);
+  const [isSavePathCustom, setIsSavePathCustom] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [selectedPlanVersion, setSelectedPlanVersion] = useState("latest");
 
@@ -63,8 +70,16 @@ export function ArtifactDrawer({
   useEffect(() => {
     setFeedback("");
     setSaveMessage(null);
+    setIsSavePathCustom(false);
+    setSaveRelPath(DEFAULT_SAVE_PATHS[activeArtifactTab]);
     setSelectedPlanVersion("latest");
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!isSavePathCustom) {
+      setSaveRelPath(DEFAULT_SAVE_PATHS[activeArtifactTab]);
+    }
+  }, [activeArtifactTab, isSavePathCustom]);
 
   useEffect(() => {
     setSelectedPlanVersion("latest");
@@ -245,8 +260,13 @@ export function ArtifactDrawer({
                       label="Target workspace path"
                       width="100%"
                       value={saveRelPath}
-                      onChange={setSaveRelPath}
-                      placeholder="docs/ONBOARDING.md"
+                      onChange={(val) => {
+                        setSaveRelPath(val);
+                        setIsSavePathCustom(
+                          val.trim().length > 0 && val !== DEFAULT_SAVE_PATHS[activeArtifactTab],
+                        );
+                      }}
+                      placeholder={DEFAULT_SAVE_PATHS[activeArtifactTab]}
                     />
                     <HStack hAlign="start">
                       <Button

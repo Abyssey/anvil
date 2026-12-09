@@ -2,7 +2,7 @@ import { Theme } from "@astryxdesign/core/theme";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
-import { McpDialog } from "../components/McpDialog";
+import { McpSettingsPane } from "../components/McpSettingsPane";
 import { mcpApi } from "../mcpApi";
 import { useMcpStore } from "../mcpStore";
 import type { McpServerConfig } from "../mcpTypes";
@@ -22,7 +22,7 @@ const SEED_SERVERS: McpServerConfig[] = [
   },
 ];
 
-describe("McpDialog", () => {
+describe("McpSettingsPane", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     useMcpStore.getState().reset();
@@ -67,7 +67,7 @@ describe("McpDialog", () => {
 
     render(
       <Theme theme={themes[defaultThemeSlug]}>
-        <McpDialog isOpen workspacePath="/repo" projectId="proj-1" onClose={vi.fn()} />
+        <McpSettingsPane isActive workspacePath="/repo" projectId="proj-1" />
       </Theme>,
     );
 

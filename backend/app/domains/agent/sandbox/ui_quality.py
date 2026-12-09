@@ -1,4 +1,4 @@
-"""Per-project UI Quality Guard settings store and isolated Systomic (Oxlint+Stylelint) runner."""
+"""Isolated Systomic (Oxlint + Stylelint) UI quality runner with monorepo discovery."""
 
 from __future__ import annotations
 
@@ -13,17 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
-
-from backend.app.shared import fs
-from backend.app.shared.errors import DomainError, PathEscapeError
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
-UiQualityMode = Literal["off", "balanced", "strict"]
-UI_QUALITY_SETTINGS_FILENAME = "ui-quality-settings.json"
 _UI_ALWAYS_EXTS = frozenset({".tsx", ".jsx", ".css", ".scss"})
-_UI_MAYBE_EXTS = frozenset({".ts", ".js"})
+_UI_MAYBE_EXTS = frozenset({".ts", ".js", ".mts", ".mjs"})
 _SKIP_DIR_PARTS = frozenset({
     "node_modules", ".git", "dist", "build", ".next", ".venv", "__pycache__",
 })
@@ -46,37 +41,12 @@ _DEFAULT_SETUP_HINT = "cd tools/ui-lint && npm install"
 _DEFAULT_TIMEOUT_S = 10.0
 
 
-class UiQualitySettings(BaseModel):
-    mode: UiQualityMode = "off"
-    auto_fix: bool = True
-    max_fix_rounds: int = Field(default=2, ge=1, le=5)
-
-
 class UiQualitySidecarStatus(BaseModel):
     available: bool
     oxlint_available: bool
     stylelint_available: bool
     systomic_version: str | None = None
     setup_hint: str | None = None
-
-
-class UiQualityStateResponse(BaseModel):
-    project_id: str | None = None
-    mode: UiQualityMode = "off"
-    auto_fix: bool = True
-    max_fix_rounds: int = 2
-    sidecar_available: bool = False
-    oxlint_available: bool = False
-    stylelint_available: bool = False
-    systomic_version: str | None = None
-    target_has_custom_config: bool = False
-    setup_hint: str | None = None
-
-
-class UiQualityUpdateRequest(BaseModel):
-    project_id: str = Field(min_length=1)
-    mode: UiQualityMode
-    auto_fix: bool = True
 
 
 @dataclass(frozen=True)
@@ -146,6 +116,15 @@ def _rel_display(path: Path, workspace_root: Path) -> str:
         return path.name
 
 
+def _resolve_reported_file(raw_name: object, workspace_root: Path, cwd: Path | None) -> str:
+    raw = str(raw_name or "").strip()
+    if not raw:
+        return ""
+    candidate = Path(raw)
+    resolved = candidate if candidate.is_absolute() or cwd is None else (cwd / candidate)
+    return _rel_display(resolved, workspace_root)
+
+
 def _normalize_oxlint_rule(code: object) -> str:
     raw = str(code or "systomic").strip()
     if raw.startswith("systomic(") and raw.endswith(")"):
@@ -153,39 +132,15 @@ def _normalize_oxlint_rule(code: object) -> str:
     return raw
 
 
-class UiQualitySettingsStore:
-    """Persist per-project UI Quality Guard preferences under DATA_DIR/memories/projects/."""
-
-    def __init__(self, *, project_settings_root: Path) -> None:
-        self._project_settings_root = project_settings_root.resolve()
-
-    def _settings_path(self, project_id: str) -> Path:
-        clean = Path(project_id.strip()).name
-        if not clean or clean != project_id.strip() or clean in {".", ".."}:
-            raise DomainError("Invalid project_id.", status_code=400, code="INVALID_PROJECT_ID")
-        try:
-            proj_dir = fs.resolve_confined(self._project_settings_root, clean, reject_root=True)
-        except PathEscapeError as exc:
-            raise DomainError(str(exc), status_code=400, code="INVALID_PROJECT_ID") from exc
-        return proj_dir / UI_QUALITY_SETTINGS_FILENAME
-
-    def get_settings(self, project_id: str | None) -> UiQualitySettings:
-        if not project_id or not project_id.strip():
-            return UiQualitySettings()
-        path = self._settings_path(project_id)
-        if not path.is_file():
-            return UiQualitySettings()
-        with contextlib.suppress(OSError, ValueError):
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return UiQualitySettings.model_validate(data)
-        return UiQualitySettings()
-
-    def update_settings(self, req: UiQualityUpdateRequest) -> UiQualitySettings:
-        path = self._settings_path(req.project_id)
-        settings = UiQualitySettings(mode=req.mode, auto_fix=req.auto_fix)
-        fs.atomic_write(path, settings.model_dump_json(indent=2) + "\n")
-        return settings
+def _nearest_project_root(file_path: Path, ws_root: Path) -> Path:
+    cur = file_path.resolve().parent
+    while cur == ws_root or cur.is_relative_to(ws_root):
+        if (cur / "package.json").is_file():
+            return cur
+        if cur == ws_root:
+            break
+        cur = cur.parent
+    return ws_root
 
 
 class SystomicRunner:
@@ -256,34 +211,32 @@ class SystomicRunner:
                 return any(tok in sample for tok in _UI_SCRIPT_HINTS)
         return False
 
-    @staticmethod
-    def _find_custom_config(workspace_root: Path, candidates: tuple[str, ...]) -> Path | None:
-        for fname in candidates:
-            cfg = workspace_root / fname
-            if cfg.is_file():
-                with contextlib.suppress(OSError):
-                    if "systomic" in cfg.read_text(encoding="utf-8", errors="ignore").lower():
-                        return cfg
-        return None
-
-    def has_custom_config(self, workspace_root: Path) -> bool:
-        return bool(
-            self._find_custom_config(workspace_root, _OXLINT_CUSTOM_CFG_FILES)
-            or self._find_custom_config(workspace_root, _STYLELINT_CUSTOM_CFG_FILES)
+    def _resolve_config_for_file(
+        self,
+        file_path: Path,
+        ws_root: Path,
+        kind: Literal["oxlint", "stylelint"],
+    ) -> tuple[Path | None, Path, bool]:
+        candidates = (
+            _OXLINT_CUSTOM_CFG_FILES if kind == "oxlint" else _STYLELINT_CUSTOM_CFG_FILES
         )
-
-    def _resolve_config(
-        self, workspace_root: Path, kind: Literal["oxlint", "stylelint"], mode: UiQualityMode
-    ) -> tuple[Path | None, bool]:
-        if mode == "off" or self._ui_lint_dir is None:
-            return None, False
-        candidates = _OXLINT_CUSTOM_CFG_FILES if kind == "oxlint" else _STYLELINT_CUSTOM_CFG_FILES
-        if (custom := self._find_custom_config(workspace_root, candidates)) is not None:
-            return custom, True
-        preset = "strict" if mode == "strict" else "balanced"
-        ext = "oxlintrc.json" if kind == "oxlint" else "stylelint.mjs"
-        cfg = self._ui_lint_dir / "configs" / f"{preset}.{ext}"
-        return (cfg if cfg.is_file() else None), False
+        cur = file_path.resolve().parent
+        while cur == ws_root or cur.is_relative_to(ws_root):
+            for fname in candidates:
+                cfg = cur / fname
+                if cfg.is_file():
+                    with contextlib.suppress(OSError):
+                        if "systomic" in cfg.read_text(encoding="utf-8", errors="ignore").lower():
+                            return cfg, cur, True
+            if cur == ws_root:
+                break
+            cur = cur.parent
+        if self._ui_lint_dir is None:
+            return None, ws_root, False
+        cfg_name = "oxlintrc.json" if kind == "oxlint" else "stylelint.mjs"
+        default_cfg = self._ui_lint_dir / "configs" / cfg_name
+        cwd = _nearest_project_root(file_path, ws_root)
+        return (default_cfg if default_cfg.is_file() else None), cwd, False
 
     async def _exec_json(
         self, cmd: list[str], *, cwd: Path
@@ -310,7 +263,9 @@ class SystomicRunner:
         )
 
     @staticmethod
-    def _parse_oxlint(stdout: str, workspace_root: Path) -> list[UiQualityDiagnostic]:
+    def _parse_oxlint(
+        stdout: str, workspace_root: Path, *, cwd: Path | None = None
+    ) -> list[UiQualityDiagnostic]:
         if not stdout.strip():
             return []
         try:
@@ -327,7 +282,7 @@ class SystomicRunner:
             code = _normalize_oxlint_rule(entry.get("code"))
             sev_raw = str(entry.get("severity") or "warning").lower()
             sev: Literal["error", "warning"] = "error" if sev_raw == "error" else "warning"
-            fname = _rel_display(Path(str(entry.get("filename") or "")), workspace_root)
+            fname = _resolve_reported_file(entry.get("filename"), workspace_root, cwd)
             line, col = 1, 1
             if isinstance(labels := entry.get("labels"), list) and labels:
                 span = labels[0].get("span") if isinstance(labels[0], dict) else None
@@ -341,7 +296,9 @@ class SystomicRunner:
         return diags
 
     @staticmethod
-    def _parse_stylelint(stdout: str, workspace_root: Path) -> list[UiQualityDiagnostic]:
+    def _parse_stylelint(
+        stdout: str, workspace_root: Path, *, cwd: Path | None = None
+    ) -> list[UiQualityDiagnostic]:
         if not stdout.strip():
             return []
         try:
@@ -354,7 +311,7 @@ class SystomicRunner:
         for item in payload:
             if not isinstance(item, dict):
                 continue
-            fname = _rel_display(Path(str(item.get("source") or "")), workspace_root)
+            fname = _resolve_reported_file(item.get("source"), workspace_root, cwd)
             for warn in item.get("warnings") or ():
                 if not isinstance(warn, dict):
                     continue
@@ -375,17 +332,15 @@ class SystomicRunner:
         files: Sequence[Path],
         *,
         workspace_root: Path,
-        mode: UiQualityMode,
         auto_fix: bool = True,
     ) -> UiQualityRunResult:
-        if mode == "off":
-            return UiQualityRunResult()
         status = await asyncio.to_thread(self.check_status)
         if not status.available:
             return UiQualityRunResult(
                 unavailable_reason=status.setup_hint or "Sidecar unavailable."
             )
 
+        ws_root = workspace_root.resolve()
         targets = await asyncio.to_thread(
             lambda: [p.resolve() for p in files if p.is_file() and self.is_ui_target(p)]
         )
@@ -400,35 +355,47 @@ class SystomicRunner:
         timed_out = False
 
         if js_files and (ox_bin := self._bin_path("oxlint")) is not None:
-            cfg, is_custom = self._resolve_config(workspace_root, "oxlint", mode)
-            if cfg is not None:
+            groups: dict[tuple[Path, Path, bool], list[Path]] = {}
+            for p in js_files:
+                cfg, cwd, is_custom = await asyncio.to_thread(
+                    self._resolve_config_for_file, p, ws_root, "oxlint"
+                )
+                if cfg is not None:
+                    groups.setdefault((cfg, cwd, is_custom), []).append(p)
+            for (cfg, cwd, is_custom), grp in groups.items():
                 used_custom = used_custom or is_custom
                 cmd = [str(ox_bin), "--config", str(cfg), "--format", "json"]
                 if auto_fix:
                     cmd.append("--fix")
-                cmd.extend(str(p) for p in js_files)
-                stdout, stderr, _, to = await self._exec_json(cmd, cwd=workspace_root)
+                cmd.extend(str(p) for p in grp)
+                stdout, stderr, _, to = await self._exec_json(cmd, cwd=cwd)
                 if to:
                     timed_out = True
                 else:
                     if stderr.strip() and not stdout.strip():
                         logger.warning("ui_quality.oxlint_stderr", extra={"detail": stderr[:300]})
-                    diags.extend(self._parse_oxlint(stdout, workspace_root))
+                    diags.extend(self._parse_oxlint(stdout, ws_root, cwd=cwd))
 
         if css_files and (st_bin := self._bin_path("stylelint")) is not None:
-            cfg, is_custom = self._resolve_config(workspace_root, "stylelint", mode)
-            if cfg is not None:
+            groups = {}
+            for p in css_files:
+                cfg, cwd, is_custom = await asyncio.to_thread(
+                    self._resolve_config_for_file, p, ws_root, "stylelint"
+                )
+                if cfg is not None:
+                    groups.setdefault((cfg, cwd, is_custom), []).append(p)
+            for (cfg, cwd, is_custom), grp in groups.items():
                 used_custom = used_custom or is_custom
                 cmd = [str(st_bin), "--config", str(cfg), "--formatter", "json"]
                 if auto_fix:
                     cmd.append("--fix")
-                cmd.extend(str(p) for p in css_files)
-                stdout, stderr, _, to = await self._exec_json(cmd, cwd=workspace_root)
+                cmd.extend(str(p) for p in grp)
+                stdout, stderr, _, to = await self._exec_json(cmd, cwd=cwd)
                 if to:
                     timed_out = True
                 else:
                     report_raw = stdout.strip() or stderr.strip()
-                    parsed_css = self._parse_stylelint(report_raw, workspace_root)
+                    parsed_css = self._parse_stylelint(report_raw, ws_root, cwd=cwd)
                     if report_raw and not parsed_css and not report_raw.startswith("["):
                         logger.warning(
                             "ui_quality.stylelint_stderr", extra={"detail": report_raw[:300]}
@@ -437,7 +404,7 @@ class SystomicRunner:
 
         fixed = await asyncio.to_thread(
             lambda: tuple(
-                _rel_display(p, workspace_root)
+                _rel_display(p, ws_root)
                 for p in targets
                 if auto_fix and _sha256_bytes(p) != before_hashes[p]
             )
@@ -445,7 +412,7 @@ class SystomicRunner:
         err_count = sum(1 for d in diags if d.severity == "error")
         warn_count = sum(1 for d in diags if d.severity == "warning")
         return UiQualityRunResult(
-            checked_files=tuple(_rel_display(p, workspace_root) for p in targets),
+            checked_files=tuple(_rel_display(p, ws_root) for p in targets),
             auto_fixed_files=fixed,
             diagnostics=tuple(diags),
             error_count=err_count,
