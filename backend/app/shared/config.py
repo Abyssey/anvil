@@ -26,6 +26,7 @@ class AppConfig:
     bundled_skills_dir: Path
     default_workspace_path: Path
     frontend_dist_dir: Path
+    ui_lint_dir: Path | None = None
     sqlite_journal_mode: SqliteJournalMode = "WAL"
     max_recursion_limit: int = 1500
     soft_step_limit: int = 300
@@ -38,6 +39,7 @@ class AppConfig:
     def for_data_dir(
         cls, data_dir: Path, *, default_workspace_path: Path | None = None,
         bundled_skills_dir: Path | None = None, frontend_dist_dir: Path | None = None,
+        ui_lint_dir: Path | None = None,
         sqlite_journal_mode: str | None = None,
     ) -> AppConfig:
         res, repo = data_dir.expanduser().resolve(), Path(__file__).resolve().parents[3]
@@ -55,6 +57,7 @@ class AppConfig:
             bundled_skills_dir=(bundled_skills_dir or builtin).resolve(),
             default_workspace_path=(default_workspace_path or repo).resolve(),
             frontend_dist_dir=(frontend_dist_dir or repo / "frontend/dist").resolve(),
+            ui_lint_dir=(ui_lint_dir or repo / "tools/ui-lint").resolve(),
             sqlite_journal_mode=normalize_sqlite_journal_mode(sqlite_journal_mode),
             max_recursion_limit=max_rec, soft_step_limit=soft_lim,
             max_session_checkpoints=max_cp, max_cached_sessions=max_cs,
@@ -67,6 +70,7 @@ class AppConfig:
         return cls.for_data_dir(
             t if t.is_absolute() else root / t, default_workspace_path=root,
             frontend_dist_dir=root / "frontend/dist",
+            ui_lint_dir=root / "tools/ui-lint",
             sqlite_journal_mode=os.environ.get("SQLITE_JOURNAL_MODE"),
         )
     @property

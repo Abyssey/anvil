@@ -30,6 +30,7 @@ from backend.app.domains.agent.middleware import (
     steering_queue,
     subdir_agents,
     tool_errors,
+    ui_quality,
     verification,
     workspace_write_guard,
 )
@@ -150,6 +151,7 @@ class AgentGraphCache:
                 *(() if is_ask else (verification.VerificationLoopMiddleware(),)),
                 artifact_workflow.ArtifactWorkflowMiddleware(artifact_store=self._artifact_store),
                 workspace_write_guard.WorkspaceWriteGuardMiddleware(),
+                *(() if is_ask else (ui_quality.UiQualityMiddleware(),)),
                 *(() if not extra_tools else (mcp_approval.McpApprovalMiddleware(),)),
             ],
         )

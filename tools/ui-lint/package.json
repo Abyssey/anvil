@@ -1,0 +1,11 @@
+{
+  "name": "anvil-ui-lint-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Isolated Oxlint + Stylelint + Systomic UI quality guard sidecar.",
+  "dependencies": {
+    "oxlint": "^1.0.0",
+    "stylelint": "^16.0.0",
+    "systomic": "^0.4.0"
+  }
+}

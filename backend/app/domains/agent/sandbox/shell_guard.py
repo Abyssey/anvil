@@ -65,7 +65,8 @@ _VERIFY_RE = re.compile("|".join((
     r"(?:^|[;&|\s/])pytest(?:\s|$)|\bpython[0-9.]*\s+-m\s+(?:pytest|unittest|mypy)\b",
     r"(?:^|[;&|\s/])(?:ruff|mypy|pyright|flake8|black\s+--check)(?:\s|$)",
     r"\b(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|typecheck|lint|check|build))\b",
-    r"\bnpx\s+(?:vitest|jest|tsc|eslint|biome|playwright|astryx\s+doctor)\b",
+    r"(?:^|[;&|\s/])(?:oxlint|stylelint)(?:\s|$)",
+    r"\bnpx\s+(?:vitest|jest|tsc|eslint|oxlint|stylelint|biome|playwright|astryx\s+doctor)\b",
     r"\bcargo\s+(?:test|check|clippy)\b|\bgo\s+(?:test|vet)\b|\bmake\s+(?:test|check|lint|verify)\b",
 )))
 _RULE_NAMES = frozenset({
@@ -195,6 +196,8 @@ def _is_read_only_cmd(tokens: list[str]) -> bool:
     exe, args = PurePosixPath(tokens[0]).name, tokens[1:]
     if exe == "git":
         return _is_git_read_only(args)
+    if exe in {"oxlint", "stylelint"}:
+        return "--fix" not in args and not any(a.startswith("--fix-") for a in args)
     if exe not in _READ_ONLY_BINS:
         return False
     if exe == "find":

@@ -1,5 +1,5 @@
 import { formatErrorMessage } from "@/shared/errors";
-import { useAgentStore, useMcpStore } from "@/features/agent";
+import { useAgentStore, useMcpStore, useUiQualityStore } from "@/features/agent";
 import { artifactsApi, type ArtifactKind, useArtifactsStore } from "@/features/agent";
 import { projectsApi, useProjectsStore } from "@/features/workspace";
 import { sessionsApi, useSessionsStore } from "@/features/sessions";
@@ -160,6 +160,7 @@ export function resetAllStores(): void {
   useSessionsStore.getState().reset();
   useAgentStore.getState().reset();
   useMcpStore.getState().reset();
+  useUiQualityStore.getState().reset();
   useTrailStore.getState().reset();
   useArtifactsStore.getState().reset();
   useSkillsStore.getState().reset();

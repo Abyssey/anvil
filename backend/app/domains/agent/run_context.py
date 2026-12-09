@@ -16,11 +16,13 @@ from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 
 if TYPE_CHECKING:
     from backend.app.domains.agent.middleware.loop_guard import LoopTracker
+    from backend.app.domains.agent.middleware.ui_quality import UiQualityTracker
     from backend.app.domains.agent.middleware.verification import VerificationTracker
     from backend.app.domains.agent.sandbox.checkpoints import CheckpointCapture
     from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
     from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
     from backend.app.domains.agent.sandbox.git_evidence import GitEvidenceTracker
+    from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner
     from backend.app.domains.agent.sandbox.workspace_lease import WorkspaceLeaseRegistry
 
 WS_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete"})
@@ -68,6 +70,8 @@ class RunCatalog:
     git_tracker: GitEvidenceTracker | None = field(default=None, compare=False)
     checkpoint_capture: CheckpointCapture | None = field(default=None, compare=False)
     verification_tracker: VerificationTracker | None = field(default=None, compare=False)
+    ui_quality_tracker: UiQualityTracker | None = field(default=None, compare=False)
+    ui_quality_runner: SystomicRunner | None = field(default=None, compare=False)
     steering_inbox: Any = field(default=None, compare=False)
     cjk_allowance: CjkAllowance | None = field(default=None, compare=False)
     loop_tracker: LoopTracker | None = field(default=None, compare=False)

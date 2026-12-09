@@ -20,6 +20,7 @@ from backend.app.domains.agent.mcp import McpConfigStore, McpToolRuntime
 from backend.app.domains.agent.model_adapter import ModelFactory, ReasoningChatOpenAI
 from backend.app.domains.agent.prompt_inspector import PromptInspector
 from backend.app.domains.agent.router import router
+from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner, UiQualitySettingsStore
 from backend.app.domains.agent.stream_events import HarnessEvent, extract_thinking
 
 __all__ = [
@@ -35,6 +36,8 @@ __all__ = [
     "ModelFactory",
     "PromptInspector",
     "ReasoningChatOpenAI",
+    "SystomicRunner",
+    "UiQualitySettingsStore",
     "WalkthroughChunk",
     "WalkthroughPlan",
     "artifacts_router",

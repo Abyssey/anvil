@@ -1,0 +1,39 @@
+{
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "style": "off",
+    "restriction": "off",
+    "nursery": "off"
+  },
+  "jsPlugins": ["../node_modules/systomic/lib/index.js"],
+  "rules": {
+    "systomic/component-overrides": "error",
+    "systomic/focus-visible": "error",
+    "systomic/no-conditional-overlay": "error",
+    "systomic/origin-aware-scale": "error",
+    "systomic/required-parent": "error",
+    "systomic/required-parts": "error",
+    "systomic/concentric-radius": "error",
+    "systomic/hit-slop": "error",
+    "systomic/input-font-size": "error",
+    "systomic/interactive-cursor": "error",
+    "systomic/interactive-select-none": "error",
+    "systomic/no-hardcoded-values": "error",
+    "systomic/animation-duration": "warn",
+    "systomic/dropdown-scroll-padding": "warn",
+    "systomic/letter-spacing": "warn",
+    "systomic/max-blur": "warn",
+    "systomic/no-conditional-exit-content": "warn",
+    "systomic/prefer-dvh": "warn",
+    "systomic/tabular-nums": "warn",
+    "systomic/animated-icon-swap": "off",
+    "systomic/animated-text-swap": "off",
+    "systomic/enforce-skeleton": "off",
+    "systomic/prefer-temporal": "off",
+    "systomic/prefer-temporal-over-libraries": "off",
+    "systomic/prefer-transition": "off"
+  }
+}

@@ -70,6 +70,9 @@ export function WorkbenchCommandPalette({
     addAction("action:memory", "Project Memory", "Edit per-project persistent memory notes", "Memory", () => {
       ui.openMemory();
     });
+    addAction("action:ui-quality", "UI Quality Guard", "Configure Systomic Oxlint + Stylelint guard per project", "UI Quality", () => {
+      ui.openUiQuality();
+    });
     addAction("action:trail", "Open Execution Trail", "Inspect tool timeline and execution graph", "Trail", () => {
       ui.focusTrailNode("");
     });

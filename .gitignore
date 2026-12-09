@@ -11,6 +11,7 @@ __pycache__/
 coverage/
 frontend/dist/
 frontend/node_modules/
+tools/ui-lint/node_modules/
 node_modules/
 frontend/themes/*/preview.html
 frontend/themes/*/sheet.html

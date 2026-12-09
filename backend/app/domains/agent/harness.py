@@ -32,12 +32,18 @@ from backend.app.domains.agent.middleware import (
     subdir_agents,
     verification,
 )
+from backend.app.domains.agent.middleware import ui_quality as ui_quality_mw
 from backend.app.domains.agent.model_adapter import ModelFactory
 from backend.app.domains.agent.sandbox import git_evidence
 from backend.app.domains.agent.sandbox.checkpoints import CheckpointCapture, TurnCheckpointStore
 from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
 from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
 from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
+from backend.app.domains.agent.sandbox.ui_quality import (
+    SystomicRunner,
+    UiQualitySettings,
+    UiQualitySettingsStore,
+)
 from backend.app.domains.agent.sandbox.workspace_lease import WorkspaceLeaseRegistry
 from backend.app.domains.agent.stream_events import (
     HarnessEvent,
@@ -139,6 +145,8 @@ class DeepAgentHarness:
         get_disabled_skills: Callable[[str | None], frozenset[str]] | None = None,
         mcp_store: McpConfigStore | None = None,
         mcp_runtime: McpToolRuntime | None = None,
+        ui_quality_store: UiQualitySettingsStore | None = None,
+        ui_quality_runner: SystomicRunner | None = None,
         max_cached_graphs: int = 8,
     ) -> None:
         self._config, self._artifact_store = config, artifact_store
@@ -149,6 +157,10 @@ class DeepAgentHarness:
         self._get_disabled_skills = get_disabled_skills
         self._mcp_store = mcp_store
         self._mcp_runtime = mcp_runtime or McpToolRuntime()
+        self._ui_quality_store = ui_quality_store
+        self._ui_quality_runner = ui_quality_runner or SystomicRunner(
+            ui_lint_dir=config.ui_lint_dir
+        )
         self._subdir_mw = subdir_agents.SubdirAgentsReadMiddleware(
             skip_root=True, max_sessions=config.max_cached_sessions
         )
@@ -326,6 +338,7 @@ class DeepAgentHarness:
         *,
         mcp_read_only_tools: frozenset[str] = frozenset(),
         extra_secrets: Sequence[str] = (),
+        ui_quality_settings: UiQualitySettings | None = None,
     ) -> rc.RunCatalog:
         resolved_workspace = request.workspace_path.resolve()
         memory_dir: Path | None = None
@@ -367,6 +380,18 @@ class DeepAgentHarness:
                 else None
             ),
             verification_tracker=verification.VerificationTracker() if is_coding_mode else None,
+            ui_quality_tracker=(
+                ui_quality_mw.UiQualityTracker(
+                    mode=ui_quality_settings.mode,
+                    auto_fix=ui_quality_settings.auto_fix,
+                    max_fix_rounds=ui_quality_settings.max_fix_rounds,
+                )
+                if is_coding_mode
+                and ui_quality_settings is not None
+                and ui_quality_settings.mode != "off"
+                else None
+            ),
+            ui_quality_runner=self._ui_quality_runner if is_coding_mode else None,
             steering_inbox=[],
             cjk_allowance=allowance,
             loop_tracker=loop_guard.LoopTracker(),
@@ -434,6 +459,11 @@ class DeepAgentHarness:
             for v in (*srv.env.values(), *srv.headers.values())
             if isinstance(v, str) and len(v) >= 4
         )
+        ui_settings = (
+            await asyncio.to_thread(self._ui_quality_store.get_settings, request.project_id)
+            if request.mode in {"plan", "auto"} and self._ui_quality_store is not None
+            else None
+        )
         async with self._mcp_runtime.open_session_tools(
             active_mcp, mode=mode
         ) as (mcp_tools, mcp_ro_names):
@@ -443,6 +473,7 @@ class DeepAgentHarness:
                 cjk_texts,
                 mcp_read_only_tools=mcp_ro_names,
                 extra_secrets=mcp_secrets,
+                ui_quality_settings=ui_settings,
             )
             async for event in self._run_graph_stream(
                 request, graph, catalog, graph_input

@@ -3,7 +3,7 @@ import type { PendingWorktreeDelete } from "@/features/sessions";
 
 export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
 export type WorkspaceView = "chat" | "trail";
-export type SettingsTab = "llm" | "skills" | "mcp" | "memory";
+export type SettingsTab = "llm" | "skills" | "mcp" | "memory" | "ui_quality";
 
 export interface TrailFocusRequest {
   nodeId: string;
@@ -27,6 +27,7 @@ export interface WorkbenchUiStoreState {
   openSkills: () => void;
   openMcp: () => void;
   openMemory: () => void;
+  openUiQuality: () => void;
   openCommandPalette: () => void;
   closeCommandPalette: () => void;
   toggleCommandPalette: () => void;
@@ -54,6 +55,7 @@ export const useWorkbenchUiStore = create<WorkbenchUiStoreState>((set) => ({
   openSkills: () => set({ settingsTab: "skills" }),
   openMcp: () => set({ settingsTab: "mcp" }),
   openMemory: () => set({ settingsTab: "memory" }),
+  openUiQuality: () => set({ settingsTab: "ui_quality" }),
   openCommandPalette: () => set({ commandPaletteOpen: true }),
   closeCommandPalette: () => set({ commandPaletteOpen: false }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),

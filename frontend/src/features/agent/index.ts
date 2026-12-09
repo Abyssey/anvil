@@ -34,6 +34,12 @@ export const LazyMcpSettingsPane = lazy(() =>
   import("./components/McpSettingsPane").then((m) => ({ default: m.McpSettingsPane })),
 );
 export type { McpSettingsPaneProps } from "./components/McpSettingsPane";
+export const LazyUiQualitySettingsPane = lazy(() =>
+  import("./components/UiQualitySettingsPane").then((m) => ({
+    default: m.UiQualitySettingsPane,
+  })),
+);
+export type { UiQualitySettingsPaneProps } from "./components/UiQualitySettingsPane";
 export { mcpApi } from "./mcpApi";
 export { useMcpStore, type McpStoreState } from "./mcpStore";
 export type {
@@ -46,5 +52,12 @@ export type {
   McpToolInfo,
   McpTransport,
 } from "./mcpTypes";
+export { uiQualityApi } from "./uiQualityApi";
+export { useUiQualityStore, type UiQualityStoreState } from "./uiQualityStore";
+export type {
+  UiQualityMode,
+  UiQualityState,
+  UiQualityUpdateRequest,
+} from "./uiQualityTypes";
 export { useAgentStore } from "./store";
 export type { LlmPingResult, PromptPreviewResponse } from "./types";

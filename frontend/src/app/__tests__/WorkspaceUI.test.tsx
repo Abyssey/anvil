@@ -2,7 +2,7 @@ import { Theme } from "@astryxdesign/core/theme";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
-import { useAgentStore, useArtifactsStore } from "@/features/agent";
+import { uiQualityApi, useAgentStore, useArtifactsStore } from "@/features/agent";
 import { useProjectsStore, useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { AddProjectDialog } from "@/features/workspace/components/AddProjectDialog";
 import { useSessionsStore } from "@/features/sessions";
@@ -498,16 +498,35 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Artifacts" }));
     expect(useWorkbenchUiStore.getState().rightDrawerTab).toBe("artifacts");
 
-    // Clicking Settings opens the unified 4-tab modal (LLM, Skills, MCP, Memory)
+    // Clicking Settings opens the unified 5-tab modal (LLM, Skills, MCP, Memory, UI Quality)
+    vi.spyOn(uiQualityApi, "getState").mockResolvedValue({
+      project_id: "proj-1",
+      mode: "off",
+      auto_fix: true,
+      max_fix_rounds: 2,
+      sidecar_available: true,
+      oxlint_available: true,
+      stylelint_available: true,
+      systomic_version: "0.4.0",
+      target_has_custom_config: false,
+      setup_hint: null,
+    });
     fireEvent.click(settingsBtn);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("tab", { name: "LLM" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "Skills (1)" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "MCP" })).toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: "Memory" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "UI Quality" })).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("tab", { name: "Skills (1)" }));
     expect(useWorkbenchUiStore.getState().settingsTab).toBe("skills");
+
+    fireEvent.click(within(dialog).getByRole("tab", { name: "UI Quality" }));
+    expect(useWorkbenchUiStore.getState().settingsTab).toBe("ui_quality");
+    expect(
+      await within(dialog).findByText("Systomic v0.4.0 ready", {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(useWorkbenchUiStore.getState().settingsTab).toBeNull();
