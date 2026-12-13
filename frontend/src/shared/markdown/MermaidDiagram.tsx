@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Badge,
   Card,
@@ -33,7 +33,15 @@ type RenderState =
   | { readonly status: "error"; readonly error: string };
 
 let rendererPromise: Promise<MermaidRendererModule> | undefined;
-const loadMermaidRenderer = () => (rendererPromise ??= import("./mermaidRenderer"));
+const loadMermaidRenderer = (): Promise<MermaidRendererModule> => {
+  if (!rendererPromise) {
+    rendererPromise = import("./mermaidRenderer").catch((err) => {
+      rendererPromise = undefined;
+      throw err;
+    });
+  }
+  return rendererPromise;
+};
 
 export interface MermaidDiagramProps {
   readonly code: string;
@@ -41,7 +49,7 @@ export interface MermaidDiagramProps {
   readonly isFinal?: boolean;
 }
 
-export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramProps) {
+export const MermaidDiagram = memo(function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramProps) {
   const [renderState, setRenderState] = useState<RenderState>({ status: "loading" });
   const [viewMode, setViewMode] = useState<ViewMode>("diagram");
   const [expandedViewMode, setExpandedViewMode] = useState<ViewMode>("diagram");
@@ -159,7 +167,7 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
       onClick={() => void handleCopy()}
     />
   );
-  const zoomHint = "휠로 확대/축소 · 드래그로 이동 · 더블클릭 초기화";
+  const zoomHint = "Scroll to zoom · Drag to pan · Double-click to reset";
   const dialogSubtitle =
     expandedViewMode === "diagram"
       ? isRepaired
@@ -179,12 +187,12 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
             </StackItem>
             {isRepaired && (
               <StackItem size="static">
-                <Badge variant="info" label="Auto-fixed" />
+                <Badge variant="blue" label="Auto-fixed" />
               </StackItem>
             )}
             {renderState.status === "error" && (
               <StackItem size="static">
-                <Badge variant="warning" label="Syntax fallback" />
+                <Badge variant="orange" label="Syntax fallback" />
               </StackItem>
             )}
           </HStack>
@@ -286,4 +294,4 @@ export function MermaidDiagram({ code, label, isFinal = true }: MermaidDiagramPr
       </ModalFrame>
     </Card>
   );
-}
+});

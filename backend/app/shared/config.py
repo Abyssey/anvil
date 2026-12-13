@@ -83,6 +83,9 @@ class AppConfig:
     def checkpoints_root(self) -> Path:
         return self.data_dir / "checkpoints"
     @property
+    def attachments_root(self) -> Path:
+        return self.data_dir / "attachments"
+    @property
     def worktrees_root(self) -> Path:
         return self.data_dir / "worktrees"
     def ensure_directories(self) -> None:

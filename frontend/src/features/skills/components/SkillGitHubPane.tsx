@@ -157,7 +157,7 @@ export function SkillGitHubPane({
                 {inspectResult.source}
               </Text>
               {inspectResult.ref && <Badge label={inspectResult.ref} variant="neutral" />}
-              {inspectResult.subpath && <Badge label={inspectResult.subpath} variant="info" />}
+              {inspectResult.subpath && <Badge label={inspectResult.subpath} variant="blue" />}
               <Badge
                 label={`${skills.length} ${skills.length === 1 ? "skill" : "skills"}`}
                 variant="neutral"
@@ -195,7 +195,7 @@ export function SkillGitHubPane({
                         {skill.path && skill.path !== "." && (
                           <Badge label={skill.path} variant="neutral" />
                         )}
-                        {isInstalled && <Badge label="Installed" variant="success" />}
+                        {isInstalled && <Badge label="Installed" variant="green" />}
                         <Button
                           label="Preview"
                           variant="ghost"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from contextlib import suppress
 from pathlib import Path
@@ -10,6 +11,7 @@ from backend.app.domains.agent.sandbox.workspace_search import IGNORED_SEARCH_DI
 
 _REPO_MAP_KEEP_DOTNAMES = frozenset({"AGENTS.md", "CLAUDE.md", ".env.example"})
 _REPO_MAP_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
+_REPO_MAP_LOCK = threading.Lock()
 _REPO_MAP_CACHE_MAX = 32
 
 
@@ -30,9 +32,10 @@ def build_compact_repo_map(
         return ""
 
     key = (str(ws), mtime_ns)
-    if (cached := _REPO_MAP_CACHE.get(key)) is not None:
-        _REPO_MAP_CACHE.move_to_end(key)
-        return cached
+    with _REPO_MAP_LOCK:
+        if (cached := _REPO_MAP_CACHE.get(key)) is not None:
+            _REPO_MAP_CACHE.move_to_end(key)
+            return cached
 
     lines: list[str] = []
     entries_added = 0
@@ -81,7 +84,9 @@ def build_compact_repo_map(
             "</workspace_layout>"
         )
 
-    _REPO_MAP_CACHE[key] = rendered
-    while len(_REPO_MAP_CACHE) > _REPO_MAP_CACHE_MAX:
-        _REPO_MAP_CACHE.popitem(last=False)
+    with _REPO_MAP_LOCK:
+        _REPO_MAP_CACHE[key] = rendered
+        _REPO_MAP_CACHE.move_to_end(key)
+        while len(_REPO_MAP_CACHE) > _REPO_MAP_CACHE_MAX:
+            _REPO_MAP_CACHE.popitem(last=False)
     return rendered

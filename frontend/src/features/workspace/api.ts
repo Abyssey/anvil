@@ -3,6 +3,7 @@ import { buildQuery, del, enc, fetchJson, postJson, sendJson } from "@/shared/ht
 import type {
   DirectoryBrowseResponse,
   FilePreview,
+  MentionEntry,
   TreeNode,
   WorkspaceDiff,
   WorkspaceInfo,
@@ -17,10 +18,17 @@ export const workspaceApi = {
     fetchJson(`/api/workspace/browse${path ? `?path=${enc(path)}` : ""}`),
   createDirectory: (parentPath: string, name: string): Promise<WorkspaceInfo> =>
     postJson("/api/workspace/mkdir", { parent_path: parentPath, name }),
-  getWorkspaceTree: (path: string, relPath = "", maxDepth = 3): Promise<TreeNode[]> =>
-    fetchJson(`/api/workspace/tree${buildQuery({ path, rel_path: relPath, max_depth: maxDepth })}`),
-  getWorkspaceFile: (path: string, relPath: string): Promise<FilePreview> =>
-    fetchJson(`/api/workspace/file${buildQuery({ path, rel_path: relPath })}`),
+  getWorkspaceTree: (
+    path: string,
+    relPath = "",
+    maxDepth = 3,
+    signal?: AbortSignal,
+  ): Promise<TreeNode[]> =>
+    fetchJson(`/api/workspace/tree${buildQuery({ path, rel_path: relPath, max_depth: maxDepth })}`, {
+      signal,
+    }),
+  getWorkspaceFile: (path: string, relPath: string, signal?: AbortSignal): Promise<FilePreview> =>
+    fetchJson(`/api/workspace/file${buildQuery({ path, rel_path: relPath })}`, { signal }),
   writeWorkspaceFile: (
     path: string,
     relPath: string,
@@ -61,4 +69,11 @@ export const workspaceApi = {
     signal?: AbortSignal,
   ): Promise<WorkspaceSearchResponse> =>
     fetchJson(`/api/workspace/search${buildQuery({ path, q, limit })}`, { signal }),
+  listMentionPaths: (
+    path: string,
+    q = "",
+    limit = 40,
+    signal?: AbortSignal,
+  ): Promise<MentionEntry[]> =>
+    fetchJson(`/api/workspace/paths${buildQuery({ path, q, limit })}`, { signal }),
 };

@@ -148,21 +148,36 @@ class McpToolRuntime:
         read_only_names: set[str] = set()
 
         async with AsyncExitStack() as stack:
-            for cfg in servers:
+            async def _connect_one(
+                cfg: e.McpServerConfig,
+            ) -> tuple[list[BaseTool], set[str]] | None:
                 secrets = _collect_server_secrets(cfg)
+                sub_stack = AsyncExitStack()
                 try:
                     target = self._target_builder(cfg)
                     adapter = _create_mcp_adapter(target)
-                    await asyncio.wait_for(stack.enter_async_context(adapter), timeout=timeout_s)
+                    await asyncio.wait_for(
+                        sub_stack.enter_async_context(adapter), timeout=timeout_s
+                    )
                     raw_tools = await asyncio.wait_for(adapter.list_tools(), timeout=timeout_s)
+                    srv_tools: list[BaseTool] = []
+                    srv_ro: set[str] = set()
                     for raw_tool in raw_tools:
                         wrapped, info = _namespace_tool(cfg.name, raw_tool)
                         if is_ask and not info.read_only:
                             continue
                         if info.read_only:
-                            read_only_names.add(info.qualified_name)
-                        tools.append(wrapped)
-                except Exception as exc:
+                            srv_ro.add(info.qualified_name)
+                        srv_tools.append(wrapped)
+                    stack.push_async_exit(sub_stack.pop_all())
+                    return srv_tools, srv_ro
+                except BaseException as exc:
+                    try:
+                        await sub_stack.aclose()
+                    except Exception:
+                        logger.debug("mcp.failed_adapter_close_error", exc_info=True)
+                    if not isinstance(exc, Exception):
+                        raise
                     err_msg = redact_text(f"{type(exc).__name__}: {exc}", extra_secrets=secrets)
                     logger.warning(
                         "mcp.connect_skipped",
@@ -172,4 +187,13 @@ class McpToolRuntime:
                             "error": err_msg,
                         },
                     )
+                    return None
+
+            results = await asyncio.gather(*(_connect_one(cfg) for cfg in servers))
+            for item in results:
+                if item is None:
+                    continue
+                srv_tools, srv_ro = item
+                tools.extend(srv_tools)
+                read_only_names.update(srv_ro)
             yield tools, frozenset(read_only_names)

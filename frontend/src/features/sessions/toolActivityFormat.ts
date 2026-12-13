@@ -73,7 +73,7 @@ function formatDirLabel(raw: string): string {
 
 export function formatToolTarget(args: Record<string, unknown>, toolName?: string): string | undefined {
   if (toolName && TODO_TOOLS.has(normTool(toolName)) && Array.isArray(args.todos)) {
-    return `${args.todos.length}개 항목`;
+    return `${args.todos.length} items`;
   }
   return firstToolStr(
     args,
@@ -82,32 +82,32 @@ export function formatToolTarget(args: Record<string, unknown>, toolName?: strin
 }
 
 export function formatExplorationLiveStatus(calls: readonly ToolCallRecord[]): string {
-  if (calls.length === 0) return "코드베이스 탐색 중...";
+  if (calls.length === 0) return "Exploring codebase...";
   const target = [...calls].reverse().find(isInProgressCall) ?? calls[calls.length - 1];
   const category = getActivityToolCategory(target.name);
   if (category === "read") {
     const base = fileBasename(firstToolStr(target.args, ["file_path", "path", "file", "target"]));
-    return base ? `${truncateShort(base, 44)} 읽는 중...` : "파일 읽는 중...";
+    return base ? `Reading ${truncateShort(base, 44)}...` : "Reading file...";
   }
   if (category === "search") {
     const pat = firstToolStr(target.args, ["pattern", "query", "q", "regex"]);
-    if (pat) return `"${truncateShort(pat, 40)}" 검색 중...`;
+    if (pat) return `Searching "${truncateShort(pat, 40)}"...`;
     const searchPath = firstToolStr(target.args, ["path", "dir", "directory"]);
-    return searchPath ? `${formatDirLabel(searchPath)} 검색 중...` : "코드 검색 중...";
+    return searchPath ? `Searching ${formatDirLabel(searchPath)}...` : "Searching code...";
   }
   if (category === "list") {
     const dirPath = firstToolStr(target.args, ["path", "dir", "directory", "file_path"]);
-    return dirPath ? `${formatDirLabel(dirPath)} 탐색 중...` : "폴더 탐색 중...";
+    return dirPath ? `Listing ${formatDirLabel(dirPath)}...` : "Listing directory...";
   }
   if (category === "edit") {
     const base = fileBasename(firstToolStr(target.args, ["file_path", "path", "file", "target"]));
-    return base ? `${truncateShort(base, 44)} 수정 중...` : "파일 수정 중...";
+    return base ? `Editing ${truncateShort(base, 44)}...` : "Editing file...";
   }
   if (category === "exec") {
     const cmd = firstToolStr(target.args, ["command", "cmd"])?.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-    return cmd ? `${truncateShort(cmd, 44)} 실행 중...` : "명령 실행 중...";
+    return cmd ? `Running ${truncateShort(cmd, 44)}...` : "Running command...";
   }
-  return category === "todo" ? "작업 목록 갱신 중..." : "코드베이스 탐색 중...";
+  return category === "todo" ? "Updating tasks..." : "Exploring codebase...";
 }
 
 export function formatExplorationSummary(calls: readonly ToolCallRecord[]): string {
@@ -122,14 +122,14 @@ export function formatExplorationSummary(calls: readonly ToolCallRecord[]): stri
     else if (category === "todo") todos += 1;
   }
   const parts = [
-    lists > 0 ? `폴더 ${lists}개 탐색` : "",
-    reads > 0 ? `파일 ${reads}개 읽음` : "",
-    searches > 0 ? `검색 ${searches}회` : "",
-    edits > 0 ? `파일 ${edits}개 수정` : "",
-    execs > 0 ? `명령 ${execs}회 실행` : "",
-    todos > 0 ? `할 일 ${todos}회 갱신` : "",
+    lists > 0 ? `Listed ${lists} ${lists === 1 ? "dir" : "dirs"}` : "",
+    reads > 0 ? `Read ${reads} ${reads === 1 ? "file" : "files"}` : "",
+    searches > 0 ? `${searches} ${searches === 1 ? "search" : "searches"}` : "",
+    edits > 0 ? `Edited ${edits} ${edits === 1 ? "file" : "files"}` : "",
+    execs > 0 ? `Ran ${execs} ${execs === 1 ? "cmd" : "cmds"}` : "",
+    todos > 0 ? `Updated todos ${todos}x` : "",
   ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" · ") : `탐색 ${calls.length}회`;
+  return parts.length > 0 ? parts.join(" · ") : `Explored (${calls.length})`;
 }
 
 export function formatCompactDuration(ms: number): string {

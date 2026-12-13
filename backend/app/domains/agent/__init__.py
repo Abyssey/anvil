@@ -15,6 +15,7 @@ from backend.app.domains.agent.harness import (
     AgentResumeRequest,
     AgentRunRequest,
     DeepAgentHarness,
+    SideQuestionRequest,
 )
 from backend.app.domains.agent.mcp import McpConfigStore, McpToolRuntime
 from backend.app.domains.agent.model_adapter import ModelFactory, ReasoningChatOpenAI
@@ -36,6 +37,7 @@ __all__ = [
     "ModelFactory",
     "PromptInspector",
     "ReasoningChatOpenAI",
+    "SideQuestionRequest",
     "SystomicRunner",
     "WalkthroughChunk",
     "WalkthroughPlan",

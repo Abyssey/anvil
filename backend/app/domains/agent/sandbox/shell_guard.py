@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import threading
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -9,7 +10,16 @@ from pathlib import PurePosixPath
 import tree_sitter_bash as _tsbash
 from tree_sitter import Language, Node, Parser
 
-_BASH_PARSER = Parser(Language(_tsbash.language()))
+_BASH_LANGUAGE = Language(_tsbash.language())
+_PARSER_LOCAL = threading.local()
+
+
+def _get_bash_parser() -> Parser:
+    parser = getattr(_PARSER_LOCAL, "parser", None)
+    if parser is None:
+        parser = Parser(_BASH_LANGUAGE)
+        _PARSER_LOCAL.parser = parser
+    return parser
 
 
 class ShellAction(StrEnum):
@@ -220,6 +230,12 @@ class ShellGuard:
             return verdict
         if mode == "plan" and not plan_approved:
             return _ask("Plan mode requires explicit approval before running shell commands.")
+        if mode == "approve":
+            if self.is_read_only_command(norm):
+                return _ALLOW
+            return _ask(
+                "Ask before edits mode requires approval before running shell commands."
+            )
         return _ALLOW
 
     @staticmethod
@@ -230,7 +246,7 @@ class ShellGuard:
         if _FORK_BOMB_RE.search(script):
             return _block("Fork bomb pattern is blocked")
         src = script.encode("utf-8", errors="replace")
-        best, stack = _ALLOW, [_BASH_PARSER.parse(src).root_node]
+        best, stack = _ALLOW, [_get_bash_parser().parse(src).root_node]
         while stack and best.action != ShellAction.BLOCK:
             node = stack.pop()
             stack.extend(reversed(node.children))
@@ -299,7 +315,7 @@ class ShellGuard:
         if not (norm := command.strip()):
             return False
         src = norm.encode("utf-8", errors="replace")
-        root = _BASH_PARSER.parse(src).root_node
+        root = _get_bash_parser().parse(src).root_node
         if root.has_error:
             return False
         cmd_count = 0

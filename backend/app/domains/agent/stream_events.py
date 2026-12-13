@@ -9,6 +9,28 @@ from typing import Any
 
 from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance, CjkStreamSanitizer
 
+_MAX_PERSISTED_ARG_CHARS = 16_000
+
+
+def _truncate_arg_value(val: object, *, depth: int = 0) -> object:
+    if isinstance(val, str):
+        if len(val) <= _MAX_PERSISTED_ARG_CHARS:
+            return val
+        omitted = len(val) - _MAX_PERSISTED_ARG_CHARS
+        return f"{val[:_MAX_PERSISTED_ARG_CHARS]}\n...[truncated {omitted} chars]"
+    if depth >= 4:
+        return val
+    if isinstance(val, Mapping):
+        return {str(k): _truncate_arg_value(v, depth=depth + 1) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_truncate_arg_value(v, depth=depth + 1) for v in val]
+    return val
+
+
+def truncate_tool_args(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Bound oversized string payloads inside streamed/persisted tool arguments."""
+    return {str(k): _truncate_arg_value(v) for k, v in args.items()}
+
 
 @dataclass(frozen=True)
 class HarnessEvent:
@@ -223,7 +245,11 @@ class RunStreamTracker:
                 evs.append(HarnessEvent("model_step", step_d))
                 for tc in tcs:
                     tid, tname = str(tc.get("id") or ""), str(tc.get("name") or "")
-                    targs = dict(ra) if isinstance(ra := tc.get("args"), Mapping) else {}
+                    targs = (
+                        truncate_tool_args(ra)
+                        if isinstance(ra := tc.get("args"), Mapping)
+                        else {}
+                    )
                     if not ns and tname == "task" and tid:
                         self._active_tasks[tid] = str(targs.get("subagent_type") or "subagent")
                     t_starts.append(HarnessEvent(

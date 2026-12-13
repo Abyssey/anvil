@@ -1,0 +1,43 @@
+{
+  "schema": "rust-anything/report@1",
+  "at": "2026-12-11T08:51:10Z",
+  "port": "b3a14816c3192356",
+  "crate_name": "workspace-search-kernel",
+  "unit": "backend/app/domains/agent/sandbox/search_kernel.py",
+  "language": "Python",
+  "language_id": "python",
+  "functions": [
+    "glob_workspace_files",
+    "grep_workspace_files"
+  ],
+  "cases": 232,
+  "matched": 232,
+  "accepted": 0,
+  "comparison": "comparison: exact",
+  "notes": [
+    "error messages not compared: 190 recorded errors checked by class only (`record --messages` compares the text too)"
+  ],
+  "speedup": 4.763565302172208,
+  "bench": [
+    {
+      "fn": "glob_workspace_files",
+      "cases": 101,
+      "original_ns": 336740.18976982473,
+      "rust_ns": 56833.281469744754,
+      "speedup": 5.925052734269596
+    },
+    {
+      "fn": "grep_workspace_files",
+      "cases": 131,
+      "original_ns": 302709.1768362,
+      "rust_ns": 79041.20648718788,
+      "speedup": 3.829764122910591
+    }
+  ],
+  "fallback_cases": 0,
+  "enabled": true,
+  "end_state": "bindings",
+  "machine": "Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz, 6 cores, Linux",
+  "markdown": "/home/abyss/projects/coding_agent/rust/workspace-search-kernel/report/REPORT.md",
+  "svg": "/home/abyss/projects/coding_agent/rust/workspace-search-kernel/report/card.svg"
+}

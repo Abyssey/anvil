@@ -71,7 +71,7 @@ export function DeleteProjectDialog({
             {sessionCount === 1 ? "session" : "sessions"} and its project memory.
           </Text>
           <CheckboxInput
-            label="디스크/NAS의 실제 프로젝트 폴더도 함께 영구 삭제"
+            label="Also permanently delete the project folder from disk"
             description={project.path}
             value={deleteWorkspace}
             onChange={(checked) => {
@@ -84,8 +84,8 @@ export function DeleteProjectDialog({
             <Banner
               status="warning"
               collapsible={false}
-              title="복구할 수 없는 영구 삭제"
-              description={`"${project.path}" 폴더와 내부 파일이 디스크/NAS에서 완전히 삭제됩니다.`}
+              title="Permanent deletion"
+              description={`The folder "${project.path}" and all files inside it will be permanently deleted from disk.`}
             />
           )}
           {error && <Banner status="error" collapsible={false} title={error} />}

@@ -68,7 +68,7 @@ describe("SubagentGroupView", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Clean · 1 Nit")).toBeInTheDocument();
     expect(
-      screen.getByText("완료 · 도구 1회 사용 (파일 1개 읽음) · 3s"),
+      screen.getByText("Completed · 1 tool call (Read 1 file) · 3s"),
     ).toBeInTheDocument();
 
     // Collapsed by default when zero [Important] issues
@@ -78,8 +78,8 @@ describe("SubagentGroupView", () => {
     fireEvent.click(
       screen.getByText("SQLite 저널 모드 및 ShellGuard 변경 사항 독립 리뷰"),
     );
-    expect(screen.getByText("내부 도구 호출 (1)")).toBeInTheDocument();
-    expect(screen.queryByText("독립 코드 리뷰 결과")).not.toBeInTheDocument();
+    expect(screen.getByText("Tool calls (1)")).toBeInTheDocument();
+    expect(screen.queryByText("Independent code review")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "리뷰 요약" })).toBeInTheDocument();
     expect(screen.getByText(/주석 보강 가능/)).toBeInTheDocument();
   });
@@ -102,7 +102,7 @@ describe("SubagentGroupView", () => {
     render(<Harness records={records} />);
 
     expect(screen.getByText("1 Important")).toBeInTheDocument();
-    expect(screen.getByText("독립 코드 리뷰 결과")).toBeInTheDocument();
+    expect(screen.getByText("Independent code review")).toBeInTheDocument();
     expect(screen.getByText(/토큰 만료 검증 누락/)).toBeInTheDocument();
   });
 });

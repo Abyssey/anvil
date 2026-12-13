@@ -224,9 +224,36 @@ export function sanitizeMermaidSvgToFragment(
   return fragment;
 }
 
+const MAX_RENDER_CACHE = 40;
+const renderResultCache = new Map<string, Extract<MermaidRenderResult, { readonly ok: true }>>();
+
+function readCachedRender(key: string): Extract<MermaidRenderResult, { readonly ok: true }> | undefined {
+  const hit = renderResultCache.get(key);
+  if (!hit) return undefined;
+  renderResultCache.delete(key);
+  renderResultCache.set(key, hit);
+  return hit;
+}
+
+function writeCachedRender(
+  key: string,
+  result: Extract<MermaidRenderResult, { readonly ok: true }>,
+): Extract<MermaidRenderResult, { readonly ok: true }> {
+  renderResultCache.delete(key);
+  renderResultCache.set(key, result);
+  while (renderResultCache.size > MAX_RENDER_CACHE) {
+    const oldest = renderResultCache.keys().next().value;
+    if (oldest !== undefined) renderResultCache.delete(oldest);
+    else break;
+  }
+  return result;
+}
+
 export async function renderMermaidSafe(source: string): Promise<MermaidRenderResult> {
   if (!source.trim()) return { ok: false, error: "Empty Mermaid diagram.", attemptedRepair: false };
   const normalized = normalizeMermaidSourceForRender(source);
+  const cached = readCachedRender(normalized);
+  if (cached) return cached;
   const opts = buildPeleRenderOptions();
   const { renderAsync } = await import("pele/lazy");
   const toOk = (
@@ -234,7 +261,7 @@ export async function renderMermaidSafe(source: string): Promise<MermaidRenderRe
     repaired: boolean,
     fixCount: number,
     repairedSource?: string,
-  ): MermaidRenderResult => ({
+  ): Extract<MermaidRenderResult, { readonly ok: true }> => ({
     ok: true,
     svg: r.svg,
     width: r.width,
@@ -246,7 +273,7 @@ export async function renderMermaidSafe(source: string): Promise<MermaidRenderRe
   });
 
   try {
-    return toOk(await renderAsync(normalized, opts), false, 0);
+    return writeCachedRender(normalized, toOk(await renderAsync(normalized, opts), false, 0));
   } catch (initialErr) {
     let repaired: { fixed: string; fixCount: number };
     try {
@@ -256,11 +283,14 @@ export async function renderMermaidSafe(source: string): Promise<MermaidRenderRe
     }
     if (repaired.fixCount > 0 && repaired.fixed !== normalized) {
       try {
-        return toOk(
-          await renderAsync(repaired.fixed, opts),
-          true,
-          repaired.fixCount,
-          repaired.fixed,
+        return writeCachedRender(
+          normalized,
+          toOk(
+            await renderAsync(repaired.fixed, opts),
+            true,
+            repaired.fixCount,
+            repaired.fixed,
+          ),
         );
       } catch (repairErr) {
         return { ok: false, error: formatRenderError(repairErr), attemptedRepair: true };

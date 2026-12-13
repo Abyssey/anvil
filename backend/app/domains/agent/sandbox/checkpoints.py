@@ -4,12 +4,11 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import shutil
 import stat
+import threading
 import time
 import uuid
-from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.app.domains.agent import run_context as rc
+from backend.app.domains.agent.sandbox.checkpoint_scanner import scan_workspace_entries
 from backend.app.shared import fs
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
 
@@ -24,20 +24,6 @@ logger = logging.getLogger(__name__)
 _RACY_WINDOW_NS = 2_000_000_000
 _MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024
 _MAX_SCANNED_FILES = 5_000
-
-
-def _walk_workspace(root: Path) -> Iterator[tuple[Path, str]]:
-    if not root.is_dir():
-        return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in rc.CP_IGNORED and not os.path.islink(os.path.join(dirpath, d))
-        )
-        for fname in sorted(filenames):
-            if fname not in rc.CP_IGNORED:
-                full = Path(dirpath) / fname
-                yield full, full.relative_to(root).as_posix()
 
 
 @dataclass
@@ -51,9 +37,18 @@ class CheckpointCapture:
 
     async def capture_baseline(self) -> None:
         if self._scan is None:
-            self._scan = await asyncio.to_thread(
-                self.store._scan_workspace, self.session_id, self.workspace_path, store_blobs=True
-            )
+            cancel_event = threading.Event()
+            try:
+                self._scan = await asyncio.to_thread(
+                    self.store._scan_workspace,
+                    self.session_id,
+                    self.workspace_path,
+                    store_blobs=True,
+                    cancel_event=cancel_event,
+                )
+            except BaseException:
+                cancel_event.set()
+                raise
 
     async def snapshot_before_write(self, virtual_or_rel_path: str) -> None:
         clean = virtual_or_rel_path.strip().lstrip("/")
@@ -77,11 +72,8 @@ class CheckpointCapture:
         return self._done[0], list(self._done[1])
 
     async def rotate_segment(self) -> tuple[str | None, list[str]]:
-        had_scan = self._scan is not None
         cid, changed = await self.finalize()
         self._scan, self._extra, self._done = None, {}, None
-        if had_scan:
-            await self.capture_baseline()
         return cid, changed
 
 
@@ -222,43 +214,56 @@ class TurnCheckpointStore:
         *,
         store_blobs: bool,
         baseline: WorkspaceScanBaseline | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, tuple[str, int]], dict[str, Any], int, set[str], bool]:
-        started_ns, scanned = time.time_ns(), 0
-        blobs = self.session_dir(session_id) / "blobs" if store_blobs else None
+        started_ns = time.time_ns()
+        if cancel_event is not None and cancel_event.is_set():
+            return {}, {}, started_ns, set(), True
+        blobs = str(self.session_dir(session_id) / "blobs") if store_blobs else None
+        base_hashes: dict[str, list[object]] = (
+            {k: [v[0], v[1]] for k, v in baseline.hashes.items()}
+            if baseline is not None
+            else {}
+        )
+        base_stats: dict[str, list[int]] = (
+            {k: [int(x) for x in v] for k, v in baseline.stats.items()}
+            if baseline is not None
+            else {}
+        )
+        cutoff_us = (baseline.cutoff_ns // 1_000) if baseline is not None else 0
+        out = scan_workspace_entries(
+            str(workspace_path.resolve()),
+            blobs,
+            sorted(rc.CP_IGNORED),
+            _MAX_SNAPSHOT_FILE_BYTES,
+            _MAX_SCANNED_FILES,
+            base_hashes,
+            base_stats,
+            cutoff_us,
+        )
+        raw_hashes = out.get("hashes")
         hashes: dict[str, tuple[str, int]] = {}
-        stats, skipped = {}, set()
-        for full, rel in _walk_workspace(workspace_path.resolve()):
-            if scanned >= _MAX_SCANNED_FILES:
-                ev = "checkpoint.scan_limit_reached"
-                logger.warning(
-                    ev, extra={"event": ev, "session_id": session_id, "limit": _MAX_SCANNED_FILES}
-                )
-                return hashes, stats, started_ns, skipped, True
-            if full.is_symlink():
-                skipped.add(rel)
-                continue
-            with suppress(OSError):
-                st = full.stat()
-                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SNAPSHOT_FILE_BYTES:
-                    if stat.S_ISREG(st.st_mode):
-                        skipped.add(rel)
-                    continue
-                stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-                if (
-                    blobs is None
-                    and baseline is not None
-                    and baseline.cutoff_ns > 0
-                    and rel in baseline.hashes
-                    and baseline.stats.get(rel) == stamp
-                    and st.st_mtime_ns < baseline.cutoff_ns
-                ):
-                    hashes[rel] = baseline.hashes[rel]
-                else:
-                    raw = full.read_bytes()
-                    sha = self._write_blob(blobs, raw) if blobs else hashlib.sha256(raw).hexdigest()
-                    hashes[rel], stats[rel] = (sha, stat.S_IMODE(st.st_mode)), stamp
-                scanned += 1
-        return hashes, stats, started_ns, skipped, False
+        if isinstance(raw_hashes, dict):
+            for rel, pair in raw_hashes.items():
+                if isinstance(pair, list) and len(pair) >= 2:
+                    hashes[str(rel)] = (str(pair[0]), int(pair[1]))
+        raw_stats = out.get("stats")
+        stats: dict[str, Any] = {}
+        if isinstance(raw_stats, dict):
+            for rel, stamp in raw_stats.items():
+                if isinstance(stamp, list):
+                    stats[str(rel)] = tuple(int(x) for x in stamp)
+        raw_skipped = out.get("skipped")
+        skipped: set[str] = (
+            {str(s) for s in raw_skipped} if isinstance(raw_skipped, list) else set()
+        )
+        truncated = bool(out.get("truncated", False))
+        if truncated:
+            ev = "checkpoint.scan_limit_reached"
+            logger.warning(
+                ev, extra={"event": ev, "session_id": session_id, "limit": _MAX_SCANNED_FILES}
+            )
+        return hashes, stats, started_ns, skipped, truncated
 
     def scan_and_store_blobs(
         self, session_id: str, workspace_path: Path
@@ -284,12 +289,7 @@ class TurnCheckpointStore:
         cands = (set(base_h) | set(cur_h) | set(cap._extra)) if cap._scan else set(cap._extra)
         baseline: dict[str, dict[str, Any]] = {}
         for rel in sorted(cands):
-            if rel in base_h:
-                if cur_h.get(rel) != base_h[rel][0]:
-                    baseline[rel] = {
-                        "existed": True, "sha256": base_h[rel][0], "mode": base_h[rel][1]
-                    }
-            elif entry := cap._extra.get(rel):
+            if (entry := cap._extra.get(rel)) is not None:
                 t = root / rel
                 if entry.get("existed"):
                     sha = (
@@ -300,6 +300,11 @@ class TurnCheckpointStore:
                         baseline[rel] = entry
                 elif t.exists() or t.is_symlink():
                     baseline[rel] = {"existed": False}
+            elif rel in base_h:
+                if cur_h.get(rel) != base_h[rel][0]:
+                    baseline[rel] = {
+                        "existed": True, "sha256": base_h[rel][0], "mode": base_h[rel][1]
+                    }
             elif rel not in skipped and rel in cur_h:
                 with suppress(OSError):
                     is_old = truncated and started_ns > 0 and (

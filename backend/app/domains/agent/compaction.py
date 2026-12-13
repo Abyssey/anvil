@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -10,6 +11,9 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
 _BASE_PROMPT_OVERHEAD_TOKENS = 1_200
+_IMAGE_BLOCK_TOKENS = 256
+_CJK_TOKEN_RE = re.compile(r"[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3040-\u30ff]")
+_DATA_URL_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{128,}")
 _SUMMARY_SYSTEM_PROMPT = (
     "You are an expert coding-agent context compactor.\n"
     "Compress the conversation transcript below into a concise, accurate handoff summary "
@@ -37,24 +41,37 @@ class CompactionOutcome:
     focus: str | None = None
 
 
-def _is_cjk_char(ch: str) -> bool:
-    code = ord(ch)
-    return (
-        0xAC00 <= code <= 0xD7A3
-        or 0x1100 <= code <= 0x11FF
-        or 0x3130 <= code <= 0x318F
-        or 0x4E00 <= code <= 0x9FFF
-        or 0x3040 <= code <= 0x30FF
-    )
-
-
 def estimate_text_tokens(text: str) -> int:
-    """Estimate token count with CJK-aware weights (minimum 1 token for non-empty text)."""
+    """Estimate token count with CJK-aware weights, skipping inline base64 data URLs."""
     if not text:
         return 0
-    cjk = sum(1 for ch in text if _is_cjk_char(ch))
-    other = len(text) - cjk
+    cleaned = _DATA_URL_RE.sub("", text) if "data:image/" in text else text
+    if not cleaned:
+        return _IMAGE_BLOCK_TOKENS
+    cjk = len(_CJK_TOKEN_RE.findall(cleaned))
+    other = len(cleaned) - cjk
     return max(1, math.ceil(cjk / 1.5 + other / 4.0))
+
+
+def estimate_message_content_tokens(content: object) -> int:
+    """Estimate token count for a LangChain message content field (str or multimodal blocks)."""
+    if isinstance(content, str):
+        return estimate_text_tokens(content)
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, str):
+                total += estimate_text_tokens(item)
+            elif isinstance(item, Mapping):
+                btype = str(item.get("type") or "")
+                if btype == "image_url" or "image_url" in item:
+                    total += _IMAGE_BLOCK_TOKENS
+                else:
+                    txt = item.get("text") or item.get("thinking")
+                    if isinstance(txt, str) and txt:
+                        total += estimate_text_tokens(txt)
+        return total
+    return estimate_text_tokens(str(content or ""))
 
 
 def _clip_middle(text: str, limit: int) -> str:

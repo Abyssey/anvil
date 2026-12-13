@@ -1,36 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Banner, Button, ChatComposer, ChatSendButton, useHotkeys, VStack } from "@astryxdesign/core";
+import { extractMentionedPaths, toggleMentionTriggerDraft } from "../mentionParser";
 import {
-  Banner,
-  Button,
-  ChatComposer,
-  HStack,
-  IconButton,
-  Kbd,
-  SegmentedControl,
-  SegmentedControlItem,
-  useHotkeys,
-  VStack,
-} from "@astryxdesign/core";
-import { StopIcon } from "@heroicons/react/24/outline";
-import { renderCompactIcon } from "@/shared/ui";
-import { computeContextUsage } from "../contextUsage";
-import {
-  applySlashCompletion,
-  buildSlashCommandList,
   COMPOSER_PLACEHOLDER_BY_MODE,
-  filterSlashCommands,
-  getCompletedLeadingSlashNames,
-  getSlashQuery,
-  type ParsedSlashCommand,
   parseSlashCommandInvocation,
-  type SlashCommandItem,
+  PLAN_COMPOSER_PLACEHOLDER,
   toggleSlashTriggerDraft,
 } from "../slashCommands";
 import { useSessionsStore } from "../store";
-import type { QuestionAnswer, QueuedPrompt, ResumeDecision, RunMode } from "../types";
-import { ContextUsageMeter } from "./ContextUsageMeter";
+import type {
+  MentionCandidate,
+  MessageAttachment,
+  QuestionAnswer,
+  QueuedPrompt,
+  ResumeDecision,
+  RunMode,
+  SendMessageExtras,
+  WorkspaceKind,
+} from "../types";
+import { ComposerDrawerAttachments } from "./ComposerAttachmentTray";
+
+export type { SendMessageExtras };
+import { ComposerFooterBar, ComposerSendActions } from "./ComposerFooterBar";
+import { MentionMenu } from "./MentionMenu";
 import { QueuedMessagesDrawer } from "./QueuedMessagesDrawer";
 import { SlashCommandMenu } from "./SlashCommandMenu";
+import { useComposerAttachments } from "./useComposerAttachments";
+import { useComposerMenus } from "./useComposerMenus";
 import { UserQuestionCard } from "./UserQuestionCard";
 
 const EMPTY_QUEUED: QueuedPrompt[] = [];
@@ -40,8 +36,16 @@ const NARROW_COMPOSER_THRESHOLD_PX = 460;
 export interface ComposerProps {
   availableSkills?: readonly { name: string; description: string }[];
   contextWindowLimit?: number;
+  workspaceKind?: WorkspaceKind;
+  showWorkspaceModePicker?: boolean;
+  isSwitchingWorkspaceMode?: boolean;
+  onSetWorkspaceMode?: (kind: WorkspaceKind) => Promise<void>;
   onSetMode: (mode: RunMode) => Promise<void>;
-  onSendMessage: (content: string, explicitPinnedSkills?: string[]) => Promise<void>;
+  onSendMessage: (
+    content: string,
+    explicitPinnedSkills?: string[],
+    options?: SendMessageExtras,
+  ) => Promise<void>;
   onCompactSession?: (focus?: string) => Promise<void>;
   onEnqueueMessage: (content: string) => Promise<void>;
   onSteerMessage: (content: string) => Promise<void>;
@@ -55,11 +59,20 @@ export interface ComposerProps {
     feedback?: string,
     answers?: QuestionAnswer[],
   ) => Promise<void>;
+  onSearchMentionPaths?: (query: string, signal?: AbortSignal) => Promise<MentionCandidate[]>;
+  onUploadAttachment?: (file: File, signal?: AbortSignal) => Promise<MessageAttachment>;
+  onAskBtw?: (question: string, mentionedPaths?: string[]) => Promise<void>;
+  onForkSession?: (title?: string) => Promise<void>;
+  onStartReview?: (focus?: string) => Promise<void>;
 }
 
 export function Composer({
   availableSkills = EMPTY_SKILLS,
   contextWindowLimit = 128_000,
+  workspaceKind = "local",
+  showWorkspaceModePicker = false,
+  isSwitchingWorkspaceMode = false,
+  onSetWorkspaceMode,
   onSetMode,
   onSendMessage,
   onCompactSession,
@@ -71,10 +84,13 @@ export function Composer({
   onRemoveQueuedMessage,
   onStopStream,
   onResumeInterrupt,
+  onSearchMentionPaths,
+  onUploadAttachment,
+  onAskBtw,
+  onForkSession,
+  onStartReview,
 }: ComposerProps) {
   const activeSession = useSessionsStore((s) => s.activeSession);
-  const messages = useSessionsStore((s) => s.messages);
-  const streamingAssistant = useSessionsStore((s) => s.streamingAssistant);
   const isStreaming = useSessionsStore((s) => s.isStreaming);
   const isCompacting = useSessionsStore((s) => s.isCompacting);
   const mode = useSessionsStore((s) => s.mode);
@@ -92,8 +108,11 @@ export function Composer({
   const lastRewoundSeqRef = useRef<number | null>(null);
   const composerRef = useRef<HTMLElement>(null);
   const [composerWidth, setComposerWidth] = useState(0);
-  const [dismissedSlashDraft, setDismissedSlashDraft] = useState<string | null>(null);
-  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [isPlanArmed, setIsPlanArmed] = useState(false);
+
+  useEffect(() => {
+    setIsPlanArmed(false);
+  }, [sid]);
 
   useEffect(() => {
     const el = composerRef.current;
@@ -103,14 +122,11 @@ export function Composer({
     };
     syncWidth(el.getBoundingClientRect().width);
     const observer = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
-      syncWidth(w);
+      syncWidth(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width);
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-
-  const isNarrowComposer = composerWidth > 0 && composerWidth < NARROW_COMPOSER_THRESHOLD_PX;
 
   useEffect(() => {
     if (rewoundDraft && rewoundDraft.seq !== lastRewoundSeqRef.current) {
@@ -125,104 +141,78 @@ export function Composer({
   const trimmedDraft = composerDraft.trim();
   const hasStreamingDraft = isStreaming && trimmedDraft.length > 0;
   const trimmedError = streamError?.trim() || "";
+  const isNarrowComposer = composerWidth > 0 && composerWidth < NARROW_COMPOSER_THRESHOLD_PX;
 
-  const slashItems = useMemo(() => buildSlashCommandList(availableSkills), [availableSkills]);
-  const slashQuery = !isStreaming && !hasPendingInterrupt ? getSlashQuery(composerDraft) : null;
-  const completedSlashNames = useMemo(
-    () => getCompletedLeadingSlashNames(composerDraft),
-    [composerDraft],
-  );
-  const filteredSlash = useMemo(
-    () => filterSlashCommands(slashItems, slashQuery, completedSlashNames),
-    [slashItems, slashQuery, completedSlashNames],
-  );
-  const isSlashMenuOpen =
-    slashQuery !== null && filteredSlash.length > 0 && dismissedSlashDraft !== composerDraft;
-  const safeSlashIdx = Math.min(slashActiveIdx, Math.max(0, filteredSlash.length - 1));
+  const {
+    pendingAttachments,
+    readyAttachments,
+    hasUploadingAttachment,
+    handleAddFiles,
+    handleRemoveAttachment,
+    clearAttachments,
+  } = useComposerAttachments({
+    sessionId: sid,
+    composerRef,
+    isBlocked: isStreaming || hasPendingInterrupt || isCompacting,
+    onUploadAttachment,
+    onError: setStreamError,
+  });
 
-  const contextUsage = useMemo(
-    () => computeContextUsage(messages, streamingAssistant, contextWindowLimit),
-    [messages, streamingAssistant, contextWindowLimit],
-  );
+  const handleSubmit = (submitted: string) => {
+    const trimmed = submitted.trim();
+    const parsedSlash = trimmed ? parseSlashCommandInvocation(trimmed) : null;
+    if (parsedSlash) return menus.dispatchSlashCommand(parsedSlash);
+    if (hasUploadingAttachment) return setStreamError("Wait for attachments to finish uploading.");
+    const uploadedList = readyAttachments
+      .map((a) => a.uploaded)
+      .filter((a): a is MessageAttachment => Boolean(a));
+    if (!trimmed && uploadedList.length === 0) return;
 
-  const runParsedSlash = (cmd: ParsedSlashCommand) => {
+    if (isStreaming) {
+      if (!trimmed) return;
+      setComposerDraft("");
+      setStreamError(null);
+      void onEnqueueMessage(trimmed);
+      return;
+    }
+    const mentionedPaths = extractMentionedPaths(trimmed);
+    const usePlanForTurn = isPlanArmed;
+    setIsPlanArmed(false);
     setComposerDraft("");
     setStreamError(null);
-    if (cmd.kind === "compact") {
-      if (!onCompactSession) return;
-      if (isStreaming) {
-        setStreamError("실행 중인 턴이 끝난 뒤 /compact를 실행해주세요.");
-        return;
-      }
-      void onCompactSession(cmd.focus || undefined);
-      return;
-    }
-    void (async () => {
-      await onSetMode("plan");
-      if (cmd.prompt) await onSendMessage(cmd.prompt);
-    })();
-  };
-
-  const handleSelectSlashItem = (item: SlashCommandItem, action: "complete" | "execute") => {
-    setDismissedSlashDraft(null);
-    setSlashActiveIdx(0);
-    if (action === "execute") {
-      if (item.kind === "command" && completedSlashNames.size === 0) {
-        runParsedSlash(
-          item.name === "compact" ? { kind: "compact", focus: "" } : { kind: "plan", prompt: "" },
-        );
-        return;
-      }
-      const lastToken = composerDraft.split(/\s+/).at(-1) ?? "";
-      if (lastToken.toLowerCase() === item.command.toLowerCase()) {
-        handleSubmit(composerDraft);
-        return;
-      }
-    }
-    setComposerDraft(applySlashCompletion(composerDraft, item.command));
-  };
-
-  const slashHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
-  slashHandlerRef.current = (e: KeyboardEvent) => {
-    if (!isSlashMenuOpen || e.isComposing || e.keyCode === 229) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      e.stopPropagation();
-      setSlashActiveIdx((idx) => (idx + 1) % filteredSlash.length);
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      setSlashActiveIdx((idx) => (idx - 1 + filteredSlash.length) % filteredSlash.length);
-      return;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      setDismissedSlashDraft(composerDraft);
-      return;
-    }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      e.stopPropagation();
-      handleSelectSlashItem(filteredSlash[safeSlashIdx], "complete");
-      return;
-    }
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      e.stopPropagation();
-      handleSelectSlashItem(filteredSlash[safeSlashIdx], "execute");
+    clearAttachments();
+    const hasExtras = uploadedList.length > 0 || mentionedPaths.length > 0 || usePlanForTurn;
+    if (hasExtras) {
+      void onSendMessage(trimmed, undefined, {
+        ...(usePlanForTurn ? { explicitMode: "plan" } : {}),
+        ...(uploadedList.length > 0 ? { attachments: uploadedList } : {}),
+        ...(mentionedPaths.length > 0 ? { mentionedPaths } : {}),
+      });
+    } else {
+      void onSendMessage(trimmed);
     }
   };
 
-  useEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    const onKeyDown = (e: KeyboardEvent) => slashHandlerRef.current(e);
-    el.addEventListener("keydown", onKeyDown, true);
-    return () => el.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  const menus = useComposerMenus({
+    composerRef,
+    composerDraft,
+    availableSkills,
+    isStreaming,
+    hasPendingInterrupt,
+    readyAttachments,
+    hasUploadingAttachment,
+    onSetDraft: setComposerDraft,
+    onSetError: setStreamError,
+    onArmPlan: () => setIsPlanArmed(true),
+    onClearAttachments: clearAttachments,
+    onSubmitDraft: handleSubmit,
+    onSendMessage,
+    onCompactSession,
+    onAskBtw,
+    onForkSession,
+    onStartReview,
+    onSearchMentionPaths,
+  });
 
   useHotkeys([
     {
@@ -241,22 +231,39 @@ export function Composer({
     },
   ]);
 
-  const handleSubmit = (submitted: string) => {
-    const trimmed = submitted.trim();
-    if (!trimmed) return;
-    const parsedSlash = parseSlashCommandInvocation(trimmed);
-    if (parsedSlash) {
-      runParsedSlash(parsedSlash);
-      return;
-    }
-    setComposerDraft("");
-    setStreamError(null);
-    if (isStreaming) void onEnqueueMessage(trimmed);
-    else void onSendMessage(trimmed);
-  };
+  const attachmentPreviewNode =
+    isPlanArmed || pendingAttachments.length > 0 ? (
+      <ComposerDrawerAttachments
+        isPlanArmed={isPlanArmed}
+        onDisarmPlan={() => setIsPlanArmed(false)}
+        attachments={pendingAttachments}
+        onRemoveAttachment={handleRemoveAttachment}
+      />
+    ) : undefined;
 
-  const canToggleSlashMenu = !isStreaming && !hasPendingInterrupt && !isCompacting;
-  const hasPromptOrEmpty = !trimmedDraft || slashQuery !== null;
+  const drawerNode =
+    queuedMessages.length > 0 || attachmentPreviewNode ? (
+      <QueuedMessagesDrawer
+        queuedMessages={queuedMessages}
+        isStreaming={isStreaming}
+        isQueuePaused={isQueuePaused}
+        isNarrow={isNarrowComposer}
+        containerWidth={composerWidth}
+        attachmentsSlot={attachmentPreviewNode}
+        onSteerQueuedMessage={onSteerQueuedMessage}
+        onSendQueuedMessageNow={onSendQueuedMessageNow}
+        onEditQueuedMessage={onEditQueuedMessage}
+        onRemoveQueuedMessage={onRemoveQueuedMessage}
+      />
+    ) : undefined;
+
+  const fileOnlySendButton =
+    !trimmedDraft && readyAttachments.length > 0 && !isStreaming && !hasPendingInterrupt ? (
+      <ChatSendButton
+        isDisabled={hasUploadingAttachment}
+        onSend={() => handleSubmit(composerDraft)}
+      />
+    ) : undefined;
 
   return (
     <VStack ref={composerRef} gap={2} width="100%">
@@ -264,11 +271,9 @@ export function Composer({
         <Banner
           status="error"
           collapsible={false}
-          title="실행 오류"
+          title="Run error"
           description={trimmedError}
-          endContent={
-            <Button label="닫기" variant="ghost" size="sm" onClick={() => setStreamError(null)} />
-          }
+          endContent={<Button label="Dismiss" variant="ghost" size="sm" onClick={() => setStreamError(null)} />}
         />
       )}
       {isUserQuestionPending && pendingInterrupt && (
@@ -278,21 +283,27 @@ export function Composer({
           onResumeInterrupt={onResumeInterrupt}
         />
       )}
-      {isSlashMenuOpen && (
+      {menus.isSlashMenuOpen && (
         <SlashCommandMenu
-          items={filteredSlash}
-          activeIndex={safeSlashIdx}
-          onSelect={(item) => handleSelectSlashItem(item, "execute")}
+          items={menus.filteredSlash}
+          activeIndex={menus.safeSlashIdx}
+          onSelect={(item) => menus.handleSelectSlashItem(item, "execute")}
+        />
+      )}
+      {menus.isMentionMenuOpen && (
+        <MentionMenu
+          items={menus.mentionItems}
+          activeIndex={menus.safeMentionIdx}
+          isLoading={menus.isMentionLoading}
+          query={menus.activeMention?.query ?? ""}
+          onSelect={menus.handleSelectMentionItem}
         />
       )}
       <ChatComposer
         value={composerDraft}
         onChange={(next) => {
           setComposerDraft(next);
-          if (dismissedSlashDraft !== null && next !== dismissedSlashDraft) {
-            setDismissedSlashDraft(null);
-          }
-          setSlashActiveIdx(0);
+          menus.notifyDraftChanged(next);
         }}
         onSubmit={handleSubmit}
         onStop={onStopStream}
@@ -300,93 +311,61 @@ export function Composer({
         isDisabled={hasPendingInterrupt || isCompacting}
         placeholder={
           isCompacting
-            ? "대화 컨텍스트를 압축하는 중입니다..."
+            ? "Compacting conversation context..."
             : isUserQuestionPending
-              ? "위 질문에 먼저 답변해주세요..."
+              ? "Answer the question above first..."
               : isStreaming
-                ? "후속 메시지 대기열 추가 (Enter) 또는 즉시 방향 수정 (Steer)..."
-                : COMPOSER_PLACEHOLDER_BY_MODE[mode]
+                ? "Queue follow-up (Enter) · Steer active run · /btw for side question..."
+                : isPlanArmed
+                  ? PLAN_COMPOSER_PLACEHOLDER
+                  : COMPOSER_PLACEHOLDER_BY_MODE[mode]
         }
-        drawer={
-          queuedMessages.length > 0 ? (
-            <QueuedMessagesDrawer
-              queuedMessages={queuedMessages}
-              isStreaming={isStreaming}
-              isQueuePaused={isQueuePaused}
-              isNarrow={isNarrowComposer}
-              containerWidth={composerWidth}
-              onSteerQueuedMessage={onSteerQueuedMessage}
-              onSendQueuedMessageNow={onSendQueuedMessageNow}
-              onEditQueuedMessage={onEditQueuedMessage}
-              onRemoveQueuedMessage={onRemoveQueuedMessage}
-            />
-          ) : undefined
-        }
+        drawer={drawerNode}
+        sendButton={fileOnlySendButton}
         sendActions={
           hasStreamingDraft ? (
-            <HStack gap={1} vAlign="center">
-              <Button
-                label="Steer"
-                variant="secondary"
-                size="sm"
-                tooltip="실행 중인 에이전트에 즉시 반영"
-                onClick={() => {
-                  if (!trimmedDraft) return;
-                  setComposerDraft("");
-                  void onSteerMessage(trimmedDraft);
-                }}
-              />
-              {!isNarrowComposer && <Kbd keys="mod+enter" />}
-              <IconButton
-                label="Stop generation"
-                tooltip="중지"
-                variant="ghost"
-                size="sm"
-                icon={renderCompactIcon(StopIcon)}
-                onClick={onStopStream}
-              />
-            </HStack>
+            <ComposerSendActions
+              isNarrow={isNarrowComposer}
+              onStop={onStopStream}
+              onSteer={() => {
+                if (!trimmedDraft) return;
+                const parsed = parseSlashCommandInvocation(trimmedDraft);
+                if (parsed?.kind === "btw") return menus.dispatchSlashCommand(parsed);
+                setComposerDraft("");
+                void onSteerMessage(trimmedDraft);
+              }}
+            />
           ) : undefined
         }
         footerActions={
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <SegmentedControl
-              label="Execution mode"
-              size="sm"
-              value={mode}
-              isDisabled={isStreaming || hasPendingInterrupt}
-              onChange={(val) => void onSetMode(val as RunMode)}
-            >
-              <SegmentedControlItem value="ask" label="Ask" />
-              <SegmentedControlItem value="plan" label="Plan" />
-              <SegmentedControlItem value="auto" label="Auto" />
-            </SegmentedControl>
-            {(isSlashMenuOpen || hasPromptOrEmpty) && (
-              <Button
-                label="Slash commands"
-                tooltip="슬래시 명령어 및 스킬 (/)"
-                variant={isSlashMenuOpen ? "secondary" : "ghost"}
-                size="sm"
-                isDisabled={!canToggleSlashMenu}
-                onClick={() => {
-                  setDismissedSlashDraft(null);
-                  setSlashActiveIdx(0);
-                  setComposerDraft(toggleSlashTriggerDraft(composerDraft, isSlashMenuOpen));
-                }}
-              >
-                /
-              </Button>
-            )}
-            <ContextUsageMeter
-              usage={contextUsage}
-              isNarrow={isNarrowComposer}
-              isStreaming={isStreaming}
-              isCompacting={isCompacting}
-              onCompact={() => {
-                if (onCompactSession) void onCompactSession();
-              }}
-            />
-          </HStack>
+          <ComposerFooterBar
+            mode={mode}
+            isStreaming={isStreaming}
+            hasPendingInterrupt={hasPendingInterrupt}
+            isCompacting={isCompacting}
+            isNarrow={isNarrowComposer}
+            canOpenMentions={Boolean(onSearchMentionPaths)}
+            canAttachFiles={Boolean(onUploadAttachment)}
+            attachmentCount={pendingAttachments.length}
+            contextWindowLimit={contextWindowLimit}
+            workspaceKind={workspaceKind}
+            showWorkspaceModePicker={showWorkspaceModePicker}
+            isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
+            onSetWorkspaceMode={onSetWorkspaceMode}
+            onSetMode={onSetMode}
+            onToggleSlash={() => {
+              menus.resetMenus();
+              setComposerDraft(toggleSlashTriggerDraft(composerDraft, menus.isSlashMenuOpen));
+            }}
+            onToggleMention={() => {
+              menus.resetMenus();
+              setComposerDraft(toggleMentionTriggerDraft(composerDraft, menus.isMentionMenuOpen));
+            }}
+            onSelectAttachmentFiles={handleAddFiles}
+            onCompact={() => {
+              if (onCompactSession) void onCompactSession();
+            }}
+          />
         }
       />
     </VStack>

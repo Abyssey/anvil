@@ -25,6 +25,11 @@ _BROKEN_SHELL_SED_RE = re.compile(
     r"\bsed\b[^\n]*\[[\u3400-\u4dbf\u4e00-\u9fff]\s*-\s*[\u3400-\u4dbf\u4e00-\u9fff]\]"
 )
 _ORPHAN_PUNCT = frozenset({"，", "、", "：", "；"})
+_CJK_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ebef]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\ud7b0-\ud7ff]")
+_SANITIZE_INTEREST_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ebef，、：；。]"
+)
 
 
 def is_cjk_han_char(ch: str) -> bool:
@@ -34,15 +39,8 @@ def is_cjk_han_char(ch: str) -> bool:
         or 0xF900 <= cp <= 0xFAFF or 0x20000 <= cp <= 0x2EBEF
     )
 
-def _is_hangul(ch: str) -> bool:
-    cp = ord(ch) if len(ch) == 1 else 0
-    return (
-        0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F
-        or 0xA960 <= cp <= 0xA97F or 0xD7B0 <= cp <= 0xD7FF
-    )
-
 def extract_cjk_han_chars(text: str) -> set[str]:
-    return {ch for ch in text if is_cjk_han_char(ch)}
+    return set(_CJK_HAN_RE.findall(text)) if text else set()
 
 def detect_broken_grep_pattern(pattern: str) -> str | None:
     if pattern and _BROKEN_GREP_RE.search(pattern):
@@ -61,6 +59,7 @@ def detect_broken_shell_cjk_regex(command: str) -> str | None:
 class CjkAllowance:
     allow_all: bool = False
     observed_chars: set[str] = field(default_factory=set)
+    synced_keys: set[tuple[object, ...]] = field(default_factory=set)
 
     def absorb_user_text(self, text: str) -> None:
         if not text:
@@ -69,7 +68,7 @@ class CjkAllowance:
         if not neg and (_AFFIRMATIVE_KO_RE.search(text) or _AFFIRMATIVE_EN_RE.search(text)):
             self.allow_all = True
         elif cjk := extract_cjk_han_chars(text):
-            if len(cjk) >= 4 and not neg and not any(_is_hangul(c) for c in text):
+            if len(cjk) >= 4 and not neg and not _HANGUL_RE.search(text):
                 self.allow_all = True
             else:
                 self.observed_chars.update(cjk)
@@ -83,8 +82,11 @@ class CjkAllowance:
     ) -> list[str]:
         if not text or self.allow_all:
             return []
-        allowed = self.observed_chars | set(extra_allowed)
-        return [c for c in dict.fromkeys(c for c in text if is_cjk_han_char(c)) if c not in allowed]
+        found = _CJK_HAN_RE.findall(text)
+        if not found:
+            return []
+        allowed = self.observed_chars | set(extra_allowed) if extra_allowed else self.observed_chars
+        return [c for c in dict.fromkeys(found) if c not in allowed]
 
     def strip_unallowed_cjk(self, text: str) -> str:
         return text if not text or self.allow_all else CjkStreamSanitizer(self).sanitize(text)
@@ -97,11 +99,31 @@ class CjkStreamSanitizer:
     def sanitize(self, chunk: str) -> str:
         if not chunk or self._allowance.allow_all:
             return chunk
+        first = _SANITIZE_INTEREST_RE.search(chunk)
+        if first is None:
+            if not self._pending and not self._just_stripped:
+                return chunk
+            prefix = self._pending
+            self._pending = ""
+            self._just_stripped = False
+            return f"{prefix}{chunk}" if prefix else chunk
+
         allowed, out = self._allowance.observed_chars, []
-        for ch in chunk:
-            if is_cjk_han_char(ch) and ch not in allowed:
-                self._pending, self._just_stripped = "", True
-            elif ch in _ORPHAN_PUNCT:
+        pos = 0
+        for match in _SANITIZE_INTEREST_RE.finditer(chunk, first.start()):
+            start = match.start()
+            if start > pos:
+                span = chunk[pos:start]
+                if self._pending:
+                    out.append(self._pending)
+                    self._pending = ""
+                if self._just_stripped and span[0] == " " and out and out[-1].endswith(" "):
+                    span = span[1:]
+                if span:
+                    out.append(span)
+                self._just_stripped = False
+            ch = match.group(0)
+            if ch in _ORPHAN_PUNCT:
                 if self._just_stripped:
                     self._just_stripped = False
                 else:
@@ -111,11 +133,24 @@ class CjkStreamSanitizer:
             elif ch == "。":
                 self._pending, self._just_stripped = "", False
                 out.append(".")
+            elif ch not in allowed:
+                self._pending, self._just_stripped = "", True
             else:
                 if self._pending:
                     out.append(self._pending)
                     self._pending = ""
-                if not (self._just_stripped and ch == " " and out and out[-1] == " "):
-                    out.append(ch)
+                out.append(ch)
                 self._just_stripped = False
+            pos = match.end()
+
+        if pos < len(chunk):
+            tail = chunk[pos:]
+            if self._pending:
+                out.append(self._pending)
+                self._pending = ""
+            if self._just_stripped and tail[0] == " " and out and out[-1].endswith(" "):
+                tail = tail[1:]
+            if tail:
+                out.append(tail)
+            self._just_stripped = False
         return "".join(out)

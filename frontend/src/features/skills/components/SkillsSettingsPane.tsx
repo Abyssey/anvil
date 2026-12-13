@@ -224,7 +224,7 @@ export function SkillsSettingsPane({ isActive, workspacePath, projectId }: Skill
   };
 
   const installControl = (s: RemoteSkillSummary) => {
-    if (isInstalledInScope(s)) return <Badge label="Installed" variant="success" />;
+    if (isInstalledInScope(s)) return <Badge label="Installed" variant="green" />;
     const key = `${s.source}:${s.skill_id}`;
     return (
       <IconButton

@@ -1,0 +1,35 @@
+{
+  "schema": "rust-anything/report@1",
+  "at": "2026-12-11T08:51:21Z",
+  "port": "0d02ea449e387084",
+  "crate_name": "mention-ranker",
+  "unit": "backend/app/domains/workspace/mention_ranker.py",
+  "language": "Python",
+  "language_id": "python",
+  "functions": [
+    "rank_mention_indices"
+  ],
+  "cases": 140,
+  "matched": 140,
+  "accepted": 0,
+  "comparison": "comparison: exact",
+  "notes": [
+    "error messages not compared: 76 recorded errors checked by class only (`record --messages` compares the text too)"
+  ],
+  "speedup": 6.872862484236763,
+  "bench": [
+    {
+      "fn": "rank_mention_indices",
+      "cases": 140,
+      "original_ns": 230027.86530961035,
+      "rust_ns": 33469.00448498573,
+      "speedup": 6.872862484236762
+    }
+  ],
+  "fallback_cases": 0,
+  "enabled": true,
+  "end_state": "bindings",
+  "machine": "Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz, 6 cores, Linux",
+  "markdown": "/home/abyss/projects/coding_agent/rust/mention-ranker/report/REPORT.md",
+  "svg": "/home/abyss/projects/coding_agent/rust/mention-ranker/report/card.svg"
+}

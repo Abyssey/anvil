@@ -197,15 +197,31 @@ class ModelFactory:
         self._async_client: httpx.AsyncClient | None = None
     def _get_sync_client(self) -> httpx.Client:
         if (c := getattr(self, "_sync_client", None)) is None or c.is_closed:
+            def _drop_sync_cookies(_resp: httpx.Response) -> None:
+                if (client := getattr(self, "_sync_client", None)) is not None and client.cookies:
+                    client.cookies.clear()
+
             c = self._sync_client = httpx.Client(
-                trust_env=False, timeout=_HTTP_TIMEOUT, limits=_HTTP_LIMITS
+                trust_env=False,
+                timeout=_HTTP_TIMEOUT,
+                limits=_HTTP_LIMITS,
+                event_hooks={"response": [_drop_sync_cookies]},
             )
         return c
     def _get_async_client(self) -> httpx.AsyncClient:
         if (c := getattr(self, "_async_client", None)) is None or c.is_closed:
             tr = getattr(self, "_http_transport", None)
+
+            async def _drop_async_cookies(_resp: httpx.Response) -> None:
+                if (client := getattr(self, "_async_client", None)) is not None and client.cookies:
+                    client.cookies.clear()
+
             c = self._async_client = httpx.AsyncClient(
-                transport=tr, trust_env=False, timeout=_HTTP_TIMEOUT, limits=_HTTP_LIMITS
+                transport=tr,
+                trust_env=False,
+                timeout=_HTTP_TIMEOUT,
+                limits=_HTTP_LIMITS,
+                event_hooks={"response": [_drop_async_cookies]},
             )
         return c
     async def aclose(self) -> None:

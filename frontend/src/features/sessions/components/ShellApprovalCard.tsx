@@ -3,7 +3,7 @@ import { useSessionsStore } from "../store";
 
 export interface ShellApprovalCardProps {
   workspacePath: string;
-  onResumeInterrupt: (decision: "approve" | "deny") => Promise<void>;
+  onResumeInterrupt: (decision: "approve" | "approve_session" | "deny") => Promise<void>;
 }
 
 export function ShellApprovalCard({
@@ -12,17 +12,28 @@ export function ShellApprovalCard({
 }: ShellApprovalCardProps) {
   const pending = useSessionsStore((s) => s.activeSession?.pending_interrupt ?? null);
   const isStreaming = useSessionsStore((s) => s.isStreaming);
-  if (pending?.kind !== "shell_approval" && pending?.kind !== "mcp_tool_approval") return null;
+  if (
+    pending?.kind !== "file_approval" &&
+    pending?.kind !== "shell_approval" &&
+    pending?.kind !== "mcp_tool_approval"
+  ) {
+    return null;
+  }
 
   const isMcp = pending.kind === "mcp_tool_approval";
+  const isFile = pending.kind === "file_approval";
   const title = isMcp
-    ? (pending.summary || "MCP tool approval required")
-    : "Shell command approval required";
+    ? (pending.summary || "MCP tool approval")
+    : isFile
+      ? "File edit approval"
+      : "Shell command approval";
   const description =
     pending.reason ??
     (isMcp
       ? "Confirm before executing this external MCP tool."
-      : "Confirm before running this command on the host.");
+      : isFile
+        ? "Confirm before modifying workspace files."
+        : "Confirm before running this command in the workspace.");
 
   return (
     <Banner
@@ -40,16 +51,23 @@ export function ShellApprovalCard({
         />
         <Text type="supporting" color="secondary">
           {isMcp
-            ? `MCP Server: ${pending.workspace ?? "external"}`
+            ? `MCP server: ${pending.workspace ?? "external"}`
             : `Workspace: ${pending.workspace ?? workspacePath}`}
         </Text>
-        <HStack gap={2} hAlign="end">
+        <HStack gap={2} hAlign="end" wrap="wrap">
           <Button
             label="Deny"
-            variant="destructive"
+            variant="ghost"
             size="sm"
             isDisabled={isStreaming}
             onClick={() => void onResumeInterrupt("deny")}
+          />
+          <Button
+            label="Allow for session"
+            variant="secondary"
+            size="sm"
+            isDisabled={isStreaming}
+            onClick={() => void onResumeInterrupt("approve_session")}
           />
           <Button
             label="Approve"

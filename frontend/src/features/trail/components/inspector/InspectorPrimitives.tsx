@@ -8,13 +8,13 @@ export type TrailInspectorSelection =
 
 const STATUS_LABEL: Record<
   string,
-  { text: string; variant: "success" | "error" | "warning" | "info" | "neutral" }
+  { text: string; variant: "blue" | "orange" | "red" | "neutral" }
 > = {
-  success: { text: "성공", variant: "success" },
-  running: { text: "실행 중", variant: "info" },
-  pending: { text: "대기 중", variant: "neutral" },
-  error: { text: "실패", variant: "error" },
-  cancelled: { text: "취소됨", variant: "warning" },
+  success: { text: "Done", variant: "neutral" },
+  running: { text: "Running", variant: "blue" },
+  pending: { text: "Pending", variant: "neutral" },
+  error: { text: "Failed", variant: "red" },
+  cancelled: { text: "Cancelled", variant: "orange" },
 };
 
 export function statusBadge(status: string) {
@@ -46,7 +46,7 @@ export function KeyValueRows({ items }: { items: readonly TrailKeyValue[] }) {
 
 export function RawJsonDisclosure({
   json,
-  label = "원문 인자 (Raw JSON) 보기",
+  label = "View raw arguments (JSON)",
 }: {
   json: string;
   label?: string;
@@ -68,21 +68,21 @@ export function RawJsonDisclosure({
 }
 
 export function panelHeading(selection: TrailInspectorSelection | null): string {
-  if (!selection) return "상세 정보";
-  if (selection.mode === "prompt") return "프롬프트 및 컨텍스트";
-  if (selection.mode === "issues") return "차단 및 오류 내역";
+  if (!selection) return "Details";
+  if (selection.mode === "prompt") return "Prompt & Context";
+  if (selection.mode === "issues") return "Issues & Guardrails";
   const p = selection.payload;
   if (p.kind === "prompt") {
-    return p.turnIndex ? `Turn ${p.turnIndex} · 요청 프롬프트` : "프롬프트 및 컨텍스트";
+    return p.turnIndex ? `Turn ${p.turnIndex} · Prompt` : "Prompt & Context";
   }
-  if (p.kind === "guardrail") return `${p.guardrailKind} 차단 상세`;
-  if (p.kind === "stream_error") return "실행 오류 상세";
+  if (p.kind === "guardrail") return `${p.guardrailKind} Guard`;
+  if (p.kind === "stream_error") return "Stream Error";
   if (p.kind === "interrupt") return p.title;
   if (p.kind === "reasoning") {
     return (
       p.stepTitle ??
-      (p.stepIndex != null ? `Turn ${p.turnIndex} · Step ${p.stepIndex}` : `Turn ${p.turnIndex} 응답`)
+      (p.stepIndex != null ? `Turn ${p.turnIndex} · Step ${p.stepIndex}` : `Turn ${p.turnIndex} Response`)
     );
   }
-  return p.kind === "subagent" ? `서브에이전트 · ${p.subagentType}` : `도구 실행 · ${p.toolName}`;
+  return p.kind === "subagent" ? `Subagent · ${p.subagentType}` : `Tool · ${p.toolName}`;
 }

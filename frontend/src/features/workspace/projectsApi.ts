@@ -12,8 +12,8 @@ export const projectsApi = {
     del(
       `/api/projects/${enc(projectId)}${options?.deleteWorkspace ? "?delete_workspace=true" : ""}`,
     ),
-  getProjectMemory: (projectId: string): Promise<ProjectMemory> =>
-    fetchJson(`/api/projects/${enc(projectId)}/memory`),
+  getProjectMemory: (projectId: string, signal?: AbortSignal): Promise<ProjectMemory> =>
+    fetchJson(`/api/projects/${enc(projectId)}/memory`, { signal }),
   updateProjectMemory: (projectId: string, content: string): Promise<ProjectMemory> =>
     sendJson("PUT", `/api/projects/${enc(projectId)}/memory`, { content }),
   clearProjectMemory: (projectId: string): Promise<void> =>

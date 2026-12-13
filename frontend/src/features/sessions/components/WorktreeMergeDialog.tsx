@@ -166,12 +166,12 @@ export function WorktreeMergeDialog({
               <Badge variant="neutral" label={preview.target_branch || "detached HEAD"} />
               {preview.uncommitted_files.length > 0 && (
                 <Badge
-                  variant="warning"
+                  variant="orange"
                   label={`${preview.uncommitted_files.length} uncommitted`}
                 />
               )}
               {preview.ahead_commits > 0 && (
-                <Badge variant="info" label={`${preview.ahead_commits} ahead`} />
+                <Badge variant="blue" label={`${preview.ahead_commits} ahead`} />
               )}
               {preview.behind_commits > 0 && (
                 <Badge variant="neutral" label={`${preview.behind_commits} behind`} />
@@ -182,8 +182,8 @@ export function WorktreeMergeDialog({
               <Banner
                 status="error"
                 collapsible={false}
-                title="원본 저장소가 detached HEAD 상태입니다"
-                description="원본 저장소에서 병합할 대상 브랜치를 체크아웃한 뒤 다시 시도하세요."
+                title="Target repository is in detached HEAD state"
+                description="Check out a target branch in the source repository before merging."
               />
             )}
 
@@ -191,8 +191,8 @@ export function WorktreeMergeDialog({
               <Banner
                 status="warning"
                 collapsible={false}
-                title="원본 워크스페이스에 커밋되지 않은 변경 사항이 있습니다"
-                description={`"${preview.target_path}"의 변경 사항을 먼저 커밋하거나 stash한 뒤 Refresh를 누르세요.`}
+                title="Source workspace has uncommitted changes"
+                description={`Commit or stash changes in "${preview.target_path}", then click Refresh.`}
               />
             )}
 
@@ -200,11 +200,11 @@ export function WorktreeMergeDialog({
               <Banner
                 status="error"
                 collapsible={false}
-                title="병합 충돌이 감지되었습니다"
+                title="Merge conflicts detected"
                 description={
                   preview.conflict_files.length > 0
-                    ? `충돌 파일: ${preview.conflict_files.join(", ")}`
-                    : "원본 브랜치와 자동 병합할 수 없습니다."
+                    ? `Conflicting files: ${preview.conflict_files.join(", ")}`
+                    : "Cannot automatically merge with the target branch."
                 }
               />
             )}
@@ -213,8 +213,8 @@ export function WorktreeMergeDialog({
               <Banner
                 status="info"
                 collapsible={false}
-                title="병합할 변경 사항이 없습니다"
-                description="Worktree에 새 커밋이나 수정된 파일이 없습니다."
+                title="No changes to merge"
+                description="No new commits or modified files in this worktree."
               />
             )}
 
@@ -258,16 +258,16 @@ export function WorktreeMergeDialog({
               placeholder="Merge worktree changes"
               description={
                 preview.uncommitted_files.length > 0
-                  ? "미커밋 파일이 먼저 worktree에 자동 커밋된 뒤 원본 브랜치로 병합됩니다."
-                  : "원본 브랜치에 기록될 병합 커밋 메시지입니다."
+                  ? "Uncommitted files are auto-committed in the worktree first, then merged into the target branch."
+                  : "Commit message recorded on the target branch."
               }
               isDisabled={isMerging}
               isRequired
             />
 
             <CheckboxInput
-              label="병합 후 worktree 및 임시 브랜치 정리하고 원본 워크스페이스로 복귀"
-              description={`완료 후 "${preview.branch}" 브랜치와 worktree 디렉터리를 제거합니다.`}
+              label="Clean up worktree and branch after merge and switch back to source"
+              description={`Removes the "${preview.branch}" branch and worktree directory after completion.`}
               value={cleanup}
               onChange={setCleanup}
               isDisabled={isMerging}

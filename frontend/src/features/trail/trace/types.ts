@@ -1,19 +1,13 @@
 import type {
   ModelStepMetric,
+  PendingInterrupt,
   ToolCallRecord,
   VerificationStamp,
 } from "@/features/sessions";
 
-export interface TrailCameraState {
-  zoom: number;
-  panX: number;
-  panY: number;
-  userAdjusted: boolean;
-  autoFollow: boolean;
-}
-
-export type TrailStatus = "pending" | "active" | "done" | "blocked";
-export type TrailEdgeKind = "need" | "active" | "done" | "blocked" | "link";
+export type WaterfallFilter = "all" | "tools" | "subagents" | "errors";
+export type WaterfallSpanKind = "reasoning" | "subagent" | "tool" | "guardrail" | "interrupt";
+export type WaterfallSpanStatus = "running" | "success" | "warning" | "error" | "pending";
 
 export interface TrailKeyValue {
   label: string;
@@ -107,7 +101,7 @@ export type TrailInspectPayload =
   | {
       kind: "interrupt";
       turnIndex: number;
-      interruptKind: "plan_review" | "shell_approval" | "mcp_tool_approval" | "user_question";
+      interruptKind: PendingInterrupt["kind"];
       title: string;
       summary: string;
       command?: string | null;
@@ -119,113 +113,6 @@ export type TrailInspectPayload =
       mode: string;
       userPrompt: string;
     };
-
-export interface TrailRecentFile {
-  file: string;
-  count: number;
-  editable: boolean;
-}
-
-export interface TrailTaskItem {
-  id: string;
-  parent: string;
-  title: string;
-  detail?: string;
-  badge?: string;
-  durationLabel?: string;
-  status: TrailStatus;
-  filePath?: string;
-  editable?: boolean;
-  inspect?: TrailInspectPayload;
-}
-
-export interface TrailComponentNode {
-  id: string;
-  band?: number;
-  col: number;
-  title: string;
-  meta: string;
-  status: TrailStatus;
-  activeWord?: string;
-  progressPct: number;
-  hasBar: boolean;
-  needs: string[];
-  links?: string[];
-  recentFiles: TrailRecentFile[];
-  footerHint?: string;
-  inspect?: TrailInspectPayload;
-}
-
-export interface TrailRunHud {
-  isLive: boolean;
-  isAwaitingApproval?: boolean;
-  mode: string;
-  stepLabel: string;
-  durationLabel: string;
-  headline: string;
-  activeNodeId?: string | null;
-  activeToolName?: string;
-  activeToolTarget?: string;
-  tokenLabel?: string;
-}
-
-export interface TrailBoard {
-  project: string;
-  branch: string;
-  components: TrailComponentNode[];
-  tasks: TrailTaskItem[];
-  hud: TrailRunHud;
-  activeNodeId: string | null;
-}
-
-export interface TrailUiState {
-  openNodes: ReadonlySet<string>;
-  closedNodes: ReadonlySet<string>;
-  unfoldAll: boolean;
-  selectedTaskId?: string | null;
-  selectedNodeId?: string | null;
-}
-
-export interface TrailNodePosition {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  nodeW: number;
-  nodeH: number;
-  nodeX: number;
-  nodeY: number;
-  detailW: number;
-  detailH: number;
-}
-
-export interface TrailCubicCurve {
-  x1: number;
-  y1: number;
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-  x2: number;
-  y2: number;
-}
-
-export interface TrailEdge {
-  id: string;
-  from: string;
-  to: string;
-  kind: TrailEdgeKind;
-  arrow: boolean;
-  curve: TrailCubicCurve;
-}
-
-export interface TrailBoardLayout {
-  phases: TrailComponentNode[];
-  byId: Record<string, TrailComponentNode>;
-  pos: Record<string, TrailNodePosition>;
-  width: number;
-  height: number;
-}
 
 export interface LiveStreamingTraceDraft {
   thinking: string;
@@ -319,8 +206,47 @@ export interface SessionTraceSummary {
   turns: TurnTraceItem[];
 }
 
-export interface AgentTrailBoardOptions {
-  hasStreamingContent?: boolean;
-  streamError?: string | null;
-  nowMs?: number;
+export interface WaterfallSpanNode {
+  id: string;
+  turnIndex: number;
+  kind: WaterfallSpanKind;
+  label: string;
+  target: string;
+  status: WaterfallSpanStatus;
+  durationMs: number | null;
+  sharePct: number;
+  isBottleneck: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  filePath?: string;
+  editable?: boolean;
+  inspect: TrailInspectPayload;
+  children?: WaterfallSpanNode[];
+}
+
+export interface WaterfallTurnModel {
+  turnIndex: number;
+  assistantMessageId: string;
+  isStreaming: boolean;
+  userPrompt: string;
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  verificationStamp: VerificationStamp | null;
+  spans: WaterfallSpanNode[];
+  errorCount: number;
+  guardrailCount: number;
+}
+
+export interface TrailRunTelemetry {
+  headline: string;
+  statusLabel: string;
+  statusVariant: "accent" | "warning" | "error" | "success" | "neutral";
+  totalDurationMs: number;
+  bottleneckSpan: WaterfallSpanNode | null;
+  inputTokens: number;
+  outputTokens: number;
+  contextPct: number;
+  issueCount: number;
+  subagentCount: number;
 }

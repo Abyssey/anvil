@@ -62,8 +62,11 @@ export const sendJson = <T>(method: string, url: string, body: unknown): Promise
 
 export const postJson = <T>(url: string, body: unknown): Promise<T> => sendJson("POST", url, body);
 
-export const postFormData = <T>(url: string, body: FormData): Promise<T> =>
-  fetchJson(url, { method: "POST", body });
+export const postFormData = <T>(
+  url: string,
+  body: FormData,
+  signal?: AbortSignal,
+): Promise<T> => fetchJson(url, { method: "POST", body, signal });
 
 export const del = <T = void>(url: string): Promise<T> => fetchJson(url, { method: "DELETE" });
 
@@ -99,16 +102,21 @@ export async function streamSSE(
     },
   });
 
+  let finished = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
+        finished = true;
         parser.feed(`${decoder.decode()}\n\n`);
         break;
       }
       parser.feed(decoder.decode(value, { stream: true }));
     }
   } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => undefined);
+    }
     reader.releaseLock();
   }
 }

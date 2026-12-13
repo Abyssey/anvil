@@ -19,7 +19,13 @@ from backend.app.shared import fs
 logger = logging.getLogger(__name__)
 VerificationStamp = Literal["passed", "failed", "none", "not_needed"]
 _EXIT_RE = re.compile(r"(?:exit[_\s-]?code|returncode)(?:\s*[:=]\s*|\s+)(-?\d+)", re.IGNORECASE)
-_SKIP_PFX = ("Command blocked:", "Shell command denied", "Plan approval")
+_SKIP_PFX = (
+    "Command blocked:",
+    "Shell command denied",
+    "Plan approval",
+    "File modification denied",
+    "Modification of governance",
+)
 _STRIKE_NOTICE = (
     "\n\n[Verification Three-Strike Rule] Automated verification failed 3 consecutive times. "
     "Stop retrying blindly or weakening tests; summarize failure evidence and root cause."
@@ -95,6 +101,8 @@ class VerificationLoopMiddleware(AgentMiddleware):
         if (cat := rc.RunContext.current_or_none()) is None or cat.verification_tracker is None:
             return None
         tr, gt = cat.verification_tracker, cat.git_tracker
+        if gt is not None:
+            await gt.refresh_if_dirty()
         if (
             not tr.mutated_workspace and gt and gt.has_changes
             and gt.baseline and gt.latest != gt.baseline

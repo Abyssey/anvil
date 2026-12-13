@@ -197,7 +197,7 @@ export function McpSettingsPane({ isActive, workspacePath, projectId }: McpSetti
                           </Text>
                           <Badge
                             label={srv.scope === "project" ? "Project" : "Global"}
-                            variant={srv.scope === "project" ? "success" : "info"}
+                            variant={srv.scope === "project" ? "green" : "blue"}
                           />
                           <Badge label={srv.transport} variant="neutral" />
                           {!srv.enabled && <Badge label="Disabled" variant="neutral" />}
@@ -259,7 +259,7 @@ export function McpSettingsPane({ isActive, workspacePath, projectId }: McpSetti
                                 <Badge
                                   key={t.qualified_name}
                                   label={`${t.name}${t.read_only ? " · RO" : ""}`}
-                                  variant={t.read_only ? "success" : "warning"}
+                                  variant={t.read_only ? "green" : "orange"}
                                 />
                               ))}
                             </HStack>

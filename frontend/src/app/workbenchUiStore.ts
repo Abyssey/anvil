@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { PendingWorktreeDelete } from "@/features/sessions";
 
-export type RightDrawerTab = "artifacts" | "files" | "diff" | null;
+export type RightDrawerTab = "artifacts" | "files" | "diff" | "preview" | null;
 export type WorkspaceView = "chat" | "trail";
 export type SettingsTab = "llm" | "skills" | "mcp" | "memory";
 

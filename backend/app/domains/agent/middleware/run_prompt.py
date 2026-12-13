@@ -49,7 +49,15 @@ MODE_PROMPTS: dict[str, str] = {
         "- Inspect via `ls`, `glob`, `grep`, `read_file`, and `explorer` (`task` with "
         "`subagent_type='explorer'`), then answer directly in chat in Korean (한국어). "
         "If code changes or commands are requested, show proposed snippets in chat and advise "
-        "switching to `Plan` or `Auto` mode."
+        "switching to `Approve` or `Auto` mode."
+    ),
+    "approve": (
+        "## Approve mode (Default Interactive Permission Mode — Read Freely, Ask Before Changes)\n"
+        "- For questions, explanations, or codebase exploration, inspect with `ls`, `glob`, "
+        "`grep`, `read_file`, and `explorer` without editing files, and reply in Korean.\n"
+        "- For implementation, bugfix, refactoring, or verification tasks, track `write_todos`, "
+        "edit workspace files under `/`, and run checks; workspace edits and mutating/test shell "
+        "commands automatically pause for user approval unless promoted for the session."
     ),
     "plan": (
         "## Plan mode (Phase 1: Clarify & Plan -> User Proceed -> Phase 2: Execute & Verify)\n"
@@ -126,7 +134,7 @@ def _filter_mode_tools(
         if mode == "ask"
         else (rc.PLAN_PREAPPROVAL_BLOCKED_TOOLS if mode == "plan" and not plan_approved else set())
     )
-    allow_rev = mode == "auto" or (mode == "plan" and plan_approved)
+    allow_rev = mode in {"approve", "auto"} or (mode == "plan" and plan_approved)
     return [
         _scope_task_tool(t, allow_reviewer=allow_rev)
         for t in tools

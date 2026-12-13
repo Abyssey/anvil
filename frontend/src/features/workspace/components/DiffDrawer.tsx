@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -19,6 +19,7 @@ import { useWorkspaceStore } from "../store";
 import type { FileDiff } from "../types";
 
 type DiffRevertTarget = { scope: "all" } | { scope: "file"; path: string };
+const EMPTY_FILES: FileDiff[] = [];
 
 function formatFileDiff(file: FileDiff): string {
   if (file.status === "untracked") {
@@ -43,7 +44,7 @@ export interface DiffDrawerProps {
   onRevertDiffFiles: (files?: string[]) => Promise<void>;
 }
 
-export function DiffDrawer({
+export const DiffDrawer = memo(function DiffDrawer({
   activeSessionId,
   isStreaming,
   onRevertDiffFiles,
@@ -54,7 +55,7 @@ export function DiffDrawer({
   const diffFocus = useWorkspaceStore((s) => s.diffFocus);
   const refreshDiff = useWorkspaceStore((s) => s.refreshDiff);
 
-  const files = diff?.files ?? [];
+  const files = diff?.files ?? EMPTY_FILES;
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<DiffRevertTarget | null>(null);
   const [isReverting, setIsReverting] = useState(false);
@@ -73,6 +74,10 @@ export function DiffDrawer({
   }, [diffFocus, files, selectedPath]);
 
   const activeFile = files.find((f) => f.path === selectedPath) ?? files[0] ?? null;
+  const activeDiffCode = useMemo(
+    () => (activeFile ? formatFileDiff(activeFile) : ""),
+    [activeFile],
+  );
 
   const handleConfirmRevert = useCallback(async () => {
     if (!confirmTarget || isReverting) return;
@@ -181,7 +186,7 @@ export function DiffDrawer({
                   endContent={
                     <Badge
                       label={file.status}
-                      variant={file.status === "deleted" ? "error" : "info"}
+                      variant={file.status === "deleted" ? "red" : "blue"}
                     />
                   }
                   onClick={() => setSelectedPath(file.path)}
@@ -205,7 +210,7 @@ export function DiffDrawer({
                     onClick={() => setConfirmTarget({ scope: "file", path: activeFile.path })}
                   />
                 }
-                code={formatFileDiff(activeFile)}
+                code={activeDiffCode}
                 language={inferCodeLanguage(activeFile.path)}
                 isDiff
                 hasLineNumbers
@@ -231,4 +236,4 @@ export function DiffDrawer({
       />
     </>
   );
-}
+});

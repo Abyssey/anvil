@@ -16,6 +16,7 @@ __all__ = [
     "DirectoryEntry",
     "FileDiff",
     "FilePreview",
+    "MentionEntry",
     "Project",
     "ProjectMemory",
     "TreeNode",
@@ -142,3 +143,9 @@ class WorkspaceSearchResponse(BaseModel):
     query: str
     matches: list[WorkspaceSearchMatch] = Field(default_factory=list)
     truncated: bool = False
+
+
+class MentionEntry(BaseModel):
+    path: str
+    kind: Literal["file", "dir"]
+    size_bytes: int | None = None

@@ -1,5 +1,5 @@
-import { Badge, Button, Card, CodeBlock, HStack, List, ListItem, Markdown, Text, VStack } from "@astryxdesign/core";
-import { MARKDOWN_PLUGINS } from "@/shared/markdown";
+import { Button, CodeBlock, Divider, HStack, List, ListItem, Markdown, Text, VStack } from "@astryxdesign/core";
+import { MARKDOWN_PLUGINS, STREAMING_MARKDOWN_PLUGINS } from "@/shared/markdown";
 import { formatDurationCompact } from "../../trace/toolSummary";
 import type { TrailInspectPayload } from "../../trace/types";
 import { statusBadge } from "./InspectorPrimitives";
@@ -18,128 +18,131 @@ export function ReasoningDetail({
   onSelectPayload,
 }: ReasoningDetailProps) {
   const called = payload.calledTools ?? [];
+  const markdownPlugins = payload.isStreaming ? STREAMING_MARKDOWN_PLUGINS : MARKDOWN_PLUGINS;
+  const metaParts: string[] = [`Turn ${payload.turnIndex}`];
+  if (payload.stepIndex != null) metaParts.push(`Step ${payload.stepIndex}`);
+  if (payload.subagent) metaParts.push(payload.subagent);
+  if (payload.durationMs > 0) metaParts.push(formatDurationCompact(payload.durationMs));
+  if (payload.inputTokens + payload.outputTokens > 0) {
+    metaParts.push(`${payload.inputTokens.toLocaleString()}→${payload.outputTokens.toLocaleString()} tok`);
+  }
+
   return (
-    <VStack gap={2} width="100%">
-      <HStack gap={1} wrap="wrap" vAlign="center">
-        <Badge label={`Turn ${payload.turnIndex}`} variant="neutral" />
-        {payload.stepIndex != null && <Badge label={`Step ${payload.stepIndex}`} variant="info" />}
-        {payload.subagent && <Badge label={payload.subagent} variant="purple" />}
-        {payload.durationMs > 0 && (
-          <Badge label={formatDurationCompact(payload.durationMs)} variant="neutral" />
-        )}
-        {payload.inputTokens + payload.outputTokens > 0 && (
-          <Badge
-            label={`${payload.inputTokens.toLocaleString()} in / ${payload.outputTokens.toLocaleString()} out tok`}
-            variant="info"
-          />
-        )}
-      </HStack>
+    <VStack gap={3} width="100%">
+      <Text type="supporting" color="secondary" hasTabularNumbers>
+        {metaParts.join(" · ")}
+      </Text>
 
-      <Card variant="muted" width="100%">
-        <VStack gap={1.5} width="100%">
-          <Badge label="1. 입력 컨텍스트 (Input)" variant="neutral" />
-          <Text type="body" size="sm">
-            {payload.userPrompt || "(사용자 프롬프트 없음)"}
+      <Divider />
+      <VStack gap={1.5} width="100%">
+        <Text type="label" weight="semibold">
+          Input Prompt
+        </Text>
+        <Text type="body" size="sm">
+          {payload.userPrompt || "(no prompt)"}
+        </Text>
+      </VStack>
+
+      <Divider />
+      <VStack gap={1.5} width="100%">
+        <Text type="label" weight="semibold">
+          Reasoning
+        </Text>
+        {payload.thinking.trim() ? (
+          <Markdown
+            contentWidth="100%"
+            density="compact"
+            isStreaming={payload.isStreaming}
+            plugins={markdownPlugins}
+          >
+            {payload.thinking}
+          </Markdown>
+        ) : (
+          <Text type="supporting" color="secondary">
+            {payload.isStreaming
+              ? "Streaming reasoning tokens..."
+              : "(no separate thinking block recorded)"}
           </Text>
-        </VStack>
-      </Card>
+        )}
+      </VStack>
 
-      <Card variant="muted" width="100%">
-        <VStack gap={1.5} width="100%">
-          <Badge label="2. 추론 과정 (<think>)" variant="purple" />
-          {payload.thinking.trim() ? (
+      <Divider />
+      <VStack gap={1.5} width="100%">
+        <HStack hAlign="between" vAlign="center" width="100%">
+          <Text type="label" weight="semibold">
+            Output
+          </Text>
+          {payload.assistantContent && called.length === 0 && (
+            <Button
+              label={showRawOutput ? "Rendered" : "Raw markdown"}
+              variant="ghost"
+              size="sm"
+              onClick={onToggleRawOutput}
+            />
+          )}
+        </HStack>
+        {called.length > 0 ? (
+          <VStack gap={1} width="100%">
+            <Text type="supporting" color="secondary">
+              {`${called.length} tool calls — select an item to inspect arguments and output.`}
+            </Text>
+            <List density="compact" hasDividers={false}>
+              {called.map((ct, idx) => (
+                <ListItem
+                  key={ct.id || `${ct.name}-${idx}`}
+                  label={ct.name}
+                  description={ct.target}
+                  onClick={
+                    ct.inspect
+                      ? () =>
+                          onSelectPayload(
+                            `drill-${ct.id || idx}`,
+                            ct.inspect as TrailInspectPayload,
+                          )
+                      : undefined
+                  }
+                  endContent={
+                    <HStack gap={1.5} vAlign="center">
+                      {ct.durationMs != null && (
+                        <Text type="supporting" color="secondary" hasTabularNumbers>
+                          {formatDurationCompact(ct.durationMs)}
+                        </Text>
+                      )}
+                      {ct.status !== "success" && statusBadge(ct.status)}
+                    </HStack>
+                  }
+                />
+              ))}
+            </List>
+          </VStack>
+        ) : payload.assistantContent.trim() ? (
+          showRawOutput ? (
+            <CodeBlock
+              code={payload.assistantContent}
+              language="markdown"
+              size="sm"
+              isWrapped
+              maxHeight={320}
+              width="100%"
+            />
+          ) : (
             <Markdown
               contentWidth="100%"
               density="compact"
               isStreaming={payload.isStreaming}
-              plugins={MARKDOWN_PLUGINS}
+              plugins={markdownPlugins}
             >
-              {payload.thinking}
+              {payload.assistantContent}
             </Markdown>
-          ) : (
-            <Text type="supporting" color="secondary">
-              {payload.isStreaming
-                ? "모델 추론 토큰을 수신하고 있습니다..."
-                : "(별도 <think> 추론 블록 없이 바로 실행되었습니다)"}
-            </Text>
-          )}
-        </VStack>
-      </Card>
-
-      <Card variant="muted" width="100%">
-        <VStack gap={1.5} width="100%">
-          <HStack hAlign="between" vAlign="center" width="100%">
-            <Badge label="3. 출력 결정 (Output)" variant="success" />
-            {payload.assistantContent && called.length === 0 && (
-              <Button
-                label={showRawOutput ? "렌더링 보기" : "원문 보기"}
-                variant="ghost"
-                size="sm"
-                onClick={onToggleRawOutput}
-              />
-            )}
-          </HStack>
-          {called.length > 0 ? (
-            <VStack gap={1} width="100%">
-              <Text type="supporting" color="secondary">
-                {`호출한 도구 (${called.length}건) — 항목을 클릭하면 입출력 상세로 이동합니다.`}
-              </Text>
-              <List density="compact" hasDividers={false}>
-                {called.map((ct, idx) => (
-                  <ListItem
-                    key={ct.id || `${ct.name}-${idx}`}
-                    label={ct.name}
-                    description={ct.target}
-                    onClick={
-                      ct.inspect
-                        ? () =>
-                            onSelectPayload(
-                              `drill-${ct.id || idx}`,
-                              ct.inspect as TrailInspectPayload,
-                            )
-                        : undefined
-                    }
-                    endContent={
-                      <HStack gap={1} vAlign="center">
-                        {ct.durationMs != null && (
-                          <Badge label={formatDurationCompact(ct.durationMs)} variant="neutral" />
-                        )}
-                        {statusBadge(ct.status)}
-                      </HStack>
-                    }
-                  />
-                ))}
-              </List>
-            </VStack>
-          ) : payload.assistantContent.trim() ? (
-            showRawOutput ? (
-              <CodeBlock
-                code={payload.assistantContent}
-                language="markdown"
-                size="sm"
-                isWrapped
-                maxHeight={320}
-                width="100%"
-              />
-            ) : (
-              <Markdown
-                contentWidth="100%"
-                density="compact"
-                isStreaming={payload.isStreaming}
-                plugins={MARKDOWN_PLUGINS}
-              >
-                {payload.assistantContent}
-              </Markdown>
-            )
-          ) : (
-            <Text type="supporting" color="secondary">
-              {payload.isStreaming
-                ? "다음 실행 도구를 결정하는 중입니다..."
-                : `호출 도구: ${payload.toolNames.join(", ") || "(없음)"}`}
-            </Text>
-          )}
-        </VStack>
-      </Card>
+          )
+        ) : (
+          <Text type="supporting" color="secondary">
+            {payload.isStreaming
+              ? "Selecting next tool calls..."
+              : `Called tools: ${payload.toolNames.join(", ") || "(none)"}`}
+          </Text>
+        )}
+      </VStack>
     </VStack>
   );
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -34,6 +35,8 @@ class SessionRepository(Protocol):
     ) -> e.Session | None: ...
     async def delete_session(self, session_id: str) -> None: ...
     async def append_message(self, message: e.ChatMessage) -> e.ChatMessage: ...
+    async def append_messages_batch(self, messages: Sequence[e.ChatMessage]) -> None: ...
+    async def has_messages(self, session_id: str) -> bool: ...
     async def list_messages(self, session_id: str) -> list[e.ChatMessage]: ...
     async def list_messages_page(
         self, session_id: str, *, before_id: str | None = None, limit: int = 20
@@ -138,28 +141,55 @@ class SQLiteSessionRepository:
         if await self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,)) == 0:
             raise SessionNotFoundError(session_id)
 
-    async def append_message(self, message: e.ChatMessage) -> e.ChatMessage:
+    @staticmethod
+    def _serialize_message_row(message: e.ChatMessage) -> tuple[object, ...]:
         tools = json.dumps([tc.model_dump(mode="json") for tc in message.tool_calls])
         trace_dict = message.trace.model_dump(mode="json") if message.trace else None
         compaction_dict = message.compaction.model_dump(mode="json") if message.compaction else None
+        attachments_list = (
+            [att.model_dump(mode="json") for att in message.attachments]
+            if message.attachments
+            else None
+        )
         pairs = (
             ("checkpoint_id", message.checkpoint_id),
             ("changed_files", list(message.changed_files) or None),
             ("verification_stamp", message.verification_stamp),
             ("trace", trace_dict),
             ("compaction", compaction_dict),
+            ("attachments", attachments_list),
+            ("mentioned_paths", list(message.mentioned_paths) or None),
+            ("review_source_session_id", message.review_source_session_id),
         )
         meta = json.dumps({k: v for k, v in pairs if v is not None}, ensure_ascii=False)
         timestamp = message.created_at.isoformat()
-        values = (
+        return (
             message.id, message.session_id, message.role, message.content,
             message.thinking, tools, meta, timestamp,
         )
+
+    async def append_message(self, message: e.ChatMessage) -> e.ChatMessage:
+        values = self._serialize_message_row(message)
         await self._db.execute(f"INSERT INTO messages {_MSG_COLS} VALUES (?,?,?,?,?,?,?,?)", values)
         return message
 
-    async def list_messages(self, session_id: str) -> list[e.ChatMessage]:
+    async def append_messages_batch(self, messages: Sequence[e.ChatMessage]) -> None:
+        if not messages:
+            return
+        rows = [self._serialize_message_row(m) for m in messages]
+        sql = f"INSERT INTO messages {_MSG_COLS} VALUES (?,?,?,?,?,?,?,?)"
         async with self._db.connect() as db:
+            await db.executemany(sql, rows)
+            await db.commit()
+
+    async def has_messages(self, session_id: str) -> bool:
+        row = await self._db.fetch_one(
+            "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (session_id,)
+        )
+        return row is not None
+
+    async def list_messages(self, session_id: str) -> list[e.ChatMessage]:
+        async with self._db.read_connect() as db:
             await self._ensure_session(db, session_id)
             sql = "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC"
             async with db.execute(sql, (session_id,)) as c:
@@ -168,7 +198,7 @@ class SQLiteSessionRepository:
     async def list_messages_page(
         self, session_id: str, *, before_id: str | None = None, limit: int = 20
     ) -> tuple[list[e.ChatMessage], bool]:
-        async with self._db.connect() as db:
+        async with self._db.read_connect() as db:
             if before_id is not None:
                 if (rowid := await self._anchor_rowid(db, session_id, before_id)) is None:
                     return [], False
@@ -207,6 +237,19 @@ class SQLiteSessionRepository:
         if isinstance(rc := meta.get("compaction"), dict):
             with contextlib.suppress(ValueError):
                 cmp_meta = e.CompactionMetadata.model_validate(rc)
+        atts: list[e.MessageAttachment] = []
+        if isinstance(raw_atts := meta.get("attachments"), list):
+            for item in raw_atts:
+                if isinstance(item, dict):
+                    with contextlib.suppress(ValueError):
+                        atts.append(e.MessageAttachment.model_validate(item))
+        rmp = meta.get("mentioned_paths")
+        mp = [str(p) for p in rmp if isinstance(p, str)] if isinstance(rmp, list) else []
+        rev_src = (
+            rv
+            if isinstance(rv := meta.get("review_source_session_id"), str) and rv
+            else None
+        )
         cf = [str(p) for p in rcf if isinstance(p, str)] if isinstance(rcf, list) else []
         return e.ChatMessage(
             id=row["id"], session_id=row["session_id"], role=row["role"], content=row["content"],
@@ -214,7 +257,9 @@ class SQLiteSessionRepository:
             checkpoint_id=v if isinstance(v := meta.get("checkpoint_id"), str) and v else None,
             changed_files=cf,
             verification_stamp=s if (s := meta.get("verification_stamp")) in _STAMPS else None,  # type: ignore[arg-type]
-            trace=tr, compaction=cmp_meta, created_at=row["created_at"],
+            trace=tr, compaction=cmp_meta,
+            attachments=atts, mentioned_paths=mp, review_source_session_id=rev_src,
+            created_at=row["created_at"],
         )
 
     @staticmethod

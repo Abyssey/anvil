@@ -114,6 +114,17 @@ def test_scrub_output_masks_known_secret_patterns_and_extra_keys() -> None:
     assert "[REDACTED]" in cleaned
 
 
+def test_approve_mode_allows_read_only_and_gates_mutating_commands() -> None:
+    guard = ShellGuard()
+    for ro_cmd in ("git status", "ls -la", "cat README.md", "git -C frontend diff --stat"):
+        assert guard.evaluate(ro_cmd, mode="approve").action == ShellAction.ALLOW
+
+    for mut_cmd in ("pytest -q", "npm run build", "touch notes.txt", "rm -f temp.txt"):
+        assert guard.evaluate(mut_cmd, mode="approve").action == ShellAction.REQUIRE_APPROVAL
+
+    assert guard.evaluate("sudo rm -rf /", mode="approve").action == ShellAction.BLOCK
+
+
 def test_is_read_only_command_classifies_safely() -> None:
     for ro_cmd in (
         "ls -la",

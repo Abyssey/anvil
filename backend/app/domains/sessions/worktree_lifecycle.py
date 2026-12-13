@@ -104,7 +104,7 @@ class SessionWorktreeLifecycle:
         self._guard_idle(session.id, "Cannot change workspace isolation while streaming.")
         if session.pending_interrupt is not None:
             raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
-        if await self._repo.list_messages(session_id):
+        if await self._repo.has_messages(session_id):
             raise err.DomainError(
                 "대화가 시작된 세션은 Worktree로 전환할 수 없습니다.",
                 409,
@@ -138,7 +138,7 @@ class SessionWorktreeLifecycle:
         self._guard_idle(session.id, "Cannot change workspace isolation while streaming.")
         if session.pending_interrupt is not None:
             raise err.DomainError("Resolve pending interrupt first.", 409, "INTERRUPT_PENDING")
-        if await self._repo.list_messages(session_id):
+        if await self._repo.has_messages(session_id):
             raise err.DomainError(
                 "대화가 시작된 세션은 Local 모드로 전환할 수 없습니다.",
                 409,

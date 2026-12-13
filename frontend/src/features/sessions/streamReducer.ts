@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  MessageAttachment,
   ModelStepMetric,
   QuestionAnswer,
   QueuedPrompt,
@@ -20,6 +21,29 @@ export const createInitialStreamingState = (startedAtMs: number): StreamingAssis
   textSplitAfterIndices: [],
   hasTrailingAssistantText: false,
 });
+
+export function applyStreamDeltas(
+  draft: StreamingAssistantDraft | null,
+  contentDelta: string,
+  thinkingDelta: string,
+): StreamingAssistantDraft | null {
+  if (!draft || (!contentDelta && !thinkingDelta)) return draft;
+  const meaningful = contentDelta.trim().length > 0;
+  const splits = draft.textSplitAfterIndices ?? [];
+  const recordSplit =
+    meaningful && draft.toolCalls.length > 0 && splits[splits.length - 1] !== draft.toolCalls.length;
+  return {
+    ...draft,
+    ...(contentDelta
+      ? {
+          content: draft.content + contentDelta,
+          textSplitAfterIndices: recordSplit ? [...splits, draft.toolCalls.length] : splits,
+          hasTrailingAssistantText: Boolean(draft.hasTrailingAssistantText) || meaningful,
+        }
+      : {}),
+    ...(thinkingDelta ? { thinking: draft.thinking + thinkingDelta } : {}),
+  };
+}
 
 export function applyStreamEvent(
   draft: StreamingAssistantDraft | null,
@@ -148,7 +172,15 @@ export function mergeFinalSessionMessages(
   };
 }
 
-export function makeLocalUserMessage(sessionId: string, content: string): ChatMessage {
+export function makeLocalUserMessage(
+  sessionId: string,
+  content: string,
+  extras?: {
+    attachments?: MessageAttachment[];
+    mentioned_paths?: string[];
+    review_source_session_id?: string | null;
+  },
+): ChatMessage {
   return {
     id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     session_id: sessionId,
@@ -156,6 +188,11 @@ export function makeLocalUserMessage(sessionId: string, content: string): ChatMe
     content,
     thinking: "",
     tool_calls: [],
+    ...(extras?.attachments?.length ? { attachments: extras.attachments } : {}),
+    ...(extras?.mentioned_paths?.length ? { mentioned_paths: extras.mentioned_paths } : {}),
+    ...(extras?.review_source_session_id
+      ? { review_source_session_id: extras.review_source_session_id }
+      : {}),
     created_at: new Date().toISOString(),
   };
 }
@@ -169,7 +206,7 @@ export function makeQueuedPrompt(content: string, pinnedSkills: string[]): Queue
   };
 }
 
-const SKIP_ANSWER = "(건너뜀 — 추천안으로 진행)";
+const SKIP_ANSWER = "(skipped — using recommended option)";
 
 export function formatOptimisticQaSummary(
   questions: readonly UserQuestionItem[],
@@ -180,7 +217,7 @@ export function formatOptimisticQaSummary(
     return questions.length === 1
       ? `Q. ${questions[0].question}\nA. ${SKIP_ANSWER}`
       : [
-          "질문 건너뜀 (추천안으로 진행)",
+          "Skipped questions (using recommended options)",
           ...questions.map((q, i) => `${i + 1}. ${q.question}`),
         ].join("\n");
   }
@@ -212,7 +249,7 @@ export function parseLeadingSkillMentions(
   }
   const fallback =
     mentionedSkills.length > 0
-      ? `선택한 스킬(${mentionedSkills.map((s) => `/${s}`).join(", ")})의 지침에 따라 현재 워크스페이스와 대화 맥락을 파악해 작업을 수행해줘.`
+      ? `Follow the instructions in the selected ${mentionedSkills.map((s) => `/${s}`).join(", ")} skill(s) for this workspace and conversation context.`
       : input.trim();
   return { cleanedContent: remaining || fallback, mentionedSkills };
 }

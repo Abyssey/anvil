@@ -5,6 +5,10 @@ export const agentApi = {
   pingLLM: (settings: LLMSettings): Promise<LlmPingResult> =>
     fetchJson("/api/agent/llm-ping", { method: "POST", headers: llmHeaders(settings) }),
 
-  getPromptPreview: (path: string, mode: string): Promise<PromptPreviewResponse> =>
-    fetchJson(`/api/agent/prompt-preview${buildQuery({ path, mode })}`),
+  getPromptPreview: (
+    path: string,
+    mode: string,
+    signal?: AbortSignal,
+  ): Promise<PromptPreviewResponse> =>
+    fetchJson(`/api/agent/prompt-preview${buildQuery({ path, mode })}`, { signal }),
 };

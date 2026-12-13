@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import tempfile
 from pathlib import Path
@@ -57,18 +56,26 @@ class VirtualWorkspaceRouter(CompositeBackend):
 
     def _comp(self, *, ensure_mem: bool = False) -> CompositeBackend:
         cat = rc.RunContext.current()
+        mem_ready = ensure_mem or cat.project_memory_dir is None
+        cache_key = (self._read_only_workspace, mem_ready)
+        if (cached := cat.backend_cache.get(cache_key)) is not None:
+            return cached
         cat.artifacts_dir.mkdir(parents=True, exist_ok=True)
         mem = cat.project_memory_dir or _EMPTY_MEM_DIR
-        if ensure_mem or cat.project_memory_dir is None:
+        if mem_ready:
             mem.mkdir(parents=True, exist_ok=True)
         routes = {
             "/artifacts/": FilesystemBackend(root_dir=cat.artifacts_dir, virtual_mode=True),
             "/memories/project/": FilesystemBackend(root_dir=mem, virtual_mode=True),
             "/skills/": self._skill_mount,
         }
-        return CompositeBackend(
+        comp = CompositeBackend(
             default=self._default_backend(cat), routes=routes, artifacts_root="/artifacts/"
         )
+        cat.backend_cache[cache_key] = comp
+        if mem_ready:
+            cat.backend_cache.setdefault((self._read_only_workspace, False), comp)
+        return comp
 
     def _prep_write(self, file_path: str, payload: str = "") -> tuple[str, str | None, bool]:
         norm = fs.normalize_virtual_path(file_path)
@@ -201,4 +208,10 @@ class GuardedLocalShellSandbox(VirtualWorkspaceRouter, bp.SandboxBackendProtocol
         return bp.ExecuteResponse(output=out, exit_code=res.exit_code, truncated=res.truncated)
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> bp.ExecuteResponse:
-        return await asyncio.to_thread(self.execute, command, timeout=timeout)
+        cat = rc.RunContext.current()
+        verdict = cat.shell_guard.evaluate(command, cat.mode)
+        if verdict.action == ShellAction.BLOCK:
+            return bp.ExecuteResponse(output=f"Command blocked: {verdict.reason}", exit_code=126)
+        res = await self._comp().aexecute(command, timeout=timeout)
+        out = cat.shell_guard.scrub_output(res.output, extra_secrets=cat.secret_values)
+        return bp.ExecuteResponse(output=out, exit_code=res.exit_code, truncated=res.truncated)

@@ -15,6 +15,7 @@ def _now() -> datetime:
 
 class RunMode(StrEnum):
     ASK = "ask"
+    APPROVE = "approve"
     PLAN = "plan"
     AUTO = "auto"
 
@@ -63,6 +64,15 @@ class CompactionMetadata(BaseModel):
     focus: str | None = None
 
 
+class MessageAttachment(BaseModel):
+    id: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    url: str
+    kind: Literal["image", "text"] = "image"
+
+
 class ChatMessage(BaseModel):
     id: str
     session_id: str
@@ -75,6 +85,9 @@ class ChatMessage(BaseModel):
     verification_stamp: Literal["passed", "failed", "none", "not_needed"] | None = None
     trace: TurnTrace | None = None
     compaction: CompactionMetadata | None = None
+    attachments: list[MessageAttachment] = []
+    mentioned_paths: list[str] = []
+    review_source_session_id: str | None = None
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -97,7 +110,13 @@ class QuestionAnswer(BaseModel):
 
 
 class PendingInterrupt(BaseModel):
-    kind: Literal["plan_review", "shell_approval", "mcp_tool_approval", "user_question"]
+    kind: Literal[
+        "plan_review",
+        "file_approval",
+        "shell_approval",
+        "mcp_tool_approval",
+        "user_question",
+    ]
     summary: str
     artifact_kind: str | None = None
     command: str | None = None
@@ -115,7 +134,7 @@ class Session(BaseModel):
     source_workspace_path: str | None = None
     worktree_branch: str | None = None
     worktree_base_commit: str | None = None
-    mode: RunMode = RunMode.ASK
+    mode: RunMode = RunMode.APPROVE
     status: SessionStatus = SessionStatus.IDLE
     is_pinned: bool = False
     pending_interrupt: PendingInterrupt | None = None
@@ -157,3 +176,16 @@ class WorktreeMergeSessionResult(BaseModel):
     target_branch: str
     strategy: Literal["squash", "merge"]
     cleaned_up: bool
+
+
+class ForkSessionResult(BaseModel):
+    session: Session
+    messages: list[ChatMessage]
+    has_more_messages: bool = False
+
+
+class ReviewSessionResult(BaseModel):
+    session: Session
+    source_session_id: str
+    review_prompt: str
+    dirty_file_count: int

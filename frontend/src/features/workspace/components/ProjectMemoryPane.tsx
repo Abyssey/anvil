@@ -136,11 +136,11 @@ export function ProjectMemoryPane({ isActive, workspacePath, workspaceName }: Pr
       <VStack gap={3} width="100%">
         <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap" width="100%">
           <HStack gap={1.5} vAlign="center" wrap="wrap">
-            <Badge label="Project-scoped" variant="info" />
+            <Badge label="Project-scoped" variant="blue" />
             <Badge label={projectName} variant="neutral" />
             <Badge
               label={memory?.has_repo_agents_md ? "Repo AGENTS.md detected" : "No repo AGENTS.md"}
-              variant={memory?.has_repo_agents_md ? "success" : "neutral"}
+              variant={memory?.has_repo_agents_md ? "green" : "neutral"}
             />
           </HStack>
           <Text type="supporting" color="secondary" hasTabularNumbers>

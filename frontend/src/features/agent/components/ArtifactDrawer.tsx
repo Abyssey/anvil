@@ -3,12 +3,15 @@ import {
   Button,
   Collapsible,
   ContextMenu,
+  Divider,
   HStack,
+  IconButton,
   List,
   ListItem,
   Markdown,
   Section,
   Selector,
+  StackItem,
   Tab,
   TabList,
   Text,
@@ -111,17 +114,53 @@ export function ArtifactDrawer({
 
   return (
     <VStack gap={3} padding={3}>
-      <TabList
-        role="tablist"
-        value={activeArtifactTab}
-        onChange={(val) => setActiveArtifactTab(val as ArtifactKind)}
-        size="sm"
-        hasDivider
-      >
-        {ARTIFACT_TABS.map((t) => (
-          <Tab key={t.value} value={t.value} panelId={`${baseId}-${t.value}`} label={t.label} />
-        ))}
-      </TabList>
+      <VStack gap={0} width="100%">
+        <HStack hAlign="between" vAlign="center" gap={2} width="100%">
+          <StackItem size="fill">
+            <TabList
+              role="tablist"
+              value={activeArtifactTab}
+              onChange={(val) => setActiveArtifactTab(val as ArtifactKind)}
+              size="sm"
+            >
+              {ARTIFACT_TABS.map((t) => (
+                <Tab key={t.value} value={t.value} panelId={`${baseId}-${t.value}`} label={t.label} />
+              ))}
+            </TabList>
+          </StackItem>
+          {activeDoc && (
+            <StackItem size="static">
+              <HStack gap={1} vAlign="center">
+                {activeArtifactTab === "implementation_plan" && priorVersions.length > 0 && (
+                  <Selector
+                    label="Plan version"
+                    isLabelHidden
+                    size="sm"
+                    variant="secondary"
+                    value={selectedSnapshot ? `v${selectedSnapshot.version}` : "latest"}
+                    onChange={(val) => setSelectedPlanVersion(val || "latest")}
+                    options={[
+                      { value: "latest", label: `Latest (v${maxPriorVer + 1})` },
+                      ...[...priorVersions]
+                        .reverse()
+                        .map((v) => ({ value: `v${v.version}`, label: `v${v.version}` })),
+                    ]}
+                  />
+                )}
+                <IconButton
+                  label="Download"
+                  tooltip={`Download ${activeDoc.kind}.md`}
+                  size="sm"
+                  variant="ghost"
+                  icon={renderCompactIcon(ArrowDownTrayIcon)}
+                  onClick={() => downloadTextFile(displayedContent, `${activeDoc.kind}.md`)}
+                />
+              </HStack>
+            </StackItem>
+          )}
+        </HStack>
+        <Divider />
+      </VStack>
       {isPlanReviewPending && (
         <PlanReviewBanner
           description="Proceed to implement this plan or send revision feedback."
@@ -159,36 +198,6 @@ export function ArtifactDrawer({
             <VStack gap={4} width="100%">
               {activeDoc && (
                 <>
-                  <HStack hAlign="between" vAlign="center" gap={2} width="100%" wrap="wrap">
-                    <HStack gap={2} vAlign="center">
-                      <Text type="label" weight="semibold">
-                        {activeDoc.title}
-                      </Text>
-                      {activeArtifactTab === "implementation_plan" && priorVersions.length > 0 && (
-                        <Selector
-                          label="Plan version"
-                          isLabelHidden
-                          size="sm"
-                          variant="secondary"
-                          value={selectedSnapshot ? `v${selectedSnapshot.version}` : "latest"}
-                          onChange={(val) => setSelectedPlanVersion(val || "latest")}
-                          options={[
-                            { value: "latest", label: `Latest (v${maxPriorVer + 1})` },
-                            ...[...priorVersions]
-                              .reverse()
-                              .map((v) => ({ value: `v${v.version}`, label: `v${v.version}` })),
-                          ]}
-                        />
-                      )}
-                    </HStack>
-                    <Button
-                      label="Download"
-                      size="sm"
-                      variant="secondary"
-                      icon={renderCompactIcon(ArrowDownTrayIcon)}
-                      onClick={() => downloadTextFile(displayedContent, `${activeDoc.kind}.md`)}
-                    />
-                  </HStack>
                   {selectedSnapshot && (
                     <Text type="supporting" color="secondary">
                       {`Archived plan version v${selectedSnapshot.version} (read-only snapshot)`}
@@ -205,7 +214,7 @@ export function ArtifactDrawer({
                       },
                     ]}
                   >
-                    <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>
+                    <Markdown contentWidth="46rem" density="default" plugins={MARKDOWN_PLUGINS}>
                       {displayedContent}
                     </Markdown>
                   </ContextMenu>

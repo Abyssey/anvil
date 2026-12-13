@@ -1,74 +1,64 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { useSessionsStore } from "@/features/sessions";
-import { MAX_TRAIL_CAMERAS, useTrailStore } from "@/features/trail/store";
+import { MAX_TRAIL_SESSIONS, useTrailStore } from "@/features/trail/store";
 
-afterEach(() => {
-  useSessionsStore.getState().reset();
-  useTrailStore.getState().reset();
-});
-
-describe("client store session eviction and trail camera LRU", () => {
-  it("evicts all per-session maps in useSessionsStore without touching other sessions", () => {
-    const store = useSessionsStore.getState();
-    store.startSessionStreaming("s1", 100);
-    store.setSessionStreamError("s1", "boom");
-    store.setSessionNotice("s1", {
-      kind: "workspace_busy",
-      blocking_session_id: "s2",
-      workspace_path: "/repo",
-    });
-    store.updateSessionQueue("s1", () => [
-      { id: "q1", content: "queued", pinnedSkills: [], createdAt: "2026-12-07T00:00:00Z" },
-    ]);
-    store.setSessionQueuePaused("s1", true);
-
-    store.startSessionStreaming("s2", 200);
-    store.setSessionStreamError("s2", "keep-me");
-
-    store.evictSession("s1");
-
-    const next = useSessionsStore.getState();
-    expect(next.streamingBySession.s1).toBeUndefined();
-    expect(next.errorsBySession.s1).toBeUndefined();
-    expect(next.noticeBySession.s1).toBeUndefined();
-    expect(next.queuedBySession.s1).toBeUndefined();
-    expect(next.queuePausedBySession.s1).toBeUndefined();
-    expect(next.streamingBySession.s2).toBeDefined();
-    expect(next.errorsBySession.s2).toBe("keep-me");
+describe("bounded store eviction on session delete", () => {
+  beforeEach(() => {
+    useSessionsStore.getState().reset();
+    useTrailStore.getState().reset();
   });
 
-  it("caps useTrailStore.trailCameras to MAX_TRAIL_CAMERAS (LRU) and supports evictSession", () => {
+  it("evicts oldest collapsed trail state once session entries exceed MAX_TRAIL_SESSIONS", () => {
     const store = useTrailStore.getState();
-    for (let i = 0; i < MAX_TRAIL_CAMERAS + 5; i += 1) {
-      store.saveTrailCamera(`s-${i}`, {
-        zoom: 1,
-        panX: i,
-        panY: i * 2,
-        userAdjusted: false,
-        autoFollow: true,
-      });
+    for (let i = 0; i < MAX_TRAIL_SESSIONS + 4; i += 1) {
+      store.toggleSpanCollapsed(`s-${i}`, "sub-1");
     }
-    const keys = Object.keys(useTrailStore.getState().trailCameras);
-    expect(keys).toHaveLength(MAX_TRAIL_CAMERAS);
-    expect(keys).not.toContain("s-0");
-    expect(keys).not.toContain("s-4");
-    expect(keys).toContain(`s-${MAX_TRAIL_CAMERAS + 4}`);
 
-    // Touch oldest surviving entry (s-5) so s-6 becomes LRU and gets evicted next.
-    const touched = { zoom: 1.5, panX: 99, panY: 99, userAdjusted: true, autoFollow: false };
-    store.saveTrailCamera("s-5", touched);
-    store.saveTrailCamera("s-new", {
-      zoom: 1,
-      panX: 1,
-      panY: 1,
-      userAdjusted: false,
-      autoFollow: true,
+    const keys = Object.keys(useTrailStore.getState().collapsedBySession);
+    expect(keys).toHaveLength(MAX_TRAIL_SESSIONS);
+    expect(useTrailStore.getState().collapsedBySession["s-0"]).toBeUndefined();
+    expect(useTrailStore.getState().collapsedBySession["s-3"]).toBeUndefined();
+    expect(useTrailStore.getState().isSpanCollapsed(`s-${MAX_TRAIL_SESSIONS + 3}`, "sub-1")).toBe(true);
+  });
+
+  it("refreshes LRU order when toggling a span in an existing session", () => {
+    const store = useTrailStore.getState();
+    for (let i = 0; i < MAX_TRAIL_SESSIONS; i += 1) {
+      store.toggleSpanCollapsed(`s-${i}`, "sub-1");
+    }
+    store.toggleSpanCollapsed("s-0", "sub-2");
+    store.toggleSpanCollapsed("s-new", "sub-1");
+
+    expect(useTrailStore.getState().collapsedBySession["s-0"]).toEqual({
+      "sub-1": true,
+      "sub-2": true,
     });
-    const afterTouch = useTrailStore.getState().trailCameras;
-    expect(afterTouch["s-5"]).toEqual(touched);
-    expect(afterTouch["s-6"]).toBeUndefined();
+    expect(useTrailStore.getState().collapsedBySession["s-1"]).toBeUndefined();
+  });
 
-    store.evictSession("s-5");
-    expect(useTrailStore.getState().getTrailCamera("s-5")).toBeNull();
+  it("drops per-session stream, error, notice, unread attention, and trail caches when evicted", () => {
+    const sessionsStore = useSessionsStore.getState();
+    sessionsStore.startSessionStreaming("s-victim", 1_000);
+    sessionsStore.setSessionStreamError("s-victim", "boom");
+    sessionsStore.setSessionNotice("s-victim", { kind: "workspace_busy", blocking_session_id: "s-keep" });
+    sessionsStore.markSessionAttention("s-victim", "completed");
+    sessionsStore.markSessionAttention("s-keep", "awaiting_approval");
+    sessionsStore.startSessionStreaming("s-keep", 2_000);
+    useTrailStore.getState().toggleSpanCollapsed("s-victim", "sub-1");
+    useTrailStore.getState().toggleSpanCollapsed("s-keep", "sub-1");
+
+    sessionsStore.evictSession("s-victim");
+    useTrailStore.getState().evictSession("s-victim");
+
+    const nextSessions = useSessionsStore.getState();
+    expect(nextSessions.streamingBySession["s-victim"]).toBeUndefined();
+    expect(nextSessions.errorsBySession["s-victim"]).toBeUndefined();
+    expect(nextSessions.noticeBySession["s-victim"]).toBeUndefined();
+    expect(nextSessions.unreadAttentionBySession["s-victim"]).toBeUndefined();
+    expect(nextSessions.streamingBySession["s-keep"]).toBeDefined();
+    expect(nextSessions.unreadAttentionBySession["s-keep"]).toBe("awaiting_approval");
+
+    expect(useTrailStore.getState().collapsedBySession["s-victim"]).toBeUndefined();
+    expect(useTrailStore.getState().collapsedBySession["s-keep"]).toEqual({ "sub-1": true });
   });
 });

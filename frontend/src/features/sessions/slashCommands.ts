@@ -10,12 +10,20 @@ export interface SlashCommandItem {
 
 export type ParsedSlashCommand =
   | { kind: "compact"; focus: string }
-  | { kind: "plan"; prompt: string };
+  | { kind: "plan"; prompt: string }
+  | { kind: "btw"; question: string }
+  | { kind: "fork"; title: string }
+  | { kind: "review"; focus: string };
+
+export const DEFAULT_COMPOSER_PLACEHOLDER = "Ask anything, @ to mention, / for commands";
+export const PLAN_COMPOSER_PLACEHOLDER = "Describe the task to plan first...";
+export const READONLY_REVIEW_PLACEHOLDER = "Ask a question in read-only mode...";
 
 export const COMPOSER_PLACEHOLDER_BY_MODE: Record<RunMode, string> = {
-  ask: "코드베이스 구조나 동작 원리를 질문하거나 / 명령어를 입력해보세요...",
-  plan: "구현 계획을 세우고 승인 후 실행할 작업을 설명해주세요 (/plan, /grill-me)...",
-  auto: "탐색부터 수정·검증까지 자율 수행할 작업을 입력해주세요 (/compact, /plan)...",
+  ask: READONLY_REVIEW_PLACEHOLDER,
+  approve: DEFAULT_COMPOSER_PLACEHOLDER,
+  plan: PLAN_COMPOSER_PLACEHOLDER,
+  auto: DEFAULT_COMPOSER_PLACEHOLDER,
 };
 
 const SLASH_TOKEN_RE = /^\/[A-Za-z0-9_-]+$/;
@@ -23,18 +31,39 @@ const SLASH_PARTIAL_RE = /^\/[A-Za-z0-9_-]*$/;
 
 const BUILT_IN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   {
+    name: "btw",
+    command: "/btw",
+    kind: "command",
+    argsHint: "<question>",
+    description: "Ask a quick side question using current context without adding to history",
+  },
+  {
+    name: "fork",
+    command: "/fork",
+    kind: "command",
+    argsHint: "[title]",
+    description: "Branch the current conversation into a new session",
+  },
+  {
+    name: "review",
+    command: "/review",
+    kind: "command",
+    argsHint: "[focus]",
+    description: "Review the current git diff in an unbiased read-only session",
+  },
+  {
     name: "compact",
     command: "/compact",
     kind: "command",
     argsHint: "[focus]",
-    description: "대화 컨텍스트를 요약·압축하여 토큰 공간 확보",
+    description: "Summarize and compact conversation context to free token budget",
   },
   {
     name: "plan",
     command: "/plan",
     kind: "command",
-    argsHint: "[요청]",
-    description: "Plan 모드로 전환 (요청 입력 시 바로 계획 수립)",
+    argsHint: "[task]",
+    description: "Run this turn using the step-by-step plan review workflow",
   },
 ];
 
@@ -122,5 +151,8 @@ export function parseSlashCommandInvocation(raw: string): ParsedSlashCommand | n
   const rest = (match[2] ?? "").trim();
   if (cmd === "compact") return { kind: "compact", focus: rest };
   if (cmd === "plan") return { kind: "plan", prompt: rest };
+  if (cmd === "btw") return { kind: "btw", question: rest };
+  if (cmd === "fork") return { kind: "fork", title: rest };
+  if (cmd === "review") return { kind: "review", focus: rest };
   return null;
 }

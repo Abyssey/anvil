@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
-import os
-import time
-from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 from deepagents.backends import FilesystemBackend, LocalShellBackend
-from deepagents.backends.filesystem import _DEFAULT_GLOB_TIMEOUT, DEFAULT_GREP_TIMEOUT
+from deepagents.backends.filesystem import DEFAULT_GREP_TIMEOUT
 from deepagents.backends.protocol import FileInfo, GlobResult, GrepResult
 from deepagents.backends.utils import InvalidGlobPatternError, compile_grep_include_glob
+
+from backend.app.domains.agent.sandbox.search_kernel import (
+    glob_workspace_files,
+    grep_workspace_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,19 +38,7 @@ IGNORED_SEARCH_DIRS: frozenset[str] = frozenset({
     ".tox",
 })
 DEFAULT_GREP_MAX_COUNT = 250
-
-
-def _iter_pruned_files(search_path: Path) -> Iterator[Path]:
-    """Walk *search_path* without descending into ignored directories or symlinks."""
-    for dirpath, dirnames, filenames in os.walk(search_path, followlinks=False):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in IGNORED_SEARCH_DIRS and not os.path.islink(os.path.join(dirpath, d))
-        )
-        root_dir = Path(dirpath)
-        for fname in sorted(filenames):
-            yield root_dir / fname
+DEFAULT_SEARCH_MAX_FILES = 50_000
 
 
 class _PrunedWorkspaceMixin:
@@ -60,7 +50,7 @@ class _PrunedWorkspaceMixin:
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         try:
-            matches_pattern = compile_grep_include_glob(pattern)
+            compile_grep_include_glob(pattern)
         except InvalidGlobPatternError as exc:
             return GlobResult(error=str(exc), matches=None)
 
@@ -74,58 +64,40 @@ class _PrunedWorkspaceMixin:
             display_path = path if path is not None else "<default>"
             return GlobResult(error=f"Error globbing path '{display_path}': {exc}", matches=[])
 
-        deadline = time.monotonic() + _DEFAULT_GLOB_TIMEOUT
-        truncated = False
-        results: list[FileInfo] = []
         try:
-            for matched_path in _iter_pruned_files(search_path):
-                if time.monotonic() > deadline:
-                    logger.warning(
-                        "Glob of '%s' timed out after %ss with %d match(es)",
-                        path if path is not None else "<default>",
-                        _DEFAULT_GLOB_TIMEOUT,
-                        len(results),
-                    )
-                    truncated = True
-                    break
-                try:
-                    rel_path = matched_path.relative_to(search_path).as_posix()
-                except ValueError:
-                    continue
-                if not matches_pattern(rel_path):
-                    continue
-                try:
-                    if not matched_path.is_file():
-                        continue
-                except (PermissionError, OSError, RuntimeError):
-                    continue
-                if self.virtual_mode:
-                    try:
-                        matched_path.resolve().relative_to(self.cwd)
-                        virt = self._to_virtual_path(matched_path)  # type: ignore[attr-defined]
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    out_path = virt
-                else:
-                    out_path = str(matched_path)
-                try:
-                    st = matched_path.stat()
-                    results.append({
-                        "path": out_path,
-                        "is_dir": False,
-                        "size": int(st.st_size),
-                        "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(),
-                    })
-                except OSError:
-                    results.append({"path": out_path, "is_dir": False})
+            out = glob_workspace_files(
+                str(search_path),
+                str(self.cwd),
+                pattern,
+                sorted(IGNORED_SEARCH_DIRS),
+                bool(self.virtual_mode),
+                DEFAULT_SEARCH_MAX_FILES,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             display_path = path if path is not None else "<default>"
             msg = f"Glob of '{display_path}' aborted partway: {exc}"
             logger.warning("%s", msg, exc_info=True)
-            results.sort(key=lambda x: x.get("path", ""))
-            return GlobResult(error=msg, matches=results)
+            return GlobResult(error=msg, matches=[])
 
-        results.sort(key=lambda x: x.get("path", ""))
+        truncated = bool(out.get("truncated", False))
+        results: list[FileInfo] = []
+        raw_entries = out.get("entries")
+        if isinstance(raw_entries, list):
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                size = int(entry.get("size", -1))
+                mtime_us = int(entry.get("mtime_us", 0))
+                if size >= 0:
+                    results.append({
+                        "path": str(entry["path"]),
+                        "is_dir": False,
+                        "size": size,
+                        "modified_at": datetime.fromtimestamp(mtime_us / 1_000_000).isoformat(),
+                    })
+                else:
+                    results.append({"path": str(entry["path"]), "is_dir": False})
+
         return GlobResult(
             matches=results,
             truncated=truncated,
@@ -180,81 +152,41 @@ class _PrunedWorkspaceMixin:
         max_count: int | None = None,
         timeout: int = DEFAULT_GREP_TIMEOUT,
     ) -> tuple[dict[str, list[tuple[int, str]]], bool, str | None]:
-        deadline = time.monotonic() + timeout
-        glob_matcher = compile_grep_include_glob(include_glob) if include_glob else None
-        total = 0
-        results: dict[str, list[tuple[int, str]]] = {}
-        file_errors: list[str] = []
-        root = base_full if base_full.is_dir() else base_full.parent
-
-        def _err_msg() -> str | None:
-            return (
-                "One or more files could not be fully searched:\n" + "\n".join(file_errors)
-                if file_errors
-                else None
-            )
-
-        def _safe_detail(exc: Exception) -> str:
-            if isinstance(exc, OSError):
-                detail = exc.strerror
-            else:
-                detail = getattr(exc, "reason", None)
-                if detail is None and not self.virtual_mode:
-                    detail = str(exc)
-            return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
-
+        _ = timeout
+        if include_glob:
+            compile_grep_include_glob(include_glob)
         try:
-            files = _iter_pruned_files(root) if base_full == root else (base_full,)
-            for fp in files:
-                if time.monotonic() > deadline:
-                    logger.warning("Grep of '%s' timed out after %ss", base_full, timeout)
-                    return results, True, None
-                try:
-                    if not fp.is_file():
-                        continue
-                    if glob_matcher is not None and not glob_matcher(
-                        fp.relative_to(root).as_posix()
-                    ):
-                        continue
-                    if fp.stat().st_size > self.max_file_size_bytes:
-                        continue
-                except (PermissionError, OSError, RuntimeError, ValueError):
-                    continue
-
-                if self.virtual_mode:
-                    try:
-                        virt_path = self._to_virtual_path(fp)  # type: ignore[attr-defined]
-                    except (ValueError, OSError, RuntimeError):
-                        continue
-                else:
-                    virt_path = str(fp)
-
-                scanned_lines = 0
-                try:
-                    with fp.open(encoding="utf-8", errors="strict") as handle:
-                        for line_num, raw_line in enumerate(handle, 1):
-                            scanned_lines = line_num
-                            if line_num % 2048 == 0 and time.monotonic() > deadline:
-                                return results, True, None
-                            if pattern not in raw_line:
-                                continue
-                            if max_count is not None and total >= max_count:
-                                return results, True, _err_msg()
-                            results.setdefault(virt_path, []).append(
-                                (line_num, raw_line.rstrip("\n"))
-                            )
-                            total += 1
-                except UnicodeDecodeError as exc:
-                    if scanned_lines > 0 or virt_path in results:
-                        file_errors.append(f"- {virt_path}: {_safe_detail(exc)}")
-                except (OSError, RuntimeError) as exc:
-                    file_errors.append(f"- {virt_path}: {_safe_detail(exc)}")
-        except (OSError, RuntimeError) as exc:
+            out = grep_workspace_files(
+                str(base_full),
+                str(self.cwd),
+                pattern,
+                include_glob,
+                sorted(IGNORED_SEARCH_DIRS),
+                int(self.max_file_size_bytes),
+                -1 if max_count is None else int(max_count),
+                bool(self.virtual_mode),
+                DEFAULT_SEARCH_MAX_FILES,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
             disp = self._display_path(base_full)  # type: ignore[attr-defined]
-            msg = f"Grep of '{disp}' aborted: {_safe_detail(exc)}"
-            return results, False, msg
+            detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+            msg = f"Grep of '{disp}' aborted: {type(exc).__name__}: {detail}"
+            return {}, False, msg
 
-        return results, False, _err_msg()
+        results: dict[str, list[tuple[int, str]]] = {}
+        raw_matches = out.get("matches")
+        if isinstance(raw_matches, list):
+            for row in raw_matches:
+                if isinstance(row, list) and len(row) >= 3:
+                    results.setdefault(str(row[0]), []).append((int(row[1]), str(row[2])))
+        raw_errors = out.get("file_errors")
+        file_errors = [str(e) for e in raw_errors] if isinstance(raw_errors, list) else []
+        err_msg = (
+            "One or more files could not be fully searched:\n" + "\n".join(file_errors)
+            if file_errors
+            else None
+        )
+        return results, bool(out.get("truncated", False)), err_msg
 
 
 class PrunedFilesystemBackend(_PrunedWorkspaceMixin, FilesystemBackend):

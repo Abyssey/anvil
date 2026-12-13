@@ -1,0 +1,50 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "backend/app/domains/workspace/mention_ranker.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "mention-ranker",
+  "exports": [
+    {
+      "name": "rank_mention_indices",
+      "file": "backend/app/domains/workspace/mention_ranker.py",
+      "line": 29,
+      "params": [
+        {
+          "name": "paths",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "is_dir_flags",
+          "ts_type": "boolean[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "query",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "limit",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc",
+  "end_state": "bindings"
+}

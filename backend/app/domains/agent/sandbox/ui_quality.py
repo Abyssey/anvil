@@ -248,13 +248,37 @@ class SystomicRunner:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        max_bytes = 4 * 1024 * 1024
         try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=self._timeout_s)
+            async def _read(stream: asyncio.StreamReader | None) -> bytes:
+                if stream is None:
+                    return b""
+                buf = bytearray()
+                while len(buf) < max_bytes:
+                    chunk = await stream.read(min(65_536, max_bytes - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            async def _collect() -> tuple[bytes, bytes]:
+                out_b, err_b = await asyncio.gather(_read(proc.stdout), _read(proc.stderr))
+                await proc.wait()
+                return out_b, err_b
+
+            out_b, err_b = await asyncio.wait_for(_collect(), timeout=self._timeout_s)
         except TimeoutError:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
             return "", "", -1, True
+        except BaseException:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            with contextlib.suppress(BaseException):
+                await proc.wait()
+            raise
         return (
             out_b.decode("utf-8", errors="replace"),
             err_b.decode("utf-8", errors="replace"),

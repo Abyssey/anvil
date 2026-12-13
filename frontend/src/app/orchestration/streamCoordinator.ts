@@ -5,32 +5,49 @@ import { useAgentStore } from "@/features/agent";
 import { artifactsApi, type ArtifactDoc, useArtifactsStore } from "@/features/agent";
 import { useProjectsStore } from "@/features/workspace";
 import {
+  extractMentionedPaths,
   formatOptimisticQaSummary, makeLocalUserMessage, mergeFinalSessionMessages,
-  parseLeadingSkillMentions, sessionsApi, useSessionsStore, type ChatMessage, type PendingInterrupt,
-  type QuestionAnswer, type ResumeDecision, type RunMode, type Session, type StreamEvent,
+  parseLeadingSkillMentions, resolveSessionRunMode, sessionsApi, useSessionsStore, type ChatMessage,
+  type MessageAttachment, type PendingInterrupt, type QuestionAnswer, type ResumeDecision,
+  type RunMode, type Session, type StreamEvent,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
+import { notifySessionRunOutcome, setAttentionSelectHandler } from "./sessionAttention";
+import { createStreamDeltaBatcher } from "./streamDeltaBatcher";
+
+export { setAttentionSelectHandler };
 
 const MISSING_LLM_MSG = "Configure Endpoint URL, Model ID, and API Key in Settings.";
 const controllersBySession = new Map<string, AbortController>();
 const streamPromisesBySession = new Map<string, Promise<void>>();
 const manualStopBySession = new Set<string>();
 const deletingSessions = new Set<string>();
+const deltaBatcher = createStreamDeltaBatcher((sid, tokenDelta, thinkingDelta) => {
+  useSessionsStore.getState().appendSessionDeltas(sid, tokenDelta, thinkingDelta);
+});
+
+export function flushSessionDeltas(sessionId: string): void {
+  deltaBatcher.flush(sessionId);
+}
 
 export async function abortSessionStream(
   sessionId: string,
   options?: { forDelete?: boolean },
 ): Promise<void> {
-  if (options?.forDelete) deletingSessions.add(sessionId);
-  manualStopBySession.add(sessionId);
   const ctrl = controllersBySession.get(sessionId);
   const inflight = streamPromisesBySession.get(sessionId);
-  ctrl?.abort();
-  controllersBySession.delete(sessionId);
+  if (ctrl) {
+    if (options?.forDelete) deletingSessions.add(sessionId);
+    manualStopBySession.add(sessionId);
+    ctrl.abort();
+    controllersBySession.delete(sessionId);
+  }
+  deltaBatcher.clear(sessionId);
   if (inflight) await inflight.catch(() => undefined);
   deletingSessions.delete(sessionId);
+  manualStopBySession.delete(sessionId);
 }
 
 export function abortActiveStream(): void {
@@ -39,6 +56,7 @@ export function abortActiveStream(): void {
 }
 
 export function abortAllStreams(): void {
+  deltaBatcher.clearAll();
   for (const sid of Array.from(controllersBySession.keys())) {
     deletingSessions.add(sid);
     manualStopBySession.add(sid);
@@ -46,6 +64,7 @@ export function abortAllStreams(): void {
   }
   controllersBySession.clear();
   streamPromisesBySession.clear();
+  manualStopBySession.clear();
 }
 
 function ensureLLMConfigured(): boolean {
@@ -53,19 +72,17 @@ function ensureLLMConfigured(): boolean {
   useWorkbenchUiStore.getState().openSettings();
   return false;
 }
-
 function ensureLLMConfiguredWithNotice(): boolean {
   if (ensureLLMConfigured()) return true;
   useSessionsStore.getState().setStreamError(MISSING_LLM_MSG);
   return false;
 }
-
 interface RunSSEStreamParams {
   kind: "message" | "resume";
   targetSessionId: string;
   workspacePath: string;
   payload:
-    | { content: string; mode: RunMode; pinned_skills: string[] }
+    | { content: string; mode: RunMode; pinned_skills: string[]; attachment_ids?: string[]; mentioned_paths?: string[]; review_source_session_id?: string | null }
     | { decision: ResumeDecision; feedback: string | null; answers?: QuestionAnswer[] };
   localMessages?: readonly ChatMessage[];
 }
@@ -96,9 +113,14 @@ async function runSSEStream({
   const settings = useAgentStore.getState().settings;
 
   const onEvent = ({ event, data: d }: StreamEvent) => {
+    if (event === "token" || event === "thinking") {
+      deltaBatcher.enqueue(targetSessionId, event, String(d.text ?? ""));
+      return;
+    }
+    deltaBatcher.flush(targetSessionId);
     const sess = useSessionsStore.getState();
     const isActive = sess.activeSession?.id === targetSessionId;
-    if (event === "thinking" || event === "model_step" || event === "token" || event === "tool_start" || event === "tool_end") {
+    if (event === "model_step" || event === "tool_start" || event === "tool_end") {
       sess.applySessionStreamingEvent(targetSessionId, { event, data: d }, { toolStartedAt });
       return;
     }
@@ -125,7 +147,9 @@ async function runSSEStream({
       sawInterrupt = true;
       const pending = d as unknown as PendingInterrupt;
       sess.setSessionStatus(targetSessionId, "awaiting_approval", pending);
-      if (isActive && pending.kind === "plan_review") {
+      if (!isActive) {
+        sess.markSessionAttention(targetSessionId, "awaiting_approval");
+      } else if (pending.kind === "plan_review") {
         void useArtifactsStore.getState().refreshArtifacts(targetSessionId);
         useArtifactsStore.getState().setActiveArtifactTab("implementation_plan");
         useWorkbenchUiStore.getState().setRightDrawerTab("artifacts");
@@ -160,7 +184,7 @@ async function runSSEStream({
   taskPromise = (async () => {
     try {
       if (kind === "message") {
-        await sessionsApi.streamMessage(targetSessionId, payload as { content: string; mode: RunMode; pinned_skills: string[] }, settings, controller.signal, onEvent);
+        await sessionsApi.streamMessage(targetSessionId, payload as Extract<RunSSEStreamParams["payload"], { content: string }>, settings, controller.signal, onEvent);
       } else {
         await sessionsApi.streamResume(targetSessionId, payload as { decision: ResumeDecision; feedback: string | null; answers?: QuestionAnswer[] }, settings, controller.signal, onEvent);
       }
@@ -179,27 +203,36 @@ async function runSSEStream({
         useSessionsStore.getState().setSessionStreamError(targetSessionId, formatErrorMessage(err, "Streaming error"));
       }
     } finally {
+      deltaBatcher.flush(targetSessionId);
       const elapsedMs = Math.max(0, Date.now() - segmentStartedAtMs);
       if (controllersBySession.get(targetSessionId) === controller) controllersBySession.delete(targetSessionId);
       manualStopBySession.delete(targetSessionId);
-      const skipRefresh = wasAborted && deletingSessions.has(targetSessionId);
+      const wasDeleting = deletingSessions.delete(targetSessionId);
+      const skipRefresh = wasAborted && wasDeleting;
       const finalStatus: Session["status"] = sawInterrupt ? "awaiting_approval" : sawError ? "error" : "idle";
       useSessionsStore.getState().stopSessionStreamingState(targetSessionId, finalStatus);
 
       if (!skipRefresh) {
+        notifySessionRunOutcome({ sessionId: targetSessionId, isCurrentlyActive: isCurrentlyActive(), sawInterrupt, sawError, wasAborted });
+
+        const advanceQueueIfIdle = (sessionObj: Session | undefined, modeToUse: RunMode) => {
+          const sessState = useSessionsStore.getState();
+          if (wasAborted || sawError || sawInterrupt || sessionObj?.status !== "idle" || sessState.queuePausedBySession[targetSessionId]) return;
+          const nextItem = (sessState.queuedBySession[targetSessionId] ?? [])[0];
+          if (!nextItem) return;
+          sessState.updateSessionQueue(targetSessionId, (p) => p.slice(1));
+          void dispatchTurnForSession(sessionObj, nextItem.content, nextItem.pinnedSkills, modeToUse);
+        };
+
         if (!isCurrentlyActive()) {
           const [refreshedList, detail] = await Promise.all([
             sessionsApi.listSessions().catch(() => null),
             sessionsApi.getSession(targetSessionId, 5).catch(() => null),
           ]);
           if (refreshedList) useSessionsStore.getState().setSessions(refreshedList);
-          const sessState = useSessionsStore.getState();
-          if (!wasAborted && !sawError && !sawInterrupt && detail?.session.status === "idle" && !sessState.queuePausedBySession[targetSessionId]) {
-            const nextItem = (sessState.queuedBySession[targetSessionId] ?? [])[0];
-            if (nextItem) {
-              sessState.updateSessionQueue(targetSessionId, (p) => p.slice(1));
-              void dispatchTurnForSession(detail.session, nextItem.content, nextItem.pinnedSkills, detail.session.mode);
-            }
+          if (detail) {
+            const m = resolveSessionRunMode(detail.session.mode, detail.session.mode);
+            advanceQueueIfIdle(detail.session, m);
           }
         } else {
           useWorkspaceStore.getState().bumpTreeRevision();
@@ -211,9 +244,15 @@ async function runSSEStream({
           ]);
           if (refreshedList) useSessionsStore.getState().setSessions(refreshedList);
           if (isCurrentlyActive()) {
+            const sess = useSessionsStore.getState();
+            let resolvedMode = sess.mode;
             if (detail) {
-              const sess = useSessionsStore.getState();
-              sess.applyActiveSession(detail.session);
+              resolvedMode = resolveSessionRunMode(detail.session.mode, sess.mode);
+              if (detail.session.mode === "plan" && !detail.session.pending_interrupt) {
+                void sessionsApi.updateSession(targetSessionId, { mode: resolvedMode }).catch(() => undefined);
+              }
+              sess.applyActiveSession({ ...detail.session, mode: resolvedMode });
+              sess.setMode(resolvedMode);
               const persisted = [...detail.messages].reverse().find((m) => m.role === "assistant" && !existingIds.has(m.id));
               if (persisted) sess.recordTurnDuration(persisted.id, elapsedMs);
               const { merged, preservedOlderCount } = mergeFinalSessionMessages(sess.messages, targetSessionId, detail.messages);
@@ -222,14 +261,7 @@ async function runSSEStream({
             }
             if (artBundle) useArtifactsStore.getState().setArtifacts(artBundle);
             if (diffData) useWorkspaceStore.getState().setDiff(diffData);
-            const sessState = useSessionsStore.getState();
-            if (!wasAborted && !sawError && !sawInterrupt && detail?.session.status === "idle" && !sessState.queuePausedBySession[targetSessionId]) {
-              const nextItem = (sessState.queuedBySession[targetSessionId] ?? [])[0];
-              if (nextItem) {
-                sessState.updateSessionQueue(targetSessionId, (p) => p.slice(1));
-                void dispatchTurnForSession(detail.session, nextItem.content, nextItem.pinnedSkills, sessState.mode);
-              }
-            }
+            advanceQueueIfIdle(detail?.session, resolvedMode);
           }
         }
       }
@@ -251,34 +283,50 @@ export function resolveSkillPins(trimmed: string, explicitPins?: string[]) {
   return { cleanedContent, effectivePins };
 }
 
+export interface SendMessageOptions {
+  attachments?: MessageAttachment[];
+  mentionedPaths?: string[];
+  reviewSourceSessionId?: string | null;
+  explicitMode?: RunMode;
+}
+
 export async function dispatchTurnForSession(
-  targetSession: Session,
-  rawContent: string,
-  explicitPinnedSkills?: string[],
-  explicitMode?: RunMode,
+  targetSession: Session, rawContent: string, explicitPinnedSkills?: string[],
+  explicitMode?: RunMode, options?: SendMessageOptions,
 ): Promise<void> {
   const trimmed = rawContent.trim();
+  const attachments = options?.attachments ?? [];
   const sess = useSessionsStore.getState();
-  const alreadyRunning =
-    Boolean(sess.streamingBySession[targetSession.id]) ||
-    (sess.activeSession?.id === targetSession.id && sess.isStreaming);
-  if (!trimmed || alreadyRunning || !ensureLLMConfiguredWithNotice()) return;
+  const alreadyRunning = Boolean(sess.streamingBySession[targetSession.id]) || (sess.activeSession?.id === targetSession.id && sess.isStreaming);
+  if ((!trimmed && attachments.length === 0) || alreadyRunning || !ensureLLMConfiguredWithNotice()) return;
   const { cleanedContent, effectivePins } = resolveSkillPins(trimmed, explicitPinnedSkills);
+  const mentionedPaths = options?.mentionedPaths?.length ? options.mentionedPaths : extractMentionedPaths(trimmed);
+  const attachmentIds = attachments.map((a) => a.id);
   const modeToRun = explicitMode ?? (sess.activeSession?.id === targetSession.id ? sess.mode : targetSession.mode);
-  const localMsg = makeLocalUserMessage(targetSession.id, trimmed);
+  const localMsg = makeLocalUserMessage(targetSession.id, trimmed, {
+    attachments, mentioned_paths: mentionedPaths, review_source_session_id: options?.reviewSourceSessionId ?? null,
+  });
   await runSSEStream({
     kind: "message",
     targetSessionId: targetSession.id,
     workspacePath: targetSession.workspace_path,
-    payload: { content: cleanedContent, mode: modeToRun, pinned_skills: effectivePins },
+    payload: {
+      content: cleanedContent, mode: modeToRun, pinned_skills: effectivePins,
+      ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+      ...(mentionedPaths.length > 0 ? { mentioned_paths: mentionedPaths } : {}),
+      ...(options?.reviewSourceSessionId ? { review_source_session_id: options.reviewSourceSessionId } : {}),
+    },
     localMessages: [localMsg],
   });
 }
 
-export async function sendMessage(content: string, explicitPinnedSkills?: string[]): Promise<void> {
+export async function sendMessage(
+  content: string, explicitPinnedSkills?: string[], options?: SendMessageOptions,
+): Promise<void> {
   const trimmed = content.trim();
+  const attachments = options?.attachments ?? [];
   const sess = useSessionsStore.getState();
-  if (!trimmed || sess.isStreaming || !ensureLLMConfiguredWithNotice()) return;
+  if ((!trimmed && attachments.length === 0) || sess.isStreaming || !ensureLLMConfiguredWithNotice()) return;
   let target = sess.activeSession;
   if (!target) {
     const projs = useProjectsStore.getState().projects;
@@ -289,15 +337,17 @@ export async function sendMessage(content: string, explicitPinnedSkills?: string
     sess.setActiveSession(target);
     sess.upsertSession(target);
   }
-  await dispatchTurnForSession(target, trimmed, explicitPinnedSkills, sess.mode);
+  await dispatchTurnForSession(target, trimmed, explicitPinnedSkills, options?.explicitMode ?? sess.mode, options);
 }
 
 export function stopStream(sessionId?: string): void {
   const sid = sessionId ?? useSessionsStore.getState().activeSession?.id;
   if (!sid) return;
   useSessionsStore.getState().setSessionQueuePaused(sid, true);
+  const ctrl = controllersBySession.get(sid);
+  if (!ctrl) return;
   manualStopBySession.add(sid);
-  controllersBySession.get(sid)?.abort();
+  ctrl.abort();
 }
 
 export async function resumeInterrupt(decision: ResumeDecision, feedback?: string, answers?: QuestionAnswer[]): Promise<void> {
@@ -309,7 +359,12 @@ export async function resumeInterrupt(decision: ResumeDecision, feedback?: strin
     pending?.kind === "user_question" && (decision === "answer" || decision === "skip")
       ? [makeLocalUserMessage(cur.id, formatOptimisticQaSummary(pending.questions ?? [], decision, answers ?? []))]
       : [];
-  sess.applyActiveSession({ ...cur, status: "running", pending_interrupt: null });
+  if (decision === "approve_session") {
+    sess.setMode("auto");
+    sess.applyActiveSession({ ...cur, mode: "auto", status: "running", pending_interrupt: null });
+  } else {
+    sess.applyActiveSession({ ...cur, status: "running", pending_interrupt: null });
+  }
   await runSSEStream({
     kind: "resume",
     targetSessionId: cur.id,
@@ -324,5 +379,6 @@ export async function resumeInterrupt(decision: ResumeDecision, feedback?: strin
   const after = useSessionsStore.getState().activeSession;
   if (after?.id === cur.id && after.status === "running" && !useSessionsStore.getState().streamingBySession[cur.id] && pending) {
     useSessionsStore.getState().applyActiveSession(cur);
+    useSessionsStore.getState().setMode(cur.mode);
   }
 }

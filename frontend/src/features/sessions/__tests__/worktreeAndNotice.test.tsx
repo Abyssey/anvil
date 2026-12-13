@@ -1,5 +1,5 @@
 import { Theme } from "@astryxdesign/core/theme";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { useAgentStore } from "@/features/agent";
@@ -10,15 +10,15 @@ import {
   useSessionsStore,
   type Session,
 } from "@/features/sessions";
-import { WorkspaceModePicker } from "../components/WorkspaceModePicker";
 import { ShellApprovalCard } from "../components/ShellApprovalCard";
+import { classifyAttachmentFile } from "../components/ComposerAttachmentTray";
+import { UserMessageBubble } from "../components/UserMessageBubble";
 import { useSkillsStore } from "@/features/skills";
 import { workspaceApi, useWorkspaceStore } from "@/features/workspace";
 import {
   removeSession,
   resetAllStores,
   sendMessage,
-  setSessionWorkspaceMode,
 } from "@/app/orchestration/workbenchActions";
 import { WorkspaceShell } from "@/app/shell/WorkspaceShell";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
@@ -99,20 +99,7 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     vi.spyOn(useSkillsStore.getState(), "refreshInstalledSkills").mockResolvedValue(undefined);
   });
 
-  it("shows Local|Worktree picker only for empty git sessions and calls worktree API", async () => {
-    const onChange = vi.fn();
-    const { rerender } = render(
-      <Theme theme={themes[defaultThemeSlug]}>
-        <WorkspaceModePicker value="local" onChange={onChange} />
-      </Theme>,
-    );
-    fireEvent.click(screen.getByRole("radio", { name: "Worktree" }));
-    expect(onChange).toHaveBeenCalledWith("worktree");
-    rerender(<Theme theme={themes[defaultThemeSlug]}><WorkspaceShell /></Theme>);
-
-    // Picker is visible for empty git session
-    expect(screen.getByRole("radiogroup", { name: "Session workspace mode" })).toBeTruthy();
-
+  it("shows Local|Worktree selector in footer only for empty git sessions and calls worktree API", async () => {
     const enableSpy = vi.spyOn(sessionsApi, "enableWorktree").mockResolvedValue({
       ...EMPTY_LOCAL_SESSION,
       workspace_kind: "worktree",
@@ -120,11 +107,18 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
       source_workspace_path: "/repo",
       worktree_branch: "worktree-sess-1",
     });
-    await setSessionWorkspaceMode("sess-1", "worktree");
-    expect(enableSpy).toHaveBeenCalledWith("sess-1");
+
+    renderShell();
+
+    // Footer dropdown is visible for empty git session
+    const wsBtn = screen.getByRole("button", { name: "Local" });
+    fireEvent.click(wsBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Worktree/ }));
+
+    await waitFor(() => expect(enableSpy).toHaveBeenCalledWith("sess-1"));
     await waitFor(() => expect(screen.getByText("worktree-sess-1")).toBeTruthy());
 
-    // Once messages exist, picker disappears while badge stays
+    // Once messages exist, footer workspace selector disappears while header badge stays
     useSessionsStore.getState().setMessages([
       {
         id: "m1",
@@ -136,9 +130,10 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
         created_at: "2026-12-03T00:00:01Z",
       },
     ]);
-    await waitFor(() =>
-      expect(screen.queryByRole("radiogroup", { name: "Session workspace mode" })).toBeNull(),
-    );
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Local" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Worktree" })).toBeNull();
+    });
     expect(screen.getByText("worktree-sess-1")).toBeTruthy();
   });
 
@@ -188,7 +183,7 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
         event: "workspace_busy",
         data: { blocking_session_id: "sess-blocker", workspace_path: "/repo" },
       });
-      await waitFor(() => expect(screen.getByText("동시 쓰기 대기 초과")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Workspace write lease timed out")).toBeTruthy());
       onEvent({ event: "done", data: { session_id: "sess-1" } });
     });
     vi.spyOn(sessionsApi, "listSessions").mockResolvedValue([EMPTY_LOCAL_SESSION]);
@@ -201,7 +196,7 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     renderShell();
     await sendMessage("Edit file while busy");
 
-    await waitFor(() => expect(screen.queryByText("동시 쓰기 대기 초과")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Workspace write lease timed out")).toBeNull());
     expect(useSessionsStore.getState().noticeBySession["sess-1"]).toBeUndefined();
   });
 
@@ -293,14 +288,14 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Merge worktree" }));
 
-    expect(await screen.findByText("병합 충돌이 감지되었습니다")).toBeTruthy();
+    expect(await screen.findByText("Merge conflicts detected")).toBeTruthy();
     const submitBtn = screen.getByRole("button", { name: "Squash & Merge" });
     expect(submitBtn.getAttribute("aria-disabled") === "true" || (submitBtn as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(submitBtn);
     expect(mergeSpy).not.toHaveBeenCalled();
   });
 
-  it("renders ShellApprovalCard for mcp_tool_approval interrupts", () => {
+  it("renders ShellApprovalCard for mcp_tool_approval and file_approval interrupts with 3 actions", () => {
     useSessionsStore.setState({
       activeSession: {
         ...EMPTY_LOCAL_SESSION,
@@ -323,8 +318,83 @@ describe("worktree UX, dirty delete dialog, and workspace_busy notices", () => {
     );
 
     expect(screen.getByText("MCP tool approval: demo / delete_record")).toBeTruthy();
-    expect(screen.getByText("MCP Server: demo")).toBeTruthy();
+    expect(screen.getByText("MCP server: demo")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     expect(onResume).toHaveBeenCalledWith("approve");
+    fireEvent.click(screen.getByRole("button", { name: "Allow for session" }));
+    expect(onResume).toHaveBeenCalledWith("approve_session");
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(onResume).toHaveBeenCalledWith("deny");
+
+    act(() => {
+      useSessionsStore.setState({
+        activeSession: {
+          ...EMPTY_LOCAL_SESSION,
+          status: "awaiting_approval",
+          pending_interrupt: {
+            kind: "file_approval",
+            summary: "Approve edit: src/app.ts",
+            command: "edit_file src/app.ts",
+            workspace: "/repo",
+          },
+        },
+      });
+    });
+    expect(screen.getByText("File edit approval")).toBeTruthy();
+  });
+
+  it("renders mixed image thumbnails and text file tokens in UserMessageBubble and validates file types", () => {
+    expect(classifyAttachmentFile(new File(["png"], "shot.png", { type: "image/png" }))).toEqual({
+      ok: true,
+      kind: "image",
+    });
+    expect(classifyAttachmentFile(new File(["# notes"], "notes.md", { type: "text/markdown" }))).toEqual({
+      ok: true,
+      kind: "text",
+    });
+    expect(classifyAttachmentFile(new File(["print(1)"], "app.py", { type: "" }))).toEqual({
+      ok: true,
+      kind: "text",
+    });
+    expect(classifyAttachmentFile(new File(["bin"], "payload.exe", { type: "application/octet-stream" })).ok).toBe(
+      false,
+    );
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]}>
+        <UserMessageBubble
+          message={{
+            id: "u-mix",
+            session_id: "sess-1",
+            role: "user",
+            content: "Review attached files",
+            thinking: "",
+            tool_calls: [],
+            created_at: "2026-12-11T00:00:00Z",
+            attachments: [
+              {
+                id: "att-img",
+                kind: "image",
+                filename: "screen.png",
+                mime_type: "image/png",
+                size_bytes: 120,
+                url: "/api/sessions/sess-1/attachments/att-img",
+              },
+              {
+                id: "att-txt",
+                kind: "text",
+                filename: "notes.md",
+                mime_type: "text/plain",
+                size_bytes: 45,
+                url: "/api/sessions/sess-1/attachments/att-txt",
+              },
+            ],
+          }}
+        />
+      </Theme>,
+    );
+
+    expect(screen.getAllByAltText("screen.png").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("notes.md")).toBeInTheDocument();
   });
 });

@@ -5,6 +5,7 @@ import {
   fetchJson,
   JSON_HEADERS,
   llmHeaders,
+  postFormData,
   postJson,
   sendJson,
   streamSSE,
@@ -12,10 +13,13 @@ import {
 } from "@/shared/http";
 import type {
   CompactSessionResponse,
+  ForkSessionResponse,
+  MessageAttachment,
   MessagePageResponse,
   QuestionAnswer,
   ResumeDecision,
   RevertSessionResponse,
+  ReviewSessionResponse,
   RunMode,
   Session,
   SessionDetail,
@@ -31,7 +35,7 @@ export const sessionsApi = {
   listSessions: (): Promise<Session[]> => fetchJson("/api/sessions"),
   createSession: (
     workspacePath?: string,
-    mode: RunMode = "ask",
+    mode: RunMode = "approve",
     projectId?: string,
   ): Promise<Session> =>
     postJson("/api/sessions", {
@@ -88,12 +92,46 @@ export const sessionsApi = {
     }),
   streamMessage: (
     sessionId: string,
-    body: { content: string; mode: RunMode; pinned_skills: string[] },
+    body: {
+      content: string;
+      mode: RunMode;
+      pinned_skills: string[];
+      attachment_ids?: string[];
+      mentioned_paths?: string[];
+      review_source_session_id?: string | null;
+    },
     settings: LLMSettings,
     signal: AbortSignal,
     onEvent: (event: StreamEvent) => void,
   ): Promise<void> =>
     streamSSE(`/api/sessions/${enc(sessionId)}/messages/stream`, body, settings, signal, onEvent),
+  uploadAttachment: (
+    sessionId: string,
+    file: File,
+    signal?: AbortSignal,
+  ): Promise<MessageAttachment> => {
+    const form = new FormData();
+    form.append("file", file);
+    return postFormData(`/api/sessions/${enc(sessionId)}/attachments`, form, signal);
+  },
+  streamBtw: (
+    sessionId: string,
+    body: { question: string; mentioned_paths?: string[] },
+    settings: LLMSettings,
+    signal: AbortSignal,
+    onEvent: (event: StreamEvent) => void,
+  ): Promise<void> =>
+    streamSSE(`/api/sessions/${enc(sessionId)}/btw/stream`, body, settings, signal, onEvent),
+  forkSession: (
+    sessionId: string,
+    body?: { up_to_message_id?: string; title?: string },
+  ): Promise<ForkSessionResponse> =>
+    postJson(`/api/sessions/${enc(sessionId)}/fork`, body ?? {}),
+  createReviewSession: (
+    sessionId: string,
+    focus?: string,
+  ): Promise<ReviewSessionResponse> =>
+    postJson(`/api/sessions/${enc(sessionId)}/review`, focus ? { focus } : {}),
   streamResume: (
     sessionId: string,
     body: { decision: ResumeDecision; feedback: string | null; answers?: QuestionAnswer[] },

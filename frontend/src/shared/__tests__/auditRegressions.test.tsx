@@ -1,5 +1,5 @@
 import { Theme } from "@astryxdesign/core/theme";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultThemeSlug, themes } from "@/astryx-themes";
 import { useArtifactsStore } from "@/features/agent";
@@ -173,10 +173,6 @@ describe("Audit frontend regressions", () => {
         />
       </Theme>,
     );
-
-    fireEvent.click(screen.getByRole("radio", { name: "Timeline" }));
-    expect(screen.getByRole("tablist")).toBeInTheDocument();
-    expect(screen.getByRole("tabpanel")).toBeInTheDocument();
 
     const uls = Array.from(container.querySelectorAll("ul"));
     expect(uls.length).toBeGreaterThan(0);

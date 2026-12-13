@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   Badge,
   Banner,
-  Card,
   CodeBlock,
+  Divider,
   EmptyState,
   HStack,
   Icon,
@@ -39,13 +39,16 @@ export interface TrailInspectorPanelProps {
   mode: RunMode;
   pinnedSkills: readonly string[];
   installedSkills: ReadonlyArray<{ scope: string; name: string }>;
-  fetchProjectMemory?: (projectId: string) => Promise<{ content: string } | null>;
+  fetchProjectMemory?: (
+    projectId: string,
+    signal?: AbortSignal,
+  ) => Promise<{ content: string } | null>;
   onClose: () => void;
   onSelectPayload: (taskId: string, payload: TrailInspectPayload) => void;
   onJumpToDiff: (filePath: string) => void;
 }
 
-export function TrailInspectorPanel({
+export const TrailInspectorPanel = memo(function TrailInspectorPanel({
   selection,
   turns,
   issues,
@@ -89,24 +92,24 @@ export function TrailInspectorPanel({
 
   useEffect(() => {
     if (!isPromptMode || !workspacePath) return;
-    let cancelled = false;
+    const ctrl = new AbortController();
     setIsLoadingPrompt(true);
     setPromptPreview(null);
     setPromptError(null);
-    const prevPromise = agentApi.getPromptPreview(workspacePath, mode);
+    const prevPromise = agentApi.getPromptPreview(workspacePath, mode, ctrl.signal);
     const memPromise =
       activeProjectId && fetchProjectMemory
-        ? fetchProjectMemory(activeProjectId)
+        ? fetchProjectMemory(activeProjectId, ctrl.signal)
         : Promise.resolve(null);
     Promise.allSettled([prevPromise, memPromise]).then(([prevRes, memRes]) => {
-      if (cancelled) return;
+      if (ctrl.signal.aborted) return;
       if (prevRes.status === "fulfilled") setPromptPreview(prevRes.value);
-      else setPromptError("런타임 시스템 프롬프트 미리보기를 불러오지 못했습니다.");
+      else setPromptError("Failed to load runtime system prompt preview.");
       setMemoryContent(memRes.status === "fulfilled" && memRes.value ? memRes.value.content : "");
       setIsLoadingPrompt(false);
     });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [isPromptMode, workspacePath, mode, activeProjectId, fetchProjectMemory]);
 
@@ -143,38 +146,39 @@ export function TrailInspectorPanel({
     }
     if (payload.kind === "interrupt") {
       return (
-        <VStack gap={2} width="100%">
+        <VStack gap={3} width="100%">
           <Banner
             status="warning"
             collapsible={false}
             title={payload.title}
-            description="사용자 입력 또는 승인이 완료되면 다음 스텝을 이어서 실행합니다."
+            description="Execution continues once you respond or approve."
           />
-          <Card variant="muted" width="100%">
-            <VStack gap={1.5} width="100%">
-              <Badge label="대기 중인 항목" variant="warning" />
-              <Text type="body" size="sm">
-                {payload.summary}
-              </Text>
-              {payload.command && (
-                <CodeBlock
-                  code={payload.command}
-                  language="bash"
-                  title="승인 대기 명령어"
-                  size="sm"
-                  isWrapped
-                  width="100%"
-                />
-              )}
-              {payload.questions && payload.questions.length > 0 && (
-                <List density="compact" hasDividers={false}>
-                  {payload.questions.map((q, idx) => (
-                    <ListItem key={`q-${idx}`} label={`${idx + 1}. ${q}`} />
-                  ))}
-                </List>
-              )}
-            </VStack>
-          </Card>
+          <Divider />
+          <VStack gap={1.5} width="100%">
+            <Text type="label" weight="semibold">
+              Pending Request
+            </Text>
+            <Text type="body" size="sm">
+              {payload.summary}
+            </Text>
+            {payload.command && (
+              <CodeBlock
+                code={payload.command}
+                language="bash"
+                title="Pending command"
+                size="sm"
+                isWrapped
+                width="100%"
+              />
+            )}
+            {payload.questions && payload.questions.length > 0 && (
+              <List density="compact" hasDividers={false}>
+                {payload.questions.map((q, idx) => (
+                  <ListItem key={`q-${idx}`} label={`${idx + 1}. ${q}`} />
+                ))}
+              </List>
+            )}
+          </VStack>
         </VStack>
       );
     }
@@ -224,7 +228,7 @@ export function TrailInspectorPanel({
                 {panelHeading(selection)}
               </Text>
               {selection.mode === "issues" && issues.length > 0 && (
-                <Badge label={String(issues.length)} variant="error" />
+                <Badge label={String(issues.length)} variant="red" />
               )}
             </HStack>
           }
@@ -246,8 +250,8 @@ export function TrailInspectorPanel({
               <EmptyState
                 isCompact
                 icon={<Icon icon={ExclamationTriangleIcon} size="md" color="secondary" />}
-                title="차단되거나 실패한 작업이 없습니다"
-                description="안전 가드 차단, 명령 실패, 스트림 오류가 발생하면 입력 인자와 출력 로그가 이곳에 정리됩니다."
+                title="No blocked or failed operations"
+                description="Guardrail blocks, command failures, and stream errors will appear here with input arguments and logs."
               />
             ) : (
               <VStack gap={2} width="100%">
@@ -271,4 +275,4 @@ export function TrailInspectorPanel({
       </LayoutPanel>
     </>
   );
-}
+});

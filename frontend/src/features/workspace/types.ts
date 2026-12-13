@@ -85,3 +85,9 @@ export interface WorkspaceSearchResponse {
   matches: WorkspaceSearchMatch[];
   truncated: boolean;
 }
+
+export interface MentionEntry {
+  path: string;
+  kind: "file" | "dir";
+  size_bytes?: number | null;
+}

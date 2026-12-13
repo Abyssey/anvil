@@ -1,16 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { ChatMessage, Session } from "@/features/sessions";
-import type { WorkspaceInfo } from "@/features/workspace";
+import type { ChatMessage, PendingInterrupt } from "@/features/sessions";
 import {
-  boardEdges,
-  boardLayout,
-  buildAgentTrailBoard,
   buildEditToolDiffPreview,
+  buildWaterfallTurns,
   collectTrailIssues,
   deriveSessionTrace,
+  deriveRunTelemetry,
 } from "../trace";
 
-describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", () => {
+describe("sessionTrace pure selectors, flat waterfall, and run telemetry builders", () => {
   const sampleMessages: ChatMessage[] = [
     {
       id: "u-1",
@@ -130,23 +128,6 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
     },
   ];
 
-  const session: Session = {
-    id: "s-1",
-    title: "Upgrade service version",
-    workspace_path: "/work/repo",
-    mode: "auto",
-    status: "idle",
-    pending_interrupt: null,
-    created_at: "2026-11-28T05:00:00Z",
-    updated_at: "2026-11-28T05:00:02Z",
-  };
-  const wsInfo: WorkspaceInfo = {
-    path: "/work/repo",
-    name: "repo",
-    is_git_repo: true,
-    branch: "main",
-  };
-
   it("clusters module activity, nests subagent calls, and classifies guardrail blocks", () => {
     const summary = deriveSessionTrace(sampleMessages, null, "/work/repo", {});
 
@@ -175,14 +156,14 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
     expect(taskNode?.children[0].name).toBe("read_file");
   });
 
-  it("builds a chronological execution DAG with monotonic X ordering, multi-turn swimlanes, diff previews, and secret redaction", () => {
+  it("builds multi-turn waterfall spans, nested subagent spans, bottlenecks, filters, and redacts secrets", () => {
     const multiTurnMessages: ChatMessage[] = [
       ...sampleMessages,
       {
         id: "u-2",
         session_id: "s-1",
         role: "user",
-        content: "변경 사항 다시 확인해줘",
+        content: "Re-check all changed files",
         thinking: "",
         tool_calls: [],
         created_at: "2026-11-28T05:01:00Z",
@@ -191,77 +172,64 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
         id: "a-2",
         session_id: "s-1",
         role: "assistant",
-        content: "모든 변경 사항이 정상입니다.",
+        content: "All changes verified.",
         thinking: "Quick check.",
         tool_calls: [],
         created_at: "2026-11-28T05:01:01Z",
       },
     ];
-    const summary = deriveSessionTrace(multiTurnMessages, null, "/work/repo", {});
-    const board = buildAgentTrailBoard(summary, session, wsInfo, "auto", "all");
+    const summary = deriveSessionTrace(multiTurnMessages, null, "/work/repo", {
+      "a-1": 1000,
+    });
+    const turns = buildWaterfallTurns(summary, "all", "all", "/work/repo");
+    expect(turns).toHaveLength(2);
+    expect(turns[0].spans.some((sp) => sp.label === "Step 1 · Read (grep)")).toBe(true);
+    expect(turns[0].spans.some((sp) => sp.label === "Step 2 · Subagent (reviewer)")).toBe(true);
+    expect(turns[0].spans.some((sp) => sp.label === "Step 3 · Run checks")).toBe(true);
+    expect(turns[1].verificationStamp).toBeNull();
 
-    expect(board.components.map((c) => c.title)).toEqual(
-      expect.arrayContaining([
-        "Turn 1 · 요청",
-        "Step 1 · 코드 탐색 (grep)",
-        "Step 2 · 서브에이전트 (reviewer)",
-        "서브에이전트 · reviewer",
-        "Step 3 · 검증 테스트 실행",
-        "검증 통과 · 답변 완료",
-        "Turn 2 · 요청",
-        "답변 완료",
-      ]),
+    const latestOnly = buildWaterfallTurns(summary, "latest", "all", "/work/repo");
+    expect(latestOnly).toHaveLength(1);
+    expect(latestOnly[0].turnIndex).toBe(2);
+
+    const editSpan = turns[0].spans.find(
+      (sp) =>
+        sp.kind === "tool" &&
+        sp.label === "edit_file" &&
+        sp.filePath === "backend/app/domains/agent/service.py",
     );
-
-    expect(board.hud.stepLabel).toBe("2턴 · 4스텝");
-    expect(board.hud.tokenLabel).toBe("940 in / 150 out tok");
-
-    const editTask = board.tasks.find(
-      (t) =>
-        t.id === "turn-1-step-2-tool-tc-edit" &&
-        t.filePath === "backend/app/domains/agent/service.py",
-    );
-    expect(editTask?.editable).toBe(true);
-    expect(editTask?.inspect?.kind).toBe("tool");
-    if (editTask?.inspect?.kind === "tool") {
-      expect(editTask.inspect.diffPreview).toContain("-v1");
-      expect(editTask.inspect.diffPreview).toContain("+v2");
-      expect(editTask.inspect.inputItems?.some((i) => i.label === "수정 파일")).toBe(true);
+    expect(editSpan?.editable).toBe(true);
+    expect(editSpan?.inspect.kind).toBe("tool");
+    if (editSpan?.inspect.kind === "tool") {
+      expect(editSpan.inspect.diffPreview).toContain("-v1");
+      expect(editSpan.inspect.diffPreview).toContain("+v2");
+      expect(editSpan.inspect.inputItems?.some((i) => i.label === "File")).toBe(true);
     }
     expect(buildEditToolDiffPreview("service.py", "alpha", "beta")).toContain(
       "@@ -1,1 +1,1 @@\n-alpha\n+beta",
     );
 
-    // Secrets in args/outputs MUST never leak into board tasks or HUD
-    const serialized = JSON.stringify(board);
-    expect(serialized).not.toContain("sk-live-secret-123456789");
+    const subSpan = turns[0].spans.find((sp) => sp.kind === "subagent");
+    expect(subSpan?.label).toBe("subagent · reviewer");
+    expect(subSpan?.children?.map((c) => c.label)).toEqual(["read_file"]);
 
-    const layout = boardLayout(board, {
-      openNodes: new Set(),
-      closedNodes: new Set(),
-      unfoldAll: false,
-    });
-    expect(layout.pos["turn-1-step-1"].nodeX).toBeGreaterThan(layout.pos["turn-1-prompt"].nodeX);
-    expect(layout.pos["turn-1-step-2"].nodeX).toBeGreaterThan(layout.pos["turn-1-step-1"].nodeX);
-    expect(layout.pos["turn-1-step-2-sub-0"].nodeX).toBeGreaterThan(
-      layout.pos["turn-1-step-2"].nodeX,
-    );
-    expect(layout.pos["turn-1-step-3"].nodeX).toBeGreaterThan(
-      layout.pos["turn-1-step-2-sub-0"].nodeX,
-    );
-    expect(layout.pos["turn-1-done"].nodeX).toBeGreaterThan(layout.pos["turn-1-step-3"].nodeX);
-    // Turn 2 swimlane sits strictly below Turn 1 swimlane
-    expect(layout.pos["turn-2-prompt"].nodeY).toBeGreaterThan(layout.pos["turn-1-prompt"].nodeY);
+    // Longest reasoning step in a >=300ms turn (>=35% share) is flagged as bottleneck.
+    expect(turns[0].spans.some((sp) => sp.isBottleneck && sp.sharePct >= 35)).toBe(true);
 
-    const edges = boardEdges(board, layout);
-    expect(edges.some((e) => e.kind === "blocked")).toBe(true);
-    expect(edges.some((e) => e.kind === "done")).toBe(true);
-    expect(edges.some((e) => e.kind === "link")).toBe(true);
+    // Filter variants: tools, subagents, errors
+    const toolOnly = buildWaterfallTurns(summary, "all", "tools", "/work/repo")[0];
+    expect(toolOnly.spans.every((sp) => sp.kind === "tool" || sp.kind === "subagent")).toBe(true);
+    const subOnly = buildWaterfallTurns(summary, "all", "subagents", "/work/repo")[0];
+    expect(subOnly.spans.every((sp) => sp.kind === "subagent")).toBe(true);
+    const errOnly = buildWaterfallTurns(summary, "all", "errors", "/work/repo")[0];
+    expect(errOnly.spans.some((sp) => sp.kind === "guardrail")).toBe(true);
+
+    // Secrets in args/outputs MUST never leak into waterfall spans or telemetry
+    expect(JSON.stringify(turns)).not.toContain("sk-live-secret-123456789");
   });
 
-  it("surfaces live frontier visibility during pre-tool thinking, tool execution, and HITL interrupts", () => {
+  it("derives run telemetry during pre-tool thinking, live tool execution, and HITL interrupts", () => {
     const nowMs = 1_700_000_005_000;
-    // 1. Pre-tool <think> inference (0 tool calls so far)
     const thinkingSummary = deriveSessionTrace(
       [
         {
@@ -285,20 +253,17 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
       {},
       nowMs,
     );
-    const thinkingBoard = buildAgentTrailBoard(thinkingSummary, session, wsInfo, "auto", "all", {
-      nowMs,
-    });
-    expect(thinkingBoard.hud.isLive).toBe(true);
-    expect(thinkingBoard.activeNodeId).toBe("turn-1-frontier");
-    const frontier = thinkingBoard.components.find((c) => c.id === "turn-1-frontier");
-    expect(frontier?.status).toBe("active");
-    expect(frontier?.title).toBe("모델 추론 및 계획 수립 중");
-    expect(frontier?.activeWord).toContain("3.2s");
-    if (frontier?.inspect?.kind === "reasoning") {
-      expect(frontier.inspect.thinking).toContain("Analyzing auth middleware flow");
-    }
+    const thinkingTurns = buildWaterfallTurns(
+      thinkingSummary,
+      "all",
+      "all",
+      "/work/repo",
+    );
+    const thinkingTel = deriveRunTelemetry(thinkingSummary, thinkingTurns, 0, null, 128_000);
+    expect(thinkingTel.statusLabel).toBe("Running");
+    expect(thinkingTel.statusVariant).toBe("accent");
+    expect(thinkingTel.headline).toBe("Reasoning");
 
-    // 2. Active tool execution
     const toolSummary = deriveSessionTrace(
       [
         {
@@ -340,30 +305,31 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
       {},
       nowMs,
     );
-    const toolBoard = buildAgentTrailBoard(toolSummary, session, wsInfo, "auto", "all", { nowMs });
-    expect(toolBoard.activeNodeId).toBe("turn-1-step-1");
-    expect(toolBoard.hud.headline).toContain("read_file 실행 중");
-    expect(toolBoard.hud.activeToolName).toBe("read_file");
+    const toolTurns = buildWaterfallTurns(toolSummary, "all", "all", "/work/repo");
+    const toolTel = deriveRunTelemetry(toolSummary, toolTurns, 0, null, 128_000);
+    expect(toolTel.headline).toContain("read_file");
 
-    // 3. Pending HITL interrupt node
-    const pausedSession: Session = {
-      ...session,
-      status: "awaiting_approval",
-      pending_interrupt: {
-        kind: "shell_approval",
-        summary: "Destructive command requires confirmation",
-        command: "rm -rf build/",
-      },
+    const interrupt: PendingInterrupt = {
+      kind: "shell_approval",
+      summary: "Destructive command requires confirmation",
+      command: "rm -rf build/",
     };
-    const intBoard = buildAgentTrailBoard(summaryForSinglePrompt(), pausedSession, wsInfo, "auto", "all");
-    expect(intBoard.hud.isAwaitingApproval).toBe(true);
-    expect(intBoard.activeNodeId).toBe("turn-1-interrupt");
-    expect(intBoard.components.find((c) => c.id === "turn-1-interrupt")?.title).toBe(
-      "셸 명령 실행 승인 대기",
+    const intSummary = summaryForSinglePrompt();
+    const intTurns = buildWaterfallTurns(
+      intSummary,
+      "all",
+      "all",
+      "/work/repo",
+      interrupt,
     );
+    const intTel = deriveRunTelemetry(intSummary, intTurns, 0, interrupt, 128_000);
+    expect(intTel.statusLabel).toBe("Approval needed");
+    expect(intTel.statusVariant).toBe("warning");
+    expect(intTel.headline).toBe("Shell command approval required");
+    expect(intTurns[0].spans.some((sp) => sp.kind === "interrupt")).toBe(true);
   });
 
-  it("collects untruncated guardrail/stream/tool issues and appends terminal error node on streamError", () => {
+  it("collects untruncated guardrail/stream issues, strips secrets, and updates issue telemetry", () => {
     const summary = deriveSessionTrace(sampleMessages, null, "/work/repo", {});
     const issues = collectTrailIssues(
       summary,
@@ -384,15 +350,11 @@ describe("sessionTrace pure selectors and sequential AgentTrail DAG builder", ()
       expect(guardIssue.argsJson).toContain("pattern");
     }
 
-    const board = buildAgentTrailBoard(summary, session, wsInfo, "auto", "all", {
-      streamError: "upstream 502",
-    });
-    const errNode = board.components.find((c) => c.id === "turn-1-error");
-    expect(errNode?.status).toBe("blocked");
-    expect(errNode?.activeWord).toBe("오류");
-    expect(board.tasks.some((t) => t.id === "turn-1-error-detail" && t.status === "blocked")).toBe(
-      true,
-    );
+    const turns = buildWaterfallTurns(summary, "all", "all", "/work/repo");
+    const telemetry = deriveRunTelemetry(summary, turns, issues.length, null, 128_000);
+    expect(telemetry.issueCount).toBe(issues.length);
+    expect(telemetry.statusVariant).toBe("error");
+    expect(telemetry.contextPct).toBe(0);
     expect(summary.turns[0].thinking).toBe("Inspecting service and delegating review.");
   });
 });

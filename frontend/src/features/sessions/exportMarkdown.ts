@@ -4,7 +4,7 @@ import type { ChatMessage, Session } from "./types";
 function slugifyTitle(title: string): string {
   const cleaned = title
     .toLowerCase()
-    .replace(/[^a-z0-9가-힣]+/g, "-")
+    .replace(/[^a-z0-9\uAC00-\uD7A3]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
   return cleaned || "session";

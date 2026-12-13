@@ -179,6 +179,16 @@ async def search_workspace(
     return await inspector.search_workspace(path, q, limit=limit)
 
 
+@router.get("/paths")
+async def list_mention_paths(
+    path: ReqStr,
+    inspector: Inspector,
+    q: QStr = "",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[e.MentionEntry]:
+    return await inspector.list_mention_paths(path, query=q, limit=limit)
+
+
 @router.post("/diff/revert")
 async def revert_diff(
     body: RevertWorkspaceDiffRequest, ins: Inspector

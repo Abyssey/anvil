@@ -8,9 +8,9 @@ import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { DocumentTextIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
 import { formatDurationCompact } from "../trace/toolSummary";
+import type { TrailInspectPayload, WaterfallFilter, WaterfallSpanNode } from "../trace/types";
 import type { TrailInspectorSelection } from "./inspector/InspectorPrimitives";
 
-export type TrailSubView = "pipeline" | "timeline";
 export type TurnScope = "all" | "latest";
 
 export interface TrailHeaderToolbarProps {
@@ -23,52 +23,77 @@ export interface TrailHeaderToolbarProps {
   totalDurationMs: number;
   inputTokens: number;
   outputTokens: number;
+  contextPct: number;
   subagentRuns: number;
   guardrailBlocks: number;
+  bottleneckSpan: WaterfallSpanNode | null;
+  onInspectSpan: (taskId: string, payload: TrailInspectPayload) => void;
   effectiveScope: TurnScope;
   onScopeChange: (s: TurnScope) => void;
+  spanFilter: WaterfallFilter;
+  onSpanFilterChange: (f: WaterfallFilter) => void;
   inspectorSelection: TrailInspectorSelection | null;
   onToggleInspectorMode: (m: "prompt" | "issues") => void;
   issueCount: number;
-  subView: TrailSubView;
-  onSubViewChange: (v: TrailSubView) => void;
 }
 
 export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
   const totalTokens = p.inputTokens + p.outputTokens;
+  const metaParts: string[] = [];
+  if (p.hasActivity) {
+    metaParts.push(`${p.turnCount}t · ${p.modelSteps} ${p.modelSteps === 1 ? "step" : "steps"}`);
+    if (p.totalDurationMs > 0) metaParts.push(formatDurationCompact(p.totalDurationMs));
+    if (totalTokens > 0) {
+      metaParts.push(`${p.inputTokens.toLocaleString()}→${p.outputTokens.toLocaleString()} tok`);
+    }
+    if (p.contextPct > 0) metaParts.push(`Context ${p.contextPct}%`);
+    if (p.subagentRuns > 0) {
+      metaParts.push(`${p.subagentRuns} ${p.subagentRuns === 1 ? "subagent" : "subagents"}`);
+    }
+    if (p.guardrailBlocks > 0) metaParts.push(`${p.guardrailBlocks} blocked`);
+  }
+
   return (
     <Section variant="transparent" dividers={["bottom"]} paddingInline={3} paddingBlock={1.5}>
       <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap" width="100%">
         <StackItem size="fill">
-          <HStack gap={1.5} wrap="wrap" vAlign="center">
+          <HStack gap={2} wrap="wrap" vAlign="center">
             <StatusDot
-              variant={p.isStreaming ? "accent" : p.hasPendingInterrupt ? "warning" : "neutral"}
-              label={p.isStreaming ? "실행 중" : p.hasPendingInterrupt ? "승인 대기" : "대기"}
+              variant={
+                p.isStreaming
+                  ? "accent"
+                  : p.hasPendingInterrupt
+                    ? "warning"
+                    : p.issueCount > 0
+                      ? "error"
+                      : "neutral"
+              }
+              label={
+                p.isStreaming
+                  ? "Running"
+                  : p.hasPendingInterrupt
+                    ? "Approval needed"
+                    : p.issueCount > 0
+                      ? "Issues"
+                      : "Idle"
+              }
               isPulsing={p.isStreaming}
             />
-            <Text type="label" weight="semibold" maxLines={1}>{p.headline}</Text>
-            {p.hasActivity && (
-              <>
-                <Text type="supporting" color="secondary" hasTabularNumbers>
-                  {`${p.turnCount}턴 · ${p.modelSteps}스텝`}
-                </Text>
-                {p.totalDurationMs > 0 && (
-                  <Text type="supporting" color="secondary" hasTabularNumbers>
-                    {formatDurationCompact(p.totalDurationMs)}
-                  </Text>
-                )}
-                {totalTokens > 0 && (
-                  <Text type="supporting" color="secondary" hasTabularNumbers>
-                    {`${p.inputTokens.toLocaleString()} in / ${p.outputTokens.toLocaleString()} out tok`}
-                  </Text>
-                )}
-                {p.subagentRuns > 0 && (
-                  <Badge label={`서브에이전트 ${p.subagentRuns}`} variant="purple" />
-                )}
-                {p.guardrailBlocks > 0 && (
-                  <Badge label={`가드 차단 ${p.guardrailBlocks}`} variant="warning" />
-                )}
-              </>
+            <Text type="label" weight="semibold" maxLines={1}>
+              {p.headline}
+            </Text>
+            {metaParts.length > 0 && (
+              <Text type="supporting" color="secondary" hasTabularNumbers>
+                {metaParts.join(" · ")}
+              </Text>
+            )}
+            {p.bottleneckSpan && (p.bottleneckSpan.durationMs ?? 0) > 0 && (
+              <Button
+                label={`Slowest: ${p.bottleneckSpan.label} (${formatDurationCompact(p.bottleneckSpan.durationMs ?? 0)})`}
+                variant="ghost"
+                size="sm"
+                onClick={() => p.onInspectSpan(p.bottleneckSpan!.id, p.bottleneckSpan!.inspect)}
+              />
             )}
           </HStack>
         </StackItem>
@@ -81,17 +106,28 @@ export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
                 value={p.effectiveScope}
                 onChange={(v) => p.onScopeChange(v as TurnScope)}
               >
-                <SegmentedControlItem value="all" label="전체" />
-                <SegmentedControlItem value="latest" label="최근 턴" />
+                <SegmentedControlItem value="all" label="All" />
+                <SegmentedControlItem value="latest" label="Latest" />
               </SegmentedControl>
             )}
+            <SegmentedControl
+              label="Span filter"
+              size="sm"
+              value={p.spanFilter}
+              onChange={(v) => p.onSpanFilterChange(v as WaterfallFilter)}
+            >
+              <SegmentedControlItem value="all" label="All" />
+              <SegmentedControlItem value="tools" label="Tools" />
+              <SegmentedControlItem value="subagents" label="Subagents" />
+              <SegmentedControlItem value="errors" label="Issues" />
+            </SegmentedControl>
             {p.issueCount > 0 && (
               <Button
-                label="Inspect Issues"
+                label="Inspect issues"
                 size="sm"
                 icon={<Icon icon={ExclamationTriangleIcon} size="sm" />}
                 variant={p.inspectorSelection?.mode === "issues" ? "secondary" : "ghost"}
-                endContent={<Badge label={String(p.issueCount)} variant="error" />}
+                endContent={<Badge label={String(p.issueCount)} variant="red" />}
                 onClick={() => p.onToggleInspectorMode("issues")}
               />
             )}
@@ -102,15 +138,6 @@ export function TrailHeaderToolbar(p: TrailHeaderToolbarProps) {
               variant={p.inspectorSelection?.mode === "prompt" ? "secondary" : "ghost"}
               onClick={() => p.onToggleInspectorMode("prompt")}
             />
-            <SegmentedControl
-              label="Trail view mode"
-              size="sm"
-              value={p.subView}
-              onChange={(v) => p.onSubViewChange(v as TrailSubView)}
-            >
-              <SegmentedControlItem value="pipeline" label="Pipeline" />
-              <SegmentedControlItem value="timeline" label="Timeline" />
-            </SegmentedControl>
           </HStack>
         </StackItem>
       </HStack>

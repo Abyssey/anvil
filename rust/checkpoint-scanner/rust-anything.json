@@ -1,0 +1,74 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "backend/app/domains/agent/sandbox/checkpoint_scanner.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "checkpoint-scanner",
+  "exports": [
+    {
+      "name": "scan_workspace_entries",
+      "file": "backend/app/domains/agent/sandbox/checkpoint_scanner.py",
+      "line": 45,
+      "params": [
+        {
+          "name": "workspace_dir",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "blobs_dir",
+          "ts_type": "string | undefined",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "ignored_names",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "max_file_bytes",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "max_scanned_files",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "baseline_hashes",
+          "ts_type": "Record<string, unknown[]>",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "baseline_stats",
+          "ts_type": "Record<string, int[]>",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "baseline_cutoff_us",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Record<string, unknown>",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc",
+  "end_state": "bindings"
+}

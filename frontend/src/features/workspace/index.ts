@@ -16,6 +16,11 @@ export type { DiffDrawerProps } from "./components/DiffDrawer";
 export const LazyFileExplorerDrawer = lazy(() =>
   import("./components/FileExplorerDrawer").then((m) => ({ default: m.FileExplorerDrawer })),
 );
+export const LazyPreviewDrawer = lazy(() =>
+  import("./components/PreviewDrawer").then((m) => ({ default: m.PreviewDrawer })),
+);
+export type { PreviewDrawerProps } from "./components/PreviewDrawer";
+export { extractLocalPreviewUrls, normalizeLocalPreviewUrl } from "./previewUrls";
 export const LazyProjectMemoryPane = lazy(() =>
   import("./components/ProjectMemoryPane").then((m) => ({ default: m.ProjectMemoryPane })),
 );
@@ -33,6 +38,7 @@ export type {
   FileDiff,
   FileFocus,
   FilePreview,
+  MentionEntry,
   TreeNode,
   WorkspaceDiff,
   WorkspaceInfo,

@@ -8,6 +8,7 @@ import shutil
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 
 from backend.app.domains.workspace.entities import (
     DiffHunk,
@@ -15,12 +16,14 @@ from backend.app.domains.workspace.entities import (
     DirectoryEntry,
     FileDiff,
     FilePreview,
+    MentionEntry,
     TreeNode,
     WorkspaceDiffResponse,
     WorkspaceInfo,
     WorkspaceSearchMatch,
     WorkspaceSearchResponse,
 )
+from backend.app.domains.workspace.mention_ranker import rank_mention_indices
 from backend.app.shared import fs
 from backend.app.shared.diff_parser import parse_unified_diff
 from backend.app.shared.errors import DomainError, InvalidWorkspaceError, PathEscapeError
@@ -266,16 +269,21 @@ class WorkspaceInspector:
         root = self._resolve_root(workspace_path)
         if not await self._is_git_repo(root):
             return WorkspaceDiffResponse(workspace_path=str(root))
-        branch = await run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
-        git_head = await run_git(root, "rev-parse", "HEAD")
+        branch, git_head, st = await asyncio.gather(
+            run_git(root, "rev-parse", "--abbrev-ref", "HEAD"),
+            run_git(root, "rev-parse", "HEAD"),
+            run_git(root, "status", "--porcelain", "-z", "-uall", strip_output=False),
+        )
         if git_head:
             raw = await run_git(
                 root, "diff", "--no-color", "HEAD", strip_output=False
             ) or await run_git(root, "diff", "--no-color", strip_output=False)
             parsed = parse_unified_diff(raw)
         else:
-            cached = await run_git(root, "diff", "--no-color", "--cached", strip_output=False)
-            working = await run_git(root, "diff", "--no-color", strip_output=False)
+            cached, working = await asyncio.gather(
+                run_git(root, "diff", "--no-color", "--cached", strip_output=False),
+                run_git(root, "diff", "--no-color", strip_output=False),
+            )
             by_path = {p.path: p for p in parse_unified_diff(cached)}
             for p in parse_unified_diff(working):
                 by_path[p.path] = p
@@ -284,7 +292,6 @@ class WorkspaceInspector:
             FileDiff(path=p.path, status=p.status, hunks=[DiffHunk(**h.__dict__) for h in p.hunks])
             for p in parsed
         ]
-        st = await run_git(root, "status", "--porcelain", "-z", "-uall", strip_output=False)
         files.extend(await asyncio.to_thread(_untracked_diffs, root, {f.path for f in files}, st))
         return WorkspaceDiffResponse(
             workspace_path=str(root), branch=branch, git_head=git_head, files=files
@@ -339,27 +346,17 @@ class WorkspaceInspector:
         q_low = needle.lower()
 
         if await self._is_git_repo(root):
-            rc_ls, ls_out, _ = await run_git_checked(
-                root,
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                strip_output=False,
-            )
-            if rc_ls == 0:
-                for rel in ls_out.splitlines():
-                    clean = rel.strip()
-                    if not clean or q_low not in clean.lower():
-                        continue
-                    if len(matches) >= file_cap:
-                        truncated = True
-                        break
-                    matches.append(WorkspaceSearchMatch(path=clean, kind="file"))
-
-            remaining = cap - len(matches)
-            if remaining > 0:
-                rc_g, grep_out, _ = await run_git_checked(
+            (rc_ls, ls_out, _), (rc_g, grep_out, _) = await asyncio.gather(
+                run_git_checked(
+                    root,
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    strip_output=False,
+                    max_stdout_bytes=4 * 1024 * 1024,
+                ),
+                run_git_checked(
                     root,
                     "grep",
                     "-n",
@@ -373,23 +370,35 @@ class WorkspaceInspector:
                     "--",
                     needle,
                     strip_output=False,
-                )
-                if rc_g == 0:
-                    for raw_line in grep_out.splitlines():
-                        parts = raw_line.split(":", 2)
-                        if len(parts) < 3 or not parts[1].isdigit():
-                            continue
-                        if len(matches) >= cap:
-                            truncated = True
-                            break
-                        matches.append(
-                            WorkspaceSearchMatch(
-                                path=parts[0],
-                                line=int(parts[1]),
-                                text=parts[2].strip()[:180],
-                                kind="content",
-                            )
+                    max_stdout_bytes=2 * 1024 * 1024,
+                ),
+            )
+            if rc_ls == 0:
+                for rel in ls_out.splitlines():
+                    clean = rel.strip()
+                    if not clean or q_low not in clean.lower():
+                        continue
+                    if len(matches) >= file_cap:
+                        truncated = True
+                        break
+                    matches.append(WorkspaceSearchMatch(path=clean, kind="file"))
+
+            if rc_g == 0 and len(matches) < cap:
+                for raw_line in grep_out.splitlines():
+                    parts = raw_line.split(":", 2)
+                    if len(parts) < 3 or not parts[1].isdigit():
+                        continue
+                    if len(matches) >= cap:
+                        truncated = True
+                        break
+                    matches.append(
+                        WorkspaceSearchMatch(
+                            path=parts[0],
+                            line=int(parts[1]),
+                            text=parts[2].strip()[:180],
+                            kind="content",
                         )
+                    )
             return WorkspaceSearchResponse(
                 workspace_path=str(root), query=needle, matches=matches, truncated=truncated
             )
@@ -457,16 +466,115 @@ class WorkspaceInspector:
     def _scan_dir(self, root: Path, current: Path, max_depth: int, depth: int) -> list[TreeNode]:
         if depth >= max_depth:
             return []
+        entries: list[tuple[bool, str, Path, int]] = []
+        with suppress(OSError), os.scandir(current) as it:
+            for de in it:
+                name = de.name
+                if name in _WS_IGNORED:
+                    continue
+                with suppress(OSError):
+                    is_link = de.is_symlink()
+                    p = Path(de.path)
+                    if is_link and not p.resolve().is_relative_to(root):
+                        continue
+                    is_dir = de.is_dir(follow_symlinks=True)
+                    size = 0 if is_dir else de.stat(follow_symlinks=True).st_size
+                    entries.append((is_dir, name, p, size))
+        entries.sort(key=lambda item: (not item[0], item[1].lower()))
         nodes: list[TreeNode] = []
-        for entry in sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-            if entry.name in _WS_IGNORED or (
-                entry.is_symlink() and not entry.resolve().is_relative_to(root)
-            ):
-                continue
-            is_dir = entry.is_dir()
-            children = self._scan_dir(root, entry, max_depth, depth + 1) if is_dir else []
+        for is_dir, name, p, size in entries:
+            children = self._scan_dir(root, p, max_depth, depth + 1) if is_dir else []
             nodes.append(TreeNode(
-                name=entry.name, path=entry.relative_to(root).as_posix(),
-                is_dir=is_dir, size=0 if is_dir else entry.stat().st_size, children=children,
+                name=name,
+                path=p.relative_to(root).as_posix(),
+                is_dir=is_dir,
+                size=size,
+                children=children,
             ))
         return nodes
+
+    async def list_mention_paths(
+        self, workspace_path: str, *, query: str = "", limit: int = 50
+    ) -> list[MentionEntry]:
+        """List ranked file and directory candidates inside *workspace_path* for @ mentions."""
+        root = self._resolve_root(workspace_path)
+        cap = max(1, min(limit, 200))
+
+        candidates: list[tuple[str, Literal["file", "dir"]]] = []
+        if await self._is_git_repo(root):
+            rc, out, _ = await run_git_checked(
+                root,
+                "ls-files",
+                "-co",
+                "--exclude-standard",
+                "-z",
+                strip_output=False,
+            )
+            if rc == 0:
+                candidates = _extract_git_mention_candidates(out)
+        if not candidates:
+            candidates = await asyncio.to_thread(_collect_walk_mention_candidates, root)
+
+        paths = [rel for rel, _ in candidates]
+        is_dir_flags = [kind == "dir" for _, kind in candidates]
+        top_indices = rank_mention_indices(paths, is_dir_flags, query, cap)
+        selected = [candidates[idx] for idx in top_indices]
+        return await asyncio.to_thread(_stat_mention_entries, root, selected)
+
+
+def _has_ignored_segment(rel: str) -> bool:
+    return any(part in _WS_IGNORED for part in rel.split("/"))
+
+
+def _extract_git_mention_candidates(raw_out: str) -> list[tuple[str, Literal["file", "dir"]]]:
+    files: list[str] = []
+    dirs: set[str] = set()
+    for raw_entry in raw_out.split("\x00"):
+        rel = raw_entry.strip().strip("/")
+        if not rel or _has_ignored_segment(rel):
+            continue
+        files.append(rel)
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            dirs.add("/".join(parts[:idx]))
+        if len(files) >= 8_000:
+            break
+    entries: list[tuple[str, Literal["file", "dir"]]] = [(d, "dir") for d in dirs]
+    entries.extend((f, "file") for f in files)
+    return entries
+
+
+def _collect_walk_mention_candidates(root: Path) -> list[tuple[str, Literal["file", "dir"]]]:
+    entries: list[tuple[str, Literal["file", "dir"]]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _WS_IGNORED and not (Path(dirpath) / d).is_symlink()
+        )
+        cur = Path(dirpath)
+        for d in dirnames:
+            entries.append(((cur / d).relative_to(root).as_posix(), "dir"))
+            if len(entries) >= 4_000:
+                return entries
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink():
+                continue
+            entries.append((fpath.relative_to(root).as_posix(), "file"))
+            if len(entries) >= 4_000:
+                return entries
+    return entries
+
+
+def _stat_mention_entries(
+    root: Path, selected: list[tuple[str, Literal["file", "dir"]]]
+) -> list[MentionEntry]:
+    result: list[MentionEntry] = []
+    for rel, kind in selected:
+        size_bytes: int | None = None
+        if kind == "file":
+            with suppress(OSError):
+                size_bytes = (root / rel).stat().st_size
+        result.append(MentionEntry(path=rel, kind=kind, size_bytes=size_bytes))
+    return result

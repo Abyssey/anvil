@@ -131,7 +131,8 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
               id: "u1",
               session_id: "sess-live",
               role: "user",
-              content: "이 프로젝트 구조와 핵심 의존성을 파악해서 온보딩 문서로 정리해줘",
+              content:
+                "Analyze this project structure and key dependencies and write a concise onboarding overview.",
               thinking: "",
               tool_calls: [],
               created_at: "2026-11-22T00:01:00Z",
@@ -140,7 +141,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
               id: "a1",
               session_id: "sess-live",
               role: "assistant",
-              content: "온보딩 문서를 생성했습니다.",
+              content: "Onboarding doc created.",
               thinking: "Scanning modules.",
               tool_calls: [
                 {
@@ -160,7 +161,7 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
             'event: tool_start\ndata: {"id":"tc1","name":"ls","args":{"path":"/"},"subagent":"explorer"}\n\n',
             'event: tool_end\ndata: {"id":"tc1","name":"ls","status":"success","output":"backend\\nfrontend"}\n\n',
             `event: artifact_updated\ndata: ${JSON.stringify(walkthroughDoc)}\n\n`,
-            'event: token\ndata: {"text":"온보딩 문서를 생성했습니다."}\n\n',
+            'event: token\ndata: {"text":"Onboarding doc created."}\n\n',
             'event: done\ndata: {"session_id":"sess-live"}\n\n',
           ].join("");
           const enc = new TextEncoder();
@@ -202,21 +203,21 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
-    // 3. Trigger [6] Code Onboarding sample prompt
+    // 3. Trigger Code Onboarding sample prompt
     const sampleBtn = await screen.findByRole("button", {
-      name: "프로젝트 구조 분석 · 온보딩 문서 정리",
+      name: "Analyze project structure & dependencies",
     });
     await act(async () => {
       fireEvent.click(sampleBtn);
     });
 
     // 4. Verify assistant message, collapsed ExplorationGroup, Worked for duration, non-hijacking Files drawer + Artifacts badge, and settled stream state
-    await screen.findByText("온보딩 문서를 생성했습니다.");
+    await screen.findByText("Onboarding doc created.");
     // Files drawer stays open undisturbed ("README.md" remains visible); clicking Artifacts opens Walkthrough
     expect(screen.getByText("README.md")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Artifacts/ }));
     await screen.findByText("DDD bounded contexts verified.");
-    expect(screen.getByRole("button", { name: "폴더 1개 탐색" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Listed 1 dir" })).toHaveAttribute(
       "aria-expanded",
       "false",
     );
@@ -631,14 +632,14 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
       </Theme>,
     );
 
-    await screen.findByText("Shell command approval required");
+    await screen.findByText("Shell command approval");
     expect(screen.getByText("rm -f stale.tmp")).toBeInTheDocument();
 
     // Click Approve -> banner MUST disappear immediately even BEFORE resumeController closes!
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
 
     await waitFor(() => {
-      expect(screen.queryByText("Shell command approval required")).not.toBeInTheDocument();
+      expect(screen.queryByText("Shell command approval")).not.toBeInTheDocument();
       expect(document.body.textContent).toContain("Removing stale.tmp...");
     });
 
@@ -964,7 +965,9 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Search workspace" }));
     fireEvent.click(await screen.findByText("Open Execution Trail"));
-    expect(await screen.findByLabelText("Pipeline visualization stage")).toBeInTheDocument();
+    expect(
+      await screen.findByLabelText("Execution waterfall", {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Chat" }));
     expect(screen.getByRole("textbox", { name: "Message input" }).textContent).toBe(
@@ -978,11 +981,10 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     expect(textbox.textContent).toBe("Inspect main.py");
     fireEvent.keyDown(textbox, { key: "Enter", code: "Enter" });
 
-    // Live model_step & active file touch appear immediately in the sequential AgentTrail stage + header button while streaming!
+    // Live model_step & active file touch appear immediately in the AgentTrail header & waterfall while streaming!
     await waitFor(() => {
-      expect(screen.getAllByText("310 in / 60 out tok").length).toBeGreaterThan(0);
-      expect(screen.getByText("Step 1 · 코드 탐색 (read_file)")).toBeInTheDocument();
-      expect(screen.getAllByText(/read_file 실행 중/).length).toBeGreaterThan(0);
+      expect(screen.getAllByText(/310→60 tok/).length).toBeGreaterThan(0);
+      expect(screen.getAllByText("Step 1 · Read (read_file)").length).toBeGreaterThan(0);
     });
 
     storedMessages = [
@@ -1041,7 +1043,8 @@ describe("App + LiveWorkspaceProvider end-to-end integration", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("검증 통과 · 답변 완료")).toBeInTheDocument();
+      expect(screen.getByText("Completed · 1 turn")).toBeInTheDocument();
+      expect(screen.getByText("Verified")).toBeInTheDocument();
     });
     expect(screen.queryByText(/L&L Export/i)).not.toBeInTheDocument();
   });

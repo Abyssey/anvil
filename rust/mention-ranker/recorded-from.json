@@ -1,0 +1,59 @@
+{
+  "unit": "backend/app/domains/workspace/mention_ranker.py",
+  "files": 1,
+  "fingerprint": "d5a333b30b82303c",
+  "file_sha256": {
+    "backend/app/domains/workspace/mention_ranker.py": "307129d5369e3b9d5563910c2e89c06b2c16b63ea0725d3df0877bee00509064"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Asia/Seoul"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "C.UTF-8"
+  },
+  "cases": 140,
+  "cases_hash": "fb6dc1e84c478d65",
+  "coverage": {
+    "lines": 46,
+    "reached": 45,
+    "files": [
+      {
+        "file": "backend/app/domains/workspace/mention_ranker.py",
+        "lines": 46,
+        "reached": 45,
+        "missed": "21"
+      }
+    ]
+  },
+  "generated": 140,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "python3",
+    "version": "Python 3.12.16"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/mention-ranker",
+      "--inputs",
+      "/home/abyss/.gemini/antigravity/brain/716acad9-d843-4187-9361-6518f5498865/scratch/unit3_inputs.jsonl",
+      "--count",
+      "100"
+    ],
+    "cwd": "../.."
+  }
+}

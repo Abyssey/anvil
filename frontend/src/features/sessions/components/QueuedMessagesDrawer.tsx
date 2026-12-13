@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -19,6 +20,7 @@ export interface QueuedMessagesDrawerProps {
   isQueuePaused: boolean;
   isNarrow: boolean;
   containerWidth?: number;
+  attachmentsSlot?: ReactNode;
   onSteerQueuedMessage: (queueId: string) => Promise<void>;
   onSendQueuedMessageNow: (queueId: string) => Promise<void>;
   onEditQueuedMessage: (queueId: string) => void;
@@ -31,6 +33,7 @@ export function QueuedMessagesDrawer({
   isQueuePaused,
   isNarrow,
   containerWidth,
+  attachmentsSlot,
   onSteerQueuedMessage,
   onSendQueuedMessageNow,
   onEditQueuedMessage,
@@ -48,13 +51,13 @@ export function QueuedMessagesDrawer({
             label="Steer"
             variant="secondary"
             size="sm"
-            tooltip="다음 스텝에 즉시 반영"
+            tooltip="Apply immediately at next step"
             onClick={() => void onSteerQueuedMessage(item.id)}
           />
         ) : (
           <IconButton
             label={`Send queued message ${idx + 1}`}
-            tooltip="지금 전송"
+            tooltip="Send now"
             variant="primary"
             size="sm"
             icon={renderCompactIcon(PaperAirplaneIcon)}
@@ -63,7 +66,7 @@ export function QueuedMessagesDrawer({
         )}
         <IconButton
           label={`Edit queued message ${idx + 1}`}
-          tooltip="입력창에서 수정"
+          tooltip="Edit in composer"
           variant="ghost"
           size="sm"
           icon={renderCompactIcon(PencilSquareIcon)}
@@ -71,7 +74,7 @@ export function QueuedMessagesDrawer({
         />
         <IconButton
           label={`Remove queued message ${idx + 1}`}
-          tooltip="대기열에서 제거"
+          tooltip="Remove from queue"
           variant="ghost"
           size="sm"
           icon={renderCompactIcon(XMarkIcon)}
@@ -85,6 +88,7 @@ export function QueuedMessagesDrawer({
     <ChatComposerDrawer>
       <StackItem size="fill">
         <VStack gap={2} width="100%" maxWidth={contentMaxWidth}>
+          {attachmentsSlot}
           {queuedMessages.length > 0 && (
             <VStack gap={1.5} width="100%">
               <HStack hAlign="between" vAlign="center" gap={2} width="100%">
@@ -92,7 +96,7 @@ export function QueuedMessagesDrawer({
                   <Text type="label" weight="semibold">
                     {`Queued (${queuedMessages.length})`}
                   </Text>
-                  {isQueuePaused && !isStreaming && <Badge label="Paused" variant="warning" />}
+                  {isQueuePaused && !isStreaming && <Badge label="Paused" variant="orange" />}
                 </HStack>
                 {isStreaming && !isNarrow && (
                   <HStack gap={1} vAlign="center">

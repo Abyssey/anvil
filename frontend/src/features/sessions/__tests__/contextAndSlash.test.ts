@@ -105,13 +105,16 @@ describe("context usage estimation and slash commands", () => {
     expect(formatCompactTokenCount(128_000)).toBe("128K");
   });
 
-  it("treats only /compact and /plan as built-in commands and scales uniformly across dynamic skills + chained slashes", () => {
+  it("treats built-in slash commands separately and scales uniformly across dynamic skills + chained slashes", () => {
     const items = buildSlashCommandList([
       { name: "grill-me", description: "Built-in grill-me" },
       { name: "ui-improve", description: "UI quality guard skill" },
       { name: "verify", description: "Verification skill" },
     ]);
     expect(items.map((i) => ({ name: i.name, kind: i.kind }))).toEqual([
+      { name: "btw", kind: "command" },
+      { name: "fork", kind: "command" },
+      { name: "review", kind: "command" },
       { name: "compact", kind: "command" },
       { name: "plan", kind: "command" },
       { name: "grill-me", kind: "skill" },

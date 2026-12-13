@@ -33,14 +33,45 @@ def _msg_text(msg: object) -> str:
     )
 
 def _sync_allowance(allowance: cg.CjkAllowance, messages: Sequence[object]) -> None:
+    if allowance.allow_all:
+        return
+    seen = allowance.synced_keys
     for m in messages:
         if isinstance(m, HumanMessage):
-            allowance.absorb_user_text(_msg_text(m))
+            msg_id = getattr(m, "id", None)
+            if isinstance(msg_id, str) and msg_id:
+                key: tuple[object, ...] = ("H", msg_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                allowance.absorb_user_text(_msg_text(m))
+            else:
+                txt = _msg_text(m)
+                key = ("H", hash(txt), len(txt))
+                if key in seen:
+                    continue
+                seen.add(key)
+                allowance.absorb_user_text(txt)
+            if allowance.allow_all:
+                return
         elif (
             isinstance(m, ToolMessage) and getattr(m, "status", None) != "error"
             and str(getattr(m, "name", "") or "") in _OBS_TOOLS
         ):
-            allowance.absorb_workspace_text(_msg_text(m))
+            msg_id = getattr(m, "id", None)
+            if isinstance(msg_id, str) and msg_id:
+                key = ("T", msg_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                allowance.absorb_workspace_text(_msg_text(m))
+            else:
+                txt = _msg_text(m)
+                key = ("T", hash(txt), len(txt))
+                if key in seen:
+                    continue
+                seen.add(key)
+                allowance.absorb_workspace_text(txt)
 
 def _san_block(b: object, alw: cg.CjkAllowance) -> str | dict[str, object]:
     if isinstance(b, str):

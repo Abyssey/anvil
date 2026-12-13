@@ -1,0 +1,59 @@
+{
+  "unit": "backend/app/domains/agent/sandbox/checkpoint_scanner.py",
+  "files": 1,
+  "fingerprint": "48631dfea36bb5cd",
+  "file_sha256": {
+    "backend/app/domains/agent/sandbox/checkpoint_scanner.py": "bbfa1b44ce35c480f1749677ea4667fe37202a827276b14f721b4a1f2970ae61"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Asia/Seoul"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "C.UTF-8"
+  },
+  "cases": 92,
+  "cases_hash": "b3802b097d68c9e0",
+  "coverage": {
+    "lines": 108,
+    "reached": 99,
+    "files": [
+      {
+        "file": "backend/app/domains/agent/sandbox/checkpoint_scanner.py",
+        "lines": 108,
+        "reached": 99,
+        "missed": "30, 38-41, 66, 86, 97-98"
+      }
+    ]
+  },
+  "generated": 92,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "python3",
+    "version": "Python 3.12.16"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/checkpoint-scanner",
+      "--inputs",
+      "/home/abyss/.gemini/antigravity/brain/716acad9-d843-4187-9361-6518f5498865/scratch/unit2_inputs.jsonl",
+      "--count",
+      "15"
+    ],
+    "cwd": "../.."
+  }
+}

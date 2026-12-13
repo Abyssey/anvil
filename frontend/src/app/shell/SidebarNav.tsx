@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, memo, useState } from "react";
 import {
   Button,
   Divider,
@@ -8,6 +8,7 @@ import {
   LayoutContent,
   SideNavHeading,
   SideNavItem,
+  StackItem,
   Text,
   VStack,
 } from "@astryxdesign/core";
@@ -15,12 +16,15 @@ import {
   Cog6ToothIcon,
   FolderPlusIcon,
   MagnifyingGlassIcon,
+  MoonIcon,
   PlusIcon,
+  SunIcon,
 } from "@heroicons/react/24/outline";
 import { APP_NAME } from "@/shared/constants";
 import { renderCompactIcon } from "@/shared/ui";
 import type { Project } from "@/features/workspace";
-import type { Session } from "@/features/sessions";
+import type { Session, SessionAttentionKind } from "@/features/sessions";
+import { SidebarInboxStrip } from "./SidebarInboxStrip";
 import { SidebarProjectGroup } from "./SidebarProjectGroup";
 
 export const sessionsForProject = (sessions: Session[], p: Project) =>
@@ -34,7 +38,10 @@ export interface SidebarNavProps {
   workspaceError: string | null;
   sessions: Session[];
   activeSessionId: string | null;
+  unreadAttentionBySession?: Readonly<Record<string, SessionAttentionKind>>;
   settingsOpen: boolean;
+  effectiveDark: boolean;
+  onToggleColorMode: () => void;
   onCloseMobileNav: () => void;
   onOpenCommandPalette: () => void;
   onOpenAddProject: () => void;
@@ -46,17 +53,20 @@ export interface SidebarNavProps {
   onRequestDeleteProject: (project: Project) => void;
   onRequestRenameSession: (session: Session) => void;
   onTogglePinSession: (session: Session) => void;
+  onExportSession?: (session: Session) => void;
   onRequestDeleteSession: (session: Session) => void;
   onOpenSettings: () => void;
 }
 
-export function SidebarNav(p: SidebarNavProps) {
+export const SidebarNav = memo(function SidebarNav(p: SidebarNavProps) {
   const [collapsedById, setCollapsedById] = useState<Record<string, boolean>>({});
   const closeNavAnd = (fn: () => void) => () => {
     p.onCloseMobileNav();
     fn();
   };
   const newSessionTargetId = p.activeProjectId ?? p.displayProjects[0]?.id ?? null;
+  const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
+  const ThemeIcon = p.effectiveDark ? SunIcon : MoonIcon;
 
   return (
     <Layout
@@ -98,6 +108,13 @@ export function SidebarNav(p: SidebarNavProps) {
       content={
         <LayoutContent padding={2} isScrollable>
           <VStack gap={1.5} width="100%">
+            <SidebarInboxStrip
+              sessions={p.sessions}
+              projects={p.displayProjects}
+              activeSessionId={p.activeSessionId}
+              unreadAttentionBySession={p.unreadAttentionBySession ?? {}}
+              onSelectSession={(sid) => closeNavAnd(() => p.onSelectSession(sid))()}
+            />
             <HStack hAlign="between" vAlign="center" paddingInline={1} width="100%">
               <Text type="supporting" weight="semibold" color="secondary">
                 Projects
@@ -137,6 +154,7 @@ export function SidebarNav(p: SidebarNavProps) {
                     onRequestDeleteProject={p.onRequestDeleteProject}
                     onRequestRenameSession={p.onRequestRenameSession}
                     onTogglePinSession={p.onTogglePinSession}
+                    onExportSession={p.onExportSession}
                     onRequestDeleteSession={p.onRequestDeleteSession}
                   />
                 </Fragment>
@@ -148,17 +166,29 @@ export function SidebarNav(p: SidebarNavProps) {
       footer={
         <VStack gap={0} padding={0} width="100%">
           <Divider />
-          <VStack gap={0} padding={2} width="100%">
-            <SideNavItem
-              size="sm"
-              label="Settings"
-              icon={renderCompactIcon(Cog6ToothIcon)}
-              isSelected={p.settingsOpen}
-              onClick={closeNavAnd(p.onOpenSettings)}
-            />
-          </VStack>
+          <HStack gap={1} vAlign="center" padding={2} width="100%">
+            <StackItem size="fill">
+              <SideNavItem
+                size="sm"
+                label="Settings"
+                icon={renderCompactIcon(Cog6ToothIcon)}
+                isSelected={p.settingsOpen}
+                onClick={closeNavAnd(p.onOpenSettings)}
+              />
+            </StackItem>
+            <StackItem size="static">
+              <IconButton
+                label={themeLabel}
+                tooltip={themeLabel}
+                variant="ghost"
+                size="sm"
+                icon={renderCompactIcon(ThemeIcon)}
+                onClick={p.onToggleColorMode}
+              />
+            </StackItem>
+          </HStack>
         </VStack>
       }
     />
   );
-}
+});

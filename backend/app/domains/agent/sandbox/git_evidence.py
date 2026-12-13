@@ -28,6 +28,7 @@ class GitEvidenceTracker:
     baseline: GitSnapshot | None = None
     latest: GitSnapshot | None = None
     _changed_files: list[str] = field(default_factory=list)
+    _dirty: bool = False
 
     @property
     def has_changes(self) -> bool:
@@ -47,9 +48,18 @@ class GitEvidenceTracker:
         self.baseline = snap = await self.refresh()
         return snap
 
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    async def refresh_if_dirty(self) -> GitSnapshot | None:
+        if not self._dirty:
+            return self.latest
+        return await self.refresh()
+
     async def refresh(self) -> GitSnapshot:
         self.latest = snap = await self._probe()
         self._changed_files = [e[3:].strip() for e in snap.dirty_entries if len(e) >= 4]
+        self._dirty = False
         return snap
 
     async def _probe(self) -> GitSnapshot:

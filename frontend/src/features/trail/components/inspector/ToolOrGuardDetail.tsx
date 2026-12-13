@@ -1,4 +1,4 @@
-import { Badge, Banner, Button, Card, CodeBlock, HStack, Text, VStack } from "@astryxdesign/core";
+import { Badge, Banner, Button, CodeBlock, Divider, HStack, Text, VStack } from "@astryxdesign/core";
 import { inferCodeLanguage } from "@/shared/codeLanguage";
 import { formatDurationCompact } from "../../trace/toolSummary";
 import type { TrailInspectPayload } from "../../trace/types";
@@ -13,35 +13,39 @@ export function ToolOrGuardDetail({
 }) {
   if (payload.kind === "stream_error") {
     return (
-      <VStack gap={2} width="100%">
-        <Card variant="muted" width="100%">
-          <VStack gap={1.5} width="100%">
-            <HStack gap={1} vAlign="center">
-              <Badge label="1. 입력 (Input)" variant="neutral" />
-              <Badge label={`${payload.mode} 모드`} variant="info" />
-            </HStack>
-            <Text type="body" size="sm">
-              {payload.userPrompt || "(사용자 프롬프트 없음)"}
-            </Text>
-          </VStack>
-        </Card>
-        <Card variant="muted" width="100%">
-          <VStack gap={1.5} width="100%">
-            <HStack gap={1} vAlign="center">
-              <Badge label="2. 오류 출력 (Output)" variant="error" />
-              <Badge label="실행 중단" variant="error" />
-            </HStack>
-            <CodeBlock
-              code={payload.errorMessage}
-              language="plaintext"
-              title="오류 메시지"
-              size="sm"
-              isWrapped
-              maxHeight={280}
-              width="100%"
-            />
-          </VStack>
-        </Card>
+      <VStack gap={3} width="100%">
+        <HStack gap={1.5} vAlign="center">
+          <Badge label="Stream Error" variant="red" />
+          <Text type="supporting" color="secondary">
+            {`${payload.mode} mode`}
+          </Text>
+        </HStack>
+
+        <Divider />
+        <VStack gap={1.5} width="100%">
+          <Text type="label" weight="semibold">
+            Input
+          </Text>
+          <Text type="body" size="sm">
+            {payload.userPrompt || "(no prompt)"}
+          </Text>
+        </VStack>
+
+        <Divider />
+        <VStack gap={1.5} width="100%">
+          <Text type="label" weight="semibold">
+            Error Output
+          </Text>
+          <CodeBlock
+            code={payload.errorMessage}
+            language="plaintext"
+            title="Error message"
+            size="sm"
+            isWrapped
+            maxHeight={280}
+            width="100%"
+          />
+        </VStack>
       </VStack>
     );
   }
@@ -51,112 +55,114 @@ export function ToolOrGuardDetail({
   const editFp =
     payload.kind === "tool" && payload.editable && payload.filePath ? payload.filePath : null;
 
+  const metaParts: string[] = [];
+  if (!isGuard && payload.subagent) metaParts.push(payload.subagent);
+  if (payload.turnIndex != null) metaParts.push(`Turn ${payload.turnIndex}`);
+  if (payload.durationMs != null) metaParts.push(formatDurationCompact(payload.durationMs));
+
   return (
-    <VStack gap={2} width="100%">
+    <VStack gap={3} width="100%">
       <HStack hAlign="between" vAlign="center" gap={1.5} wrap="wrap" width="100%">
-        <HStack gap={1} vAlign="center" wrap="wrap">
-          <Badge label={payload.toolName} variant={isGuard ? "warning" : "info"} />
+        <HStack gap={1.5} vAlign="center" wrap="wrap">
+          <Badge label={payload.toolName} variant={isGuard ? "orange" : "neutral"} />
           {isGuard ? (
-            <Badge label={`${payload.guardrailKind} 차단`} variant="error" />
+            <Badge label={`${payload.guardrailKind} blocked`} variant="red" />
           ) : (
             statusBadge(payload.status)
           )}
-          {!isGuard && payload.subagent && <Badge label={payload.subagent} variant="purple" />}
-        </HStack>
-        <HStack gap={1} vAlign="center">
-          {payload.turnIndex != null && <Badge label={`Turn ${payload.turnIndex}`} variant="neutral" />}
-          {payload.durationMs != null && (
-            <Badge label={formatDurationCompact(payload.durationMs)} variant="neutral" />
-          )}
-          {editFp && (
-            <Button label="Diff 열기" variant="secondary" size="sm" onClick={() => onJumpToDiff(editFp)} />
-          )}
-        </HStack>
-      </HStack>
-
-      <Card variant="muted" width="100%">
-        <VStack gap={2} width="100%">
-          <Badge label="1. 입력 (Input)" variant="neutral" />
-          {inputItems.length > 0 ? (
-            <KeyValueRows items={inputItems} />
-          ) : (
-            <Text type="supporting" color="secondary">
-              {isGuard ? payload.toolName : payload.targetSummary}
+          {metaParts.length > 0 && (
+            <Text type="supporting" color="secondary" hasTabularNumbers>
+              {metaParts.join(" · ")}
             </Text>
           )}
-          {!isGuard && payload.diffPreview && (
-            <CodeBlock
-              code={payload.diffPreview}
-              language={payload.filePath ? inferCodeLanguage(payload.filePath) : "plaintext"}
-              title="수정 코드 비교 (- 이전 / + 변경)"
-              isDiff
-              hasLineNumbers
-              size="sm"
-              maxHeight={260}
-              width="100%"
-            />
-          )}
-          {!isGuard && !payload.diffPreview && payload.writtenContent && (
-            <CodeBlock
-              code={payload.writtenContent}
-              language={payload.outputLanguage ?? "plaintext"}
-              title="작성 파일 내용"
-              hasLineNumbers
-              size="sm"
-              maxHeight={220}
-              width="100%"
-            />
-          )}
-          {payload.command && (
-            <CodeBlock
-              code={payload.command}
-              language="bash"
-              title="실행 명령어"
-              size="sm"
-              isWrapped
-              maxHeight={140}
-              width="100%"
-            />
-          )}
-          <RawJsonDisclosure json={payload.argsJson} />
-        </VStack>
-      </Card>
+        </HStack>
+        {editFp && (
+          <Button label="Open Diff" variant="secondary" size="sm" onClick={() => onJumpToDiff(editFp)} />
+        )}
+      </HStack>
 
-      <Card variant="muted" width="100%">
-        <VStack gap={2} width="100%">
-          <HStack hAlign="between" vAlign="center" width="100%">
-            <Badge
-              label="2. 출력 (Output)"
-              variant={isGuard || (!isGuard && payload.status === "error") ? "error" : "success"}
-            />
-            {!isGuard && statusBadge(payload.status)}
-          </HStack>
-          {isGuard && (
-            <Banner
-              status="warning"
-              collapsible={false}
-              title={`${payload.guardrailKind} 안전 가드 작동`}
-              description={payload.reason}
-            />
-          )}
+      <Divider />
+      <VStack gap={2} width="100%">
+        <Text type="label" weight="semibold">
+          Input
+        </Text>
+        {inputItems.length > 0 ? (
+          <KeyValueRows items={inputItems} />
+        ) : (
+          <Text type="supporting" color="secondary">
+            {isGuard ? payload.toolName : payload.targetSummary}
+          </Text>
+        )}
+        {!isGuard && payload.diffPreview && (
           <CodeBlock
-            code={
-              isGuard
-                ? payload.fullOutput
-                : payload.output ||
-                  (payload.status === "running"
-                    ? "현재 도구를 실행하고 있습니다..."
-                    : "(반환된 출력 텍스트 없음)")
-            }
-            language={isGuard ? "plaintext" : (payload.outputLanguage ?? "plaintext")}
-            title={isGuard ? "차단 상세 로그" : payload.status === "error" ? "오류 출력" : "실행 결과"}
+            code={payload.diffPreview}
+            language={payload.filePath ? inferCodeLanguage(payload.filePath) : "plaintext"}
+            title="Patch preview"
+            isDiff
+            hasLineNumbers
             size="sm"
-            isWrapped
-            maxHeight={300}
+            maxHeight={260}
             width="100%"
           />
-        </VStack>
-      </Card>
+        )}
+        {!isGuard && !payload.diffPreview && payload.writtenContent && (
+          <CodeBlock
+            code={payload.writtenContent}
+            language={payload.outputLanguage ?? "plaintext"}
+            title="Written content"
+            hasLineNumbers
+            size="sm"
+            maxHeight={220}
+            width="100%"
+          />
+        )}
+        {payload.command && (
+          <CodeBlock
+            code={payload.command}
+            language="bash"
+            title="Command"
+            size="sm"
+            isWrapped
+            maxHeight={140}
+            width="100%"
+          />
+        )}
+        <RawJsonDisclosure json={payload.argsJson} />
+      </VStack>
+
+      <Divider />
+      <VStack gap={2} width="100%">
+        <HStack hAlign="between" vAlign="center" width="100%">
+          <Text type="label" weight="semibold">
+            Output
+          </Text>
+          {!isGuard && statusBadge(payload.status)}
+        </HStack>
+        {isGuard && (
+          <Banner
+            status="warning"
+            collapsible={false}
+            title={`${payload.guardrailKind} guard triggered`}
+            description={payload.reason}
+          />
+        )}
+        <CodeBlock
+          code={
+            isGuard
+              ? payload.fullOutput
+              : payload.output ||
+                (payload.status === "running"
+                  ? "Running tool..."
+                  : "(no output returned)")
+          }
+          language={isGuard ? "plaintext" : (payload.outputLanguage ?? "plaintext")}
+          title={isGuard ? "Guard log" : payload.status === "error" ? "Error output" : "Result"}
+          size="sm"
+          isWrapped
+          maxHeight={300}
+          width="100%"
+        />
+      </VStack>
     </VStack>
   );
 }

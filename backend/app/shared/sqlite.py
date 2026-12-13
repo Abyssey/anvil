@@ -43,28 +43,40 @@ class SQLiteDatabase:
         self._busy_ms = max(1_000, busy_timeout_ms)
         self._sync = "FULL" if self._journal_mode == "DELETE" else "NORMAL"
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._read_lock: asyncio.Lock = asyncio.Lock()
 
     @property
     def lock(self) -> asyncio.Lock:
         """Shared asyncio lock serializing SQLite writes across the checkpointer."""
         return self._lock
 
-    async def _raw_open(self) -> aiosqlite.Connection:
+    async def _raw_open(self, *, read_only: bool = False) -> aiosqlite.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         db = await aiosqlite.connect(self._db_path, timeout=max(5.0, self._busy_ms / 1000))
         db.row_factory = aiosqlite.Row
-        for p in ("foreign_keys=ON", f"busy_timeout={self._busy_ms}", f"synchronous={self._sync}"):
+        pragmas = (
+            ("query_only=ON", f"busy_timeout={self._busy_ms}")
+            if read_only
+            else ("foreign_keys=ON", f"busy_timeout={self._busy_ms}", f"synchronous={self._sync}")
+        )
+        for p in pragmas:
             await db.execute(f"PRAGMA {p};")
         return db
 
     async def open(self) -> None:
-        """Open the persistent serialized connection if not already opened."""
+        """Open persistent write and WAL read-only connections if not already opened."""
         if self._conn is None:
             self._conn = await self._raw_open()
+        if self._journal_mode == "WAL" and self._read_conn is None:
+            self._read_conn = await self._raw_open(read_only=True)
 
     async def close(self) -> None:
-        """Close the persistent connection cleanly."""
+        """Close persistent connections cleanly."""
+        if self._read_conn is not None:
+            rconn, self._read_conn = self._read_conn, None
+            await rconn.close()
         if self._conn is not None:
             conn, self._conn = self._conn, None
             await conn.close()
@@ -82,30 +94,42 @@ class SQLiteDatabase:
         finally:
             await db.close()
 
+    @asynccontextmanager
+    async def read_connect(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Yield a non-blocking read-only connection in WAL mode, else fall back to connect()."""
+        if self._read_conn is not None:
+            async with self._read_lock:
+                yield self._read_conn
+            return
+        async with self.connect() as db:
+            yield db
+
     async def fetch_one(
         self, sql: str, params: tuple[object, ...] = ()
     ) -> aiosqlite.Row | None:
         """Execute a read query and return at most one row."""
-        async with self.connect() as db, db.execute(sql, params) as cur:
+        async with self.read_connect() as db, db.execute(sql, params) as cur:
             return await cur.fetchone()
 
     async def fetch_all(
         self, sql: str, params: tuple[object, ...] = ()
     ) -> list[aiosqlite.Row]:
         """Execute a read query and return all matching rows."""
-        async with self.connect() as db, db.execute(sql, params) as cur:
+        async with self.read_connect() as db, db.execute(sql, params) as cur:
             return list(await cur.fetchall())
 
     async def execute(self, sql: str, params: tuple[object, ...] = ()) -> int:
         """Execute a mutating SQL statement and commit immediately."""
         async with self.connect() as db:
-            cur = await db.execute(sql, params)
+            async with db.execute(sql, params) as cur:
+                rowcount = cur.rowcount
             await db.commit()
-            return cur.rowcount
+            return rowcount
 
     async def initialize(self) -> None:
         """Apply PRAGMAs, DDL, column migrations, orphan backfill, and indexes."""
         async with self.connect() as db:
+            await db.execute("PRAGMA auto_vacuum=INCREMENTAL;")
             for sql in ("PRAGMA journal_mode;", f"PRAGMA journal_mode={self._journal_mode};"):
                 async with db.execute(sql) as cur:
                     mode = str(r[0]).upper() if (r := await cur.fetchone()) and r[0] else ""

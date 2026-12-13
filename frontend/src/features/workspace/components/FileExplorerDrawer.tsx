@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Banner,
   HStack,
@@ -35,9 +35,8 @@ import {
   mergeChildren,
 } from "./FileTreeItems";
 
-export function FileExplorerDrawer() {
+export const FileExplorerDrawer = memo(function FileExplorerDrawer() {
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
-  const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
   const treeRevision = useWorkspaceStore((s) => s.treeRevision);
   const fileFocus = useWorkspaceStore((s) => s.fileFocus);
   const setFileFocus = useWorkspaceStore((s) => s.setFileFocus);
@@ -46,6 +45,7 @@ export function FileExplorerDrawer() {
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [treeEpoch, setTreeEpoch] = useState(0);
   const [filterQuery, setFilterQuery] = useState("");
+  const deferredFilterQuery = useDeferredValue(filterQuery);
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [openEditOnPreview, setOpenEditOnPreview] = useState(false);
   const [createTarget, setCreateTarget] = useState<CreateTarget>(null);
@@ -53,19 +53,34 @@ export function FileExplorerDrawer() {
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const treeAbortRef = useRef<AbortController | null>(null);
+  const fileAbortRef = useRef<AbortController | null>(null);
+  const skipNextRevisionRef = useRef(false);
 
   const loadTree = useCallback(async () => {
     if (!workspacePath) return;
+    treeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    treeAbortRef.current = ctrl;
     setError(null);
     try {
-      setNodes(await workspaceApi.getWorkspaceTree(workspacePath, "", 4));
+      const loaded = await workspaceApi.getWorkspaceTree(workspacePath, "", 4, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      setNodes(loaded);
       setTreeEpoch((n) => n + 1);
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       setError(formatErrorMessage(err, "Failed to load files"));
     }
   }, [workspacePath]);
 
+  useEffect(() => () => {
+    treeAbortRef.current?.abort();
+    fileAbortRef.current?.abort();
+  }, []);
+
   const syncWorkspaceState = useCallback(async () => {
+    skipNextRevisionRef.current = true;
     await loadTree();
     useWorkspaceStore.getState().bumpTreeRevision();
     if (workspacePath) void useWorkspaceStore.getState().refreshDiff(workspacePath);
@@ -80,7 +95,12 @@ export function FileExplorerDrawer() {
   }, [loadTree]);
 
   useEffect(() => {
-    if (treeRevision > 0) void loadTree();
+    if (treeRevision === 0) return;
+    if (skipNextRevisionRef.current) {
+      skipNextRevisionRef.current = false;
+      return;
+    }
+    void loadTree();
   }, [treeRevision, loadTree]);
 
   const handleLoadDeepFolder = useCallback(
@@ -108,11 +128,15 @@ export function FileExplorerDrawer() {
 
   const handleOpenFile = useCallback(
     async (relPath: string, edit = false) => {
+      fileAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      fileAbortRef.current = ctrl;
       try {
         setOpenEditOnPreview(edit);
-        setPreview(await workspaceApi.getWorkspaceFile(workspacePath, relPath));
+        const loaded = await workspaceApi.getWorkspaceFile(workspacePath, relPath, ctrl.signal);
+        if (!ctrl.signal.aborted) setPreview(loaded);
       } catch (err) {
-        setError(formatErrorMessage(err, "Failed to read file"));
+        if (!ctrl.signal.aborted) setError(formatErrorMessage(err, "Failed to read file"));
       }
     },
     [workspacePath],
@@ -190,17 +214,25 @@ export function FileExplorerDrawer() {
     [workspacePath],
   );
 
-  const isFiltering = filterQuery.trim().length > 0;
-  const treeItems = buildWorkspaceTreeItems(filterTree(nodes, filterQuery), {
-    isFiltering,
-    expandedDirs,
-    onLoadDeepFolder: (node) => void handleLoadDeepFolder(node),
-    onOpenFile: (relPath) => void handleOpenFile(relPath, false),
-    onDownloadFile: (relPath) => void handleDownloadFile(relPath),
-    onRequestCreate: setCreateTarget,
-    onRequestMove: setMoveTarget,
-    onRequestDelete: setDeleteTarget,
-  });
+  const isFiltering = deferredFilterQuery.trim().length > 0;
+  const filteredNodes = useMemo(
+    () => filterTree(nodes, deferredFilterQuery),
+    [nodes, deferredFilterQuery],
+  );
+  const treeItems = useMemo(
+    () =>
+      buildWorkspaceTreeItems(filteredNodes, {
+        isFiltering,
+        expandedDirs,
+        onLoadDeepFolder: (node) => void handleLoadDeepFolder(node),
+        onOpenFile: (relPath) => void handleOpenFile(relPath, false),
+        onDownloadFile: (relPath) => void handleDownloadFile(relPath),
+        onRequestCreate: setCreateTarget,
+        onRequestMove: setMoveTarget,
+        onRequestDelete: setDeleteTarget,
+      }),
+    [filteredNodes, isFiltering, expandedDirs, handleLoadDeepFolder, handleOpenFile, handleDownloadFile],
+  );
 
   return (
     <>
@@ -219,11 +251,17 @@ export function FileExplorerDrawer() {
         />
       ) : (
         <VStack gap={3} padding={3}>
-          <HStack hAlign="between" vAlign="center" gap={2}>
+          <HStack hAlign="between" vAlign="center" gap={1.5} width="100%">
             <StackItem size="fill">
-              <Text type="label" weight="semibold" maxLines={1}>
-                {workspaceInfo?.name ? `${workspaceInfo.name} Files` : "Workspace Files"}
-              </Text>
+              <TextInput
+                label="Filter files"
+                isLabelHidden
+                width="100%"
+                hasClear
+                value={filterQuery}
+                onChange={setFilterQuery}
+                placeholder="Filter files..."
+              />
             </StackItem>
             <StackItem size="static">
               <HStack gap={1} vAlign="center">
@@ -256,19 +294,10 @@ export function FileExplorerDrawer() {
               </HStack>
             </StackItem>
           </HStack>
-          <TextInput
-            label="Filter files"
-            isLabelHidden
-            width="100%"
-            hasClear
-            value={filterQuery}
-            onChange={setFilterQuery}
-            placeholder="Filter files..."
-          />
           {error && <Banner status="error" title={error} />}
           {treeItems.length > 0 ? (
             <TreeList
-              key={isFiltering ? `filter:${filterQuery}` : `root:${workspacePath}:${treeEpoch}`}
+              key={`${isFiltering ? "filter" : "root"}:${workspacePath}:${treeEpoch}`}
               density="compact"
               variant="lineGuides"
               items={treeItems}
@@ -299,4 +328,4 @@ export function FileExplorerDrawer() {
       />
     </>
   );
-}
+});

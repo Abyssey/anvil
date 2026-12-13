@@ -2,6 +2,61 @@
   "name": "workbench",
   "like": "neutral",
   "mode": "both",
-  "settings": [],
-  "lifted": []
+  "settings": [
+    {
+      "thing": "neutral",
+      "value": "#64748b",
+      "source": "dial"
+    },
+    {
+      "thing": "vibrancy",
+      "value": "45",
+      "source": "dial"
+    },
+    {
+      "thing": "surfaces",
+      "value": "outlined",
+      "source": "dial"
+    },
+    {
+      "thing": "corners",
+      "value": "small",
+      "source": "dial"
+    },
+    {
+      "thing": "headings",
+      "value": "semibold",
+      "source": "dial",
+      "axis": "weight"
+    },
+    {
+      "thing": "headings",
+      "value": "tight",
+      "source": "dial",
+      "axis": "tracking"
+    },
+    {
+      "thing": "accent",
+      "value": "#4f46e5",
+      "source": "dial"
+    },
+    {
+      "thing": "type",
+      "value": "standard",
+      "source": "dial"
+    },
+    {
+      "thing": "font",
+      "value": "mona-sans",
+      "source": "dial"
+    },
+    {
+      "thing": "font",
+      "value": "geist-mono",
+      "source": "dial",
+      "on": "code"
+    }
+  ],
+  "lifted": [],
+  "palette": "4678f9fb2459b7681949dc919231dbe723540f7186d466f54edb0fefda8e8217"
 }

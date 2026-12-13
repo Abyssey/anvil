@@ -26,10 +26,16 @@ class ArtifactWorkflowState(AgentState[Any]):
     plan_approved: NotRequired[bool]
 
 
-def _approve_shell(cat: rc.RunCatalog, cmd: str, reason: str, summary: str) -> bool:
-    p = {"kind": "shell_approval", "command": cmd, "workspace": str(cat.workspace_path)}
+def _request_approval(
+    cat: rc.RunCatalog, *, kind: str, command: str, reason: str, summary: str
+) -> bool:
+    p = {"kind": kind, "command": command, "workspace": str(cat.workspace_path)}
     dec = interrupt({**p, "reason": reason, "summary": summary})
-    return isinstance(dec, Mapping) and dec.get("decision") == "approve"
+    choice = str(dec.get("decision") or "").strip().lower() if isinstance(dec, Mapping) else ""
+    if choice == "approve_session":
+        cat.session_auto_approved[0] = True
+        return True
+    return choice == "approve"
 
 
 def _last_ai_text(state: Mapping[str, Any], alw: CjkAllowance | None) -> str:
@@ -85,18 +91,19 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
         if (cat := rc.RunContext.current_or_none()) is None:
             return await handler(request)
         tname, args = str(request.tool_call.get("name") or ""), request.tool_call.get("args") or {}
+        eff_mode = cat.effective_mode
         approved = bool(request.state.get("plan_approved"))
-        if cat.mode == "ask" and tname in rc.ASK_BLOCKED_TOOLS:
+        if eff_mode == "ask" and tname in rc.ASK_BLOCKED_TOOLS:
             return rc.tool_err(
                 request,
                 f"Tool '{tname}' is disabled in Ask mode (strictly read-only). "
-                "Switch to Plan or Auto mode to create or modify files.",
+                "Switch to Approve or Auto mode to create or modify files.",
             )
         if tname == "task":
             sub_t = str(args.get("subagent_type") or "").strip()
             allowed_subs = (
                 {"explorer", "reviewer"}
-                if cat.mode == "auto" or (cat.mode == "plan" and approved)
+                if eff_mode in {"approve", "auto"} or (eff_mode == "plan" and approved)
                 else {"explorer"}
             )
             if sub_t not in allowed_subs:
@@ -105,7 +112,7 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                     request, f"Subagent '{sub_t}' is unavailable in this mode (allowed: {opts})."
                 )
         if tname == "write_todos":
-            if cat.mode == "plan" and not approved:
+            if eff_mode == "plan" and not approved:
                 return rc.tool_err(
                     request,
                     "Plan approval required before tracking todos. "
@@ -132,7 +139,7 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                     "/artifacts/. Save user/project files inside the workspace root '/' "
                     f"(Active Workspace Path: {cat.workspace_path}) instead.",
                 )
-            if cat.mode == "plan" and not approved and (
+            if eff_mode == "plan" and not approved and (
                 tname == "delete" or norm != "/artifacts/implementation_plan.md"
             ):
                 lbl = "updating project memory" if is_mem else "editing workspace files"
@@ -140,25 +147,59 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                 return rc.tool_err(request, f"Plan approval required before {lbl}. {hint}")
             if not is_art and not is_mem and cat.shell_guard.is_verifier_rule_path(norm):
                 reason = "Modifying verification or governance files requires user approval."
-                if not _approve_shell(cat, f"{tname} {norm}", reason, f"Approve modifying: {norm}"):
+                if not _request_approval(
+                    cat,
+                    kind="shell_approval",
+                    command=f"{tname} {norm}",
+                    reason=reason,
+                    summary=f"Approve modifying: {norm}",
+                ):
                     return rc.tool_err(request, f"Modification of governance file denied: {norm}")
-            if cat.checkpoint_capture is not None and cat.mode in {"plan", "auto"} and raw_fp:
+            elif (
+                eff_mode == "approve"
+                and not is_art
+                and not _request_approval(
+                    cat,
+                    kind="file_approval",
+                    command=f"{tname} {norm}",
+                    reason="File modifications require approval in Ask before edits mode.",
+                    summary=f"Approve file edit: {norm}",
+                )
+            ):
+                return rc.tool_err(request, f"File modification denied by user: {norm}")
+            eff_after_approval = cat.effective_mode
+            if (
+                cat.checkpoint_capture is not None
+                and eff_after_approval in {"approve", "plan", "auto"}
+                and raw_fp
+            ):
                 await cat.checkpoint_capture.snapshot_before_write(raw_fp)
             if is_art and norm == "/artifacts/implementation_plan.md" and tname != "delete":
                 prev_plan_snapshot = await asyncio.to_thread(_read_plan_text, cat)
         elif tname == "execute":
             cmd = str(args.get("command") or "")
-            if cat.mode == "plan" and not approved:
+            if eff_mode == "plan" and not approved:
                 return rc.tool_err(
                     request, "Plan approval required before executing shell commands."
                 )
-            verdict = cat.shell_guard.evaluate(cmd, cat.mode, plan_approved=approved)
+            verdict = cat.shell_guard.evaluate(cmd, eff_mode, plan_approved=approved)
             if verdict.action == ShellAction.BLOCK:
                 return rc.tool_err(request, f"Command blocked: {verdict.reason}")
-            if verdict.action == ShellAction.REQUIRE_APPROVAL and not _approve_shell(
-                cat, cmd, verdict.reason, f"Approve shell command: {cmd}"
+            if verdict.action == ShellAction.REQUIRE_APPROVAL and not _request_approval(
+                cat,
+                kind="shell_approval",
+                command=cmd,
+                reason=verdict.reason,
+                summary=f"Approve shell command: {cmd}",
             ):
                 return rc.tool_err(request, f"Shell command denied by user: {cmd}")
+            eff_after_approval = cat.effective_mode
+            if (
+                cat.checkpoint_capture is not None
+                and eff_after_approval in {"approve", "plan", "auto"}
+                and not cat.shell_guard.is_read_only_command(cmd)
+            ):
+                await cat.checkpoint_capture.capture_baseline()
         res = await handler(request)
         if prev_plan_snapshot is not None:
             new_plan_text = await asyncio.to_thread(_read_plan_text, cat)
@@ -167,7 +208,7 @@ class ArtifactWorkflowMiddleware(AgentMiddleware[ArtifactWorkflowState, Any, Any
                     self._store.archive_plan_snapshot, cat.session_id, prev_plan_snapshot
                 )
         if tname in rc.ALL_MUTATING_TOOLS and cat.git_tracker is not None:
-            await cat.git_tracker.refresh()
+            cat.git_tracker.mark_dirty()
         return res
 
     @hook_config(can_jump_to=["model"])

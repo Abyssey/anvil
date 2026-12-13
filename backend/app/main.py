@@ -145,7 +145,7 @@ def create_app(
                 yield
             finally:
                 await db.close()
-                await factory.aclose()
+                await harness.aclose()
                 logger.info("app.shutdown", extra={"event": "app.shutdown"})
 
     app = FastAPI(title=f"{APP_NAME} Coding Agent", version=APP_VERSION, lifespan=lifespan)

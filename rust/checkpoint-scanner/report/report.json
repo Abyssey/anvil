@@ -1,0 +1,35 @@
+{
+  "schema": "rust-anything/report@1",
+  "at": "2026-12-11T08:51:16Z",
+  "port": "714d9885384348c8",
+  "crate_name": "checkpoint-scanner",
+  "unit": "backend/app/domains/agent/sandbox/checkpoint_scanner.py",
+  "language": "Python",
+  "language_id": "python",
+  "functions": [
+    "scan_workspace_entries"
+  ],
+  "cases": 92,
+  "matched": 92,
+  "accepted": 0,
+  "comparison": "comparison: exact",
+  "notes": [
+    "error messages not compared: 78 recorded errors checked by class only (`record --messages` compares the text too)"
+  ],
+  "speedup": 2.8807689927790614,
+  "bench": [
+    {
+      "fn": "scan_workspace_entries",
+      "cases": 92,
+      "original_ns": 216018.16106807598,
+      "rust_ns": 74986.2837351927,
+      "speedup": 2.8807689927790614
+    }
+  ],
+  "fallback_cases": 0,
+  "enabled": true,
+  "end_state": "bindings",
+  "machine": "Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz, 6 cores, Linux",
+  "markdown": "/home/abyss/projects/coding_agent/rust/checkpoint-scanner/report/REPORT.md",
+  "svg": "/home/abyss/projects/coding_agent/rust/checkpoint-scanner/report/card.svg"
+}

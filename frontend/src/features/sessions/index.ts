@@ -2,7 +2,12 @@ import { lazy } from "react";
 
 export { sessionsApi } from "./api";
 export { exportSessionAsMarkdown, formatSessionMarkdown } from "./exportMarkdown";
-export { Composer, type ComposerProps } from "./components/Composer";
+export { extractMentionedPaths } from "./mentionParser";
+export {
+  Composer,
+  type ComposerProps,
+  type SendMessageExtras,
+} from "./components/Composer";
 export { MessageStream, type MessageStreamProps } from "./components/MessageStream";
 export {
   SessionApprovalBanners,
@@ -17,6 +22,10 @@ export const LazyWorktreeMergeDialog = lazy(() =>
 );
 export type { WorktreeMergeDialogProps } from "./components/WorktreeMergeDialog";
 export { useSessionsStore } from "./store";
+export { resolveSessionRunMode } from "./storeHelpers";
+export { useBtwStore } from "./btwStore";
+export { LiveTodoBar } from "./components/LiveTodoBar";
+export { extractLatestTodos, type LiveTodoItem, type LiveTodoStatus, type LiveTodoSummary } from "./liveTodos";
 export {
   formatOptimisticQaSummary,
   makeLocalUserMessage,
@@ -26,20 +35,28 @@ export {
   parseLeadingSkillMentions,
 } from "./streamReducer";
 export type {
+  BtwState,
   ChatMessage,
   CompactionMetadata,
   CompactSessionResponse,
+  ForkSessionResponse,
+  MentionCandidate,
+  MessageAttachment,
   MessagePageResponse,
   ModelStepMetric,
+  PendingAttachment,
   PendingInterrupt,
   PendingWorktreeDelete,
+  PermissionMode,
   QuestionAnswer,
   QuestionOption,
   QueuedPrompt,
   ResumeDecision,
   RevertSessionResponse,
+  ReviewSessionResponse,
   RunMode,
   Session,
+  SessionAttentionKind,
   SessionDetail,
   SessionNotice,
   SessionStatus,

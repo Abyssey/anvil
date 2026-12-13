@@ -33,7 +33,7 @@ const ROLE_META: Record<
 
 function renderStatusBadge(item: SubagentRunItem) {
   if (item.status === "running") return null;
-  if (item.status === "error") return <Badge label="Failed" variant="error" />;
+  if (item.status === "error") return <Badge label="Failed" variant="red" />;
   if (item.role === "reviewer" && item.findingCounts) {
     if (item.findingCounts.important > 0) {
       return <Badge label={`${item.findingCounts.important} Important`} variant="orange" />;
@@ -68,8 +68,8 @@ export function SubagentGroupView({
           )}
           <Text type="supporting" color="secondary" hasTabularNumbers>
             {group.runningCount > 0
-              ? `병렬 서브에이전트 ${group.items.length}개 실행 중 (${group.runningCount}개 활성)`
-              : `병렬 서브에이전트 ${group.items.length}개 완료`}
+              ? `Running ${group.items.length} subagents (${group.runningCount} active)`
+              : `Completed ${group.items.length} subagents`}
           </Text>
         </HStack>
       )}
@@ -126,7 +126,7 @@ export function SubagentGroupView({
                       {hasNested && (
                         <VStack gap={0.5} width="100%">
                           <Text type="supporting" color="secondary" hasTabularNumbers>
-                            {`내부 도구 호출 (${item.nestedCalls.length})`}
+                            {`Tool calls (${item.nestedCalls.length})`}
                           </Text>
                           <VStack gap={0} width="100%">
                             {item.nestedCalls.map((tc, idx) => (
@@ -142,7 +142,7 @@ export function SubagentGroupView({
                         <VStack gap={0.5} width="100%">
                           {!/^\s*#{1,6}\s+\S/.test(item.output) && (
                             <Text type="supporting" color="secondary">
-                              {item.role === "reviewer" ? "독립 코드 리뷰 결과" : "서브에이전트 리포트"}
+                              {item.role === "reviewer" ? "Independent code review" : "Subagent report"}
                             </Text>
                           )}
                           <Markdown

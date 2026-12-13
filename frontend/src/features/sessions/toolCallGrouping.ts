@@ -84,14 +84,17 @@ interface GroupToolCallsOptions {
 
 const ROLE_META: Record<SubagentRole, { fallbackDesc: string; activeMsg: string }> = {
   reviewer: {
-    fallbackDesc: "독립 코드 리뷰 수행",
-    activeMsg: "독립 컨텍스트에서 변경 코드 검토 중...",
+    fallbackDesc: "Independent code review",
+    activeMsg: "Reviewing changes in isolated context...",
   },
   explorer: {
-    fallbackDesc: "코드베이스 탐색 수행",
-    activeMsg: "독립 컨텍스트에서 코드베이스 탐색 중...",
+    fallbackDesc: "Codebase exploration",
+    activeMsg: "Exploring codebase in isolated context...",
   },
-  general: { fallbackDesc: "위임 작업 수행", activeMsg: "독립 컨텍스트에서 작업 수행 중..." },
+  general: {
+    fallbackDesc: "Delegated task",
+    activeMsg: "Running task in isolated context...",
+  },
 };
 
 const stableCallToken = (call: ToolCallRecord, index: number): string =>
@@ -127,17 +130,18 @@ function buildSubagentRunItem(
     typeof taskCall.duration_ms === "number" && Number.isFinite(taskCall.duration_ms) && taskCall.duration_ms >= 0
       ? taskCall.duration_ms
       : null;
+  const callWord = nestedCalls.length === 1 ? "tool call" : "tool calls";
   const activeLabel = nestedCalls.length > 0
-    ? `${formatExplorationLiveStatus(nestedCalls)} · 도구 ${nestedCalls.length}회 호출`
+    ? `${formatExplorationLiveStatus(nestedCalls)} · ${nestedCalls.length} ${callWord}`
     : ROLE_META[role].activeMsg;
 
   const expCalls = nestedCalls.filter((c) => isReadExplorationTool(c.name));
   const toolClause = nestedCalls.length === 0
-    ? "도구 호출 없음"
+    ? "no tool calls"
     : expCalls.length > 0
-      ? `도구 ${nestedCalls.length}회 사용 (${formatExplorationSummary(expCalls)})`
-      : `도구 ${nestedCalls.length}회 사용`;
-  const summaryLabel = `${status === "error" ? "실패" : "완료"} · ${toolClause}${durationMs !== null ? ` · ${formatCompactDuration(durationMs)}` : ""}`;
+      ? `${nestedCalls.length} ${callWord} (${formatExplorationSummary(expCalls)})`
+      : `${nestedCalls.length} ${callWord}`;
+  const summaryLabel = `${status === "error" ? "Failed" : "Completed"} · ${toolClause}${durationMs !== null ? ` · ${formatCompactDuration(durationMs)}` : ""}`;
   const output = taskCall.output ?? "";
 
   return {

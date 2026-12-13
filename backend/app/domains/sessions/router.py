@@ -6,22 +6,26 @@ import contextlib
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from backend.app.domains.sessions import entities as e
 from backend.app.domains.workspace import WorktreeMergePreview
 from backend.app.shared.dependencies import LLMCredentialsDep, SessionServiceDep
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
-_Decision = Annotated[Literal["approve", "revise", "deny", "answer", "skip"], Body(embed=True)]
+_Decision = Annotated[
+    Literal["approve", "approve_session", "revise", "deny", "answer", "skip"],
+    Body(embed=True),
+]
 
 
 class _CreateReq(BaseModel):
     project_id: str | None = None
     workspace_path: str | None = None
-    mode: e.RunMode = e.RunMode.ASK
+    mode: e.RunMode = e.RunMode.APPROVE
     title: str = "New Session"
 
 
@@ -36,6 +40,42 @@ class _MergeWorktreeReq(BaseModel):
     strategy: Literal["squash", "merge"] = "squash"
     commit_message: str = ""
     cleanup: bool = True
+
+
+class _StreamMessageReq(BaseModel):
+    content: str = ""
+    mode: e.RunMode | None = None
+    pinned_skills: list[str] | None = None
+    attachment_ids: list[str] | None = None
+    mentioned_paths: list[str] | None = None
+    review_source_session_id: str | None = None
+
+    @model_validator(mode="after")
+    def _require_content_or_attachment(self) -> _StreamMessageReq:
+        has_atts = bool([a for a in (self.attachment_ids or ()) if a and a.strip()])
+        if not self.content.strip() and not has_atts:
+            raise ValueError("content or attachment_ids is required")
+        return self
+
+
+class _BtwReq(BaseModel):
+    question: str
+    mentioned_paths: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _require_question(self) -> _BtwReq:
+        if not self.question.strip():
+            raise ValueError("question must not be empty")
+        return self
+
+
+class _ForkReq(BaseModel):
+    up_to_message_id: str | None = None
+    title: str | None = None
+
+
+class _ReviewReq(BaseModel):
+    focus: str | None = None
 
 
 @router.get("")
@@ -135,11 +175,24 @@ async def steer_session_run(
 
 async def _val_start(
     session_id: str,
+    body: _StreamMessageReq,
     _c: LLMCredentialsDep,
     svc: SessionServiceDep,
-    mode: Annotated[e.RunMode | None, Body(embed=True)] = None,
-) -> None:
-    await svc.validate_stream_start(session_id, mode=mode)
+) -> _StreamMessageReq:
+    await svc.validate_stream_start(
+        session_id, mode=body.mode, attachment_ids=body.attachment_ids
+    )
+    return body
+
+
+async def _val_btw(
+    session_id: str,
+    body: _BtwReq,
+    _c: LLMCredentialsDep,
+    svc: SessionServiceDep,
+) -> _BtwReq:
+    await svc.get_session(session_id)
+    return body
 
 
 async def _val_resume(session_id: str, decision: _Decision, svc: SessionServiceDep) -> None:
@@ -157,19 +210,88 @@ async def _sse_events(
             yield ServerSentEvent(event=ev.event, data=ev.data)
 
 
+@router.post("/{session_id}/attachments", status_code=status.HTTP_201_CREATED)
+async def upload_session_attachment(
+    session_id: str,
+    svc: SessionServiceDep,
+    file: Annotated[UploadFile, File()],
+) -> e.MessageAttachment:
+    raw = await file.read(9 * 1024 * 1024)
+    return await svc.upload_attachment(session_id, file.filename or "attachment", raw)
+
+
+@router.get("/{session_id}/attachments/{attachment_id}")
+async def get_session_attachment(
+    session_id: str, attachment_id: str, svc: SessionServiceDep
+) -> FileResponse:
+    blob_path, mime_type = await svc.resolve_attachment_file(session_id, attachment_id)
+    return FileResponse(
+        path=blob_path,
+        media_type=mime_type,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
 @router.post("/{session_id}/messages/stream", response_class=EventSourceResponse)
 async def stream_session_message(
-    request: Request, session_id: str, content: Annotated[str, Body(embed=True, min_length=1)],
-    creds: LLMCredentialsDep, svc: SessionServiceDep, _v: Annotated[None, Depends(_val_start)],
-    mode: Annotated[e.RunMode | None, Body(embed=True)] = None,
-    pinned_skills: Annotated[list[str] | None, Body(embed=True)] = None,
+    request: Request,
+    session_id: str,
+    req: Annotated[_StreamMessageReq, Depends(_val_start)],
+    creds: LLMCredentialsDep,
+    svc: SessionServiceDep,
 ) -> AsyncIterable[ServerSentEvent]:
     gen = svc.stream_message(
-        session_id=session_id, content=content, mode=mode,
-        creds=creds, pinned_skills=pinned_skills,
+        session_id=session_id,
+        content=req.content,
+        mode=req.mode,
+        creds=creds,
+        pinned_skills=req.pinned_skills,
+        attachment_ids=req.attachment_ids,
+        mentioned_paths=req.mentioned_paths,
+        review_source_session_id=req.review_source_session_id,
     )
     async for ev in _sse_events(request, gen):
         yield ev
+
+
+@router.post("/{session_id}/btw/stream", response_class=EventSourceResponse)
+async def stream_session_btw(
+    request: Request,
+    session_id: str,
+    req: Annotated[_BtwReq, Depends(_val_btw)],
+    creds: LLMCredentialsDep,
+    svc: SessionServiceDep,
+) -> AsyncIterable[ServerSentEvent]:
+    gen = svc.stream_btw(
+        session_id=session_id,
+        question=req.question,
+        creds=creds,
+        mentioned_paths=req.mentioned_paths,
+    )
+    async for ev in _sse_events(request, gen):
+        yield ev
+
+
+@router.post("/{session_id}/fork", status_code=status.HTTP_201_CREATED)
+async def fork_session(
+    session_id: str,
+    svc: SessionServiceDep,
+    body: _ForkReq | None = None,
+) -> e.ForkSessionResult:
+    req = body or _ForkReq()
+    return await svc.fork_session(
+        session_id, up_to_message_id=req.up_to_message_id, title=req.title
+    )
+
+
+@router.post("/{session_id}/review", status_code=status.HTTP_201_CREATED)
+async def create_review_session(
+    session_id: str,
+    svc: SessionServiceDep,
+    body: _ReviewReq | None = None,
+) -> e.ReviewSessionResult:
+    req = body or _ReviewReq()
+    return await svc.create_review_session(session_id, focus=req.focus)
 
 
 @router.post("/{session_id}/resume", response_class=EventSourceResponse)

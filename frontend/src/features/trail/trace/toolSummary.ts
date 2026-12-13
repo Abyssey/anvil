@@ -76,8 +76,8 @@ export function summarizeToolTarget(tc: ToolCallRecord, workspacePath: string): 
     const sub = str("subagent_type") || "subagent";
     return str("description") ? `${sub}: ${scrubTraceText(str("description").slice(0, 56))}` : sub;
   }
-  if (tc.name === "write_todos") return `할 일 ${Array.isArray(a.todos) ? a.todos.length : 0}건`;
-  if (tc.name === "ask_user") return `질문 ${Array.isArray(a.questions) ? a.questions.length : 1}개`;
+  if (tc.name === "write_todos") return `${Array.isArray(a.todos) ? a.todos.length : 0} todos`;
+  if (tc.name === "ask_user") return `${Array.isArray(a.questions) ? a.questions.length : 1} questions`;
   return tc.name;
 }
 
@@ -105,52 +105,52 @@ export function extractToolInputItems(
   const normFp = rawFp ? normalizeWorkspaceRelPath(rawFp, workspacePath) || rawFp : "";
 
   if (tc.name === "read_file" && normFp) {
-    items.push({ label: "대상 파일", value: normFp, code: true });
+    items.push({ label: "File", value: normFp, code: true });
     const off = num("offset"),
       lim = num("limit");
     if (off !== null || lim !== null) {
-      items.push({ label: "읽기 범위", value: `offset ${off ?? 0}, limit ${lim ?? 2000}` });
+      items.push({ label: "Range", value: `offset ${off ?? 0}, limit ${lim ?? 2000}` });
     }
   } else if (tc.name === "edit_file" && normFp) {
-    items.push({ label: "수정 파일", value: normFp, code: true });
-    if (a.replace_all === true) items.push({ label: "치환 범위", value: "전체 일치 치환 (replace_all)" });
+    items.push({ label: "File", value: normFp, code: true });
+    if (a.replace_all === true) items.push({ label: "Mode", value: "Replace all occurrences" });
   } else if (tc.name === "write_file" && normFp) {
-    items.push({ label: "작성 파일", value: normFp, code: true });
+    items.push({ label: "File", value: normFp, code: true });
     const c = str("content");
     if (c) {
       items.push({
-        label: "작성 분량",
-        value: `${c.split("\n").length}줄 (${c.length.toLocaleString()}자)`,
+        label: "Size",
+        value: `${c.split("\n").length} lines (${c.length.toLocaleString()} chars)`,
       });
     }
   } else if (tc.name === "delete" && normFp) {
-    items.push({ label: "삭제 대상", value: normFp, code: true });
+    items.push({ label: "Delete path", value: normFp, code: true });
   } else if (tc.name === "grep") {
-    if (str("pattern")) items.push({ label: "검색어", value: str("pattern"), code: true });
+    if (str("pattern")) items.push({ label: "Pattern", value: str("pattern"), code: true });
     const dp = str("path");
     items.push({
-      label: "탐색 경로",
+      label: "Path",
       value: dp ? normalizeWorkspaceRelPath(dp, workspacePath) || dp : "/",
       code: true,
     });
-    if (str("glob")) items.push({ label: "파일 필터", value: str("glob"), code: true });
+    if (str("glob")) items.push({ label: "Glob", value: str("glob"), code: true });
   } else if (tc.name === "ls" || tc.name === "glob") {
-    if (str("pattern")) items.push({ label: "패턴", value: str("pattern"), code: true });
+    if (str("pattern")) items.push({ label: "Pattern", value: str("pattern"), code: true });
     const dp = str("path");
     items.push({
-      label: "탐색 경로",
+      label: "Path",
       value: dp ? normalizeWorkspaceRelPath(dp, workspacePath) || dp : "/",
       code: true,
     });
   } else if (tc.name === "execute" && str("command")) {
-    items.push({ label: "실행 명령어", value: str("command"), code: true });
+    items.push({ label: "Command", value: str("command"), code: true });
   } else if (tc.name === "task") {
-    if (str("subagent_type")) items.push({ label: "서브에이전트", value: str("subagent_type"), code: true });
-    if (str("description")) items.push({ label: "요약", value: str("description") });
+    if (str("subagent_type")) items.push({ label: "Subagent", value: str("subagent_type"), code: true });
+    if (str("description")) items.push({ label: "Task", value: str("description") });
   } else if (tc.name === "write_todos" && Array.isArray(a.todos)) {
-    items.push({ label: "할 일 항목", value: `${a.todos.length}개 갱신` });
+    items.push({ label: "Todos", value: `${a.todos.length} items updated` });
   } else if (tc.name === "ask_user" && Array.isArray(a.questions)) {
-    items.push({ label: "질문 목록", value: `${a.questions.length}개 질문` });
+    items.push({ label: "Questions", value: `${a.questions.length} questions` });
   }
   return items;
 }
@@ -162,7 +162,7 @@ export function classifyGuardrail(tc: ToolCallRecord): GuardrailIntervention | n
   let reason = "";
   if (output.includes("[Verification Three-Strike Rule]")) {
     kind = "ThreeStrike";
-    reason = "검증 명령 3회 연속 실패로 자동 재시도 중단";
+    reason = "Stopped auto-retry after 3 consecutive check failures";
   } else if (tc.status === "error") {
     const lower = output.toLowerCase();
     if (
@@ -184,7 +184,7 @@ export function classifyGuardrail(tc: ToolCallRecord): GuardrailIntervention | n
     } else {
       kind = "ToolError";
     }
-    reason = scrubTraceText(output.split("\n")[0].slice(0, 140) || `${tc.name} 호출 오류`);
+    reason = scrubTraceText(output.split("\n")[0].slice(0, 140) || `${tc.name} failed`);
   }
   return kind
     ? {

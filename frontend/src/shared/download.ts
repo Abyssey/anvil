@@ -29,11 +29,14 @@ function downloadBlob(blob: Blob, filename: string): void {
   anchor.download = sanitizeFilename(filename) || "download";
   anchor.rel = "noopener";
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => {
-    if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
-  }, 1000);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+    }, 1000);
+  }
 }
 
 export function downloadTextFile(

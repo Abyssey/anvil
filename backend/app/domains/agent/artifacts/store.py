@@ -31,6 +31,7 @@ _PROT_NAMES = frozenset(
 )
 _PROT_PFX = (".github/workflows/", ".claude/hooks/", ".git/")
 _VER_RE = re.compile(r"^v([1-9][0-9]*)\.md$")
+_MAX_PLAN_VERSIONS = 20
 
 
 def _is_protected(rel_posix: str) -> bool:
@@ -99,6 +100,9 @@ class ArtifactStore:
             return None
         next_ver = (existing[-1][0] + 1) if existing else 1
         fs.atomic_write(vdir / f"v{next_ver}.md", previous_content)
+        excess = (len(existing) + 1) - _MAX_PLAN_VERSIONS
+        for _, old_path in existing[: max(0, excess)]:
+            old_path.unlink(missing_ok=True)
         return next_ver
 
     def archive_plan_version(self, session_id: str) -> int | None:
@@ -193,6 +197,20 @@ class ArtifactStore:
     def delete_session_artifacts(self, session_id: str) -> None:
         if (target := self._sdir(session_id, create=False)).is_dir():
             shutil.rmtree(target, ignore_errors=True)
+
+    def prune_orphaned_sessions(
+        self, valid_session_ids: set[str], *, active_session_ids: set[str] | None = None
+    ) -> int:
+        if not self._root.is_dir():
+            return 0
+        protected = valid_session_ids | (active_session_ids or set())
+        removed = 0
+        for entry in list(self._root.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or entry.name in protected:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+        return removed
 
     def save_to_workspace(
         self, session_id: str, kind: e.ArtifactKind, *, workspace_path: str, relative_path: str

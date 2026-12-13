@@ -33,7 +33,7 @@ export function ContextUsageMeter({
         </Text>
         <Badge
           label={usage.source === "exact" ? "Measured" : "Estimated"}
-          variant={usage.source === "exact" ? "info" : "neutral"}
+          variant={usage.source === "exact" ? "blue" : "neutral"}
         />
       </HStack>
       <ProgressBar
@@ -83,7 +83,7 @@ export function ContextUsageMeter({
         size="sm"
         variant="ghost"
         icon={<StatusDot variant={dotVariant} label={`Context usage ${usage.percent}%`} />}
-        tooltip={`컨텍스트 사용량: ${formatCompactTokenCount(usage.usedTokens)} / ${formatCompactTokenCount(usage.limitTokens)} tokens (${usage.percent}%)`}
+        tooltip={`Context usage: ${formatCompactTokenCount(usage.usedTokens)} / ${formatCompactTokenCount(usage.limitTokens)} tokens (${usage.percent}%)`}
       />
     </Popover>
   );

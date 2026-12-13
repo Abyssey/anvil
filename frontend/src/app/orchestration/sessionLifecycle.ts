@@ -6,6 +6,7 @@ import { artifactsApi, useArtifactsStore } from "@/features/agent";
 import { type Project, projectsApi, useProjectsStore } from "@/features/workspace";
 import {
   mergeMessagePage,
+  resolveSessionRunMode,
   type RunMode,
   type Session,
   sessionsApi,
@@ -19,7 +20,8 @@ import { useSkillsStore } from "@/features/skills";
 import { useTrailStore } from "@/features/trail";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
 import { useWorkbenchUiStore } from "@/app/workbenchUiStore";
-import { abortSessionStream } from "./streamCoordinator";
+import { dismissBtwQuestion } from "./btwCoordinator";
+import { abortSessionStream, flushSessionDeltas } from "./streamCoordinator";
 
 let loadSeq = 0;
 let loadingOlder = false;
@@ -57,6 +59,7 @@ export async function loadSessionDetail(sessionId: string, knownProjects?: Proje
     artifactsApi.listArtifacts(sessionId),
   ]);
   if (seq !== loadSeq) return;
+  flushSessionDeltas(sessionId);
 
   const sess = useSessionsStore.getState();
   const activeRun = sess.streamingBySession[sessionId];
@@ -71,7 +74,7 @@ export async function loadSessionDetail(sessionId: string, knownProjects?: Proje
   );
   sess.setMessages([...detail.messages, ...pendingLocals]);
   sess.setHasMoreMessages(Boolean(detail.has_more_messages));
-  sess.setMode(effectiveSession.mode);
+  sess.setMode(resolveSessionRunMode(effectiveSession.mode, "approve"));
 
   useWorkspaceStore.getState().setWorkspace(detail.session.workspace_path, useWorkspaceStore.getState().workspaceInfo);
   useWorkspaceStore.getState().setWorkspaceError(null);
@@ -222,6 +225,7 @@ export async function removeSession(
   useWorkbenchUiStore.getState().setPendingWorktreeDelete(null);
   if (isRemovingActive) resetActiveSessionView();
   useSessionsStore.getState().evictSession(sessionId);
+  dismissBtwQuestion(sessionId);
   useTrailStore.getState().evictSession(sessionId);
   const remaining = useSessionsStore.getState().sessions.filter((s) => s.id !== sessionId);
   useSessionsStore.getState().setSessions(remaining);
@@ -351,7 +355,7 @@ export async function compactSession(focus?: string): Promise<void> {
   const session = sess.activeSession;
   if (!session || sess.isStreaming || sess.isCompacting) return;
   if (session.pending_interrupt) {
-    sess.setStreamError("승인 또는 질문 응답을 먼저 완료한 뒤 /compact를 실행해주세요.");
+    sess.setStreamError("Resolve the pending approval or question before running /compact.");
     return;
   }
   const settings = useAgentStore.getState().settings;

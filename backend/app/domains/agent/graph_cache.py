@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
@@ -14,10 +16,11 @@ import aiosqlite
 from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemPermission
 from langchain.agents.middleware import TodoListMiddleware
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from backend.app.domains.agent import run_context as rc
 from backend.app.domains.agent.artifacts.store import ArtifactStore
 from backend.app.domains.agent.ask_user_tool import build_ask_user_tool
 from backend.app.domains.agent.middleware import (
@@ -58,6 +61,7 @@ async def open_checkpointer(
     mode = normalize_sqlite_journal_mode(journal_mode)
     async with aiosqlite.connect(sqlite_path, timeout=max(5.0, busy_timeout_ms / 1000.0)) as conn:
         await conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms};")
+        await conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         saver = AsyncSqliteSaver(conn)
         if lock is not None:
             saver.lock = lock
@@ -76,8 +80,54 @@ async def open_checkpointer(
         yield saver
 
 
+def _tool_schema_json(tool: BaseTool) -> str:
+    schema = getattr(tool, "args_schema", None)
+    if schema is None:
+        return ""
+    if isinstance(schema, dict):
+        return json.dumps(schema, sort_keys=True, default=str)
+    if hasattr(schema, "model_json_schema"):
+        return json.dumps(schema.model_json_schema(), sort_keys=True, default=str)
+    return repr(schema)
+
+
+def _tools_signature(extra_tools: Sequence[BaseTool]) -> str:
+    if not extra_tools:
+        return ""
+    h = hashlib.sha256()
+    for tool in sorted(extra_tools, key=lambda t: t.name):
+        h.update(tool.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update((tool.description or "").encode("utf-8"))
+        h.update(b"\0")
+        h.update(_tool_schema_json(tool).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+def _build_mcp_proxy_tool(tool: BaseTool) -> BaseTool:
+    """Wrap an ephemeral MCP tool so cached graphs dispatch through the active RunCatalog."""
+    qualified_name = tool.name
+
+    async def _invoke_active(**kwargs: Any) -> Any:
+        cat = rc.RunContext.current()
+        live = cat.mcp_tool_map.get(qualified_name)
+        if live is None:
+            raise RuntimeError(f"MCP tool '{qualified_name}' is not active in the current run.")
+        return await live.ainvoke(kwargs)
+
+    return StructuredTool(
+        name=qualified_name,
+        description=tool.description or "",
+        args_schema=tool.args_schema,
+        metadata=dict(tool.metadata) if isinstance(tool.metadata, dict) else None,
+        response_format=getattr(tool, "response_format", "content"),
+        coroutine=_invoke_active,
+    )
+
+
 class AgentGraphCache:
-    """Compile and LRU-cache DeepAgents graphs keyed by credential fingerprint and mode."""
+    """Compile and LRU-cache DeepAgents graphs keyed by credential fingerprint, mode, and tools."""
 
     def __init__(
         self,
@@ -97,7 +147,7 @@ class AgentGraphCache:
         self._global_skills_dir = global_skills_dir
         self._subdir_mw = subdir_middleware
         self._max_cached_graphs = max_cached_graphs
-        self._graphs: OrderedDict[tuple[str, str], Any] = OrderedDict()
+        self._graphs: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
 
     def get_or_build(
         self,
@@ -106,8 +156,9 @@ class AgentGraphCache:
         *,
         extra_tools: Sequence[BaseTool] = (),
     ) -> Any:
-        cache_key = (creds.cache_fingerprint(), mode)
-        if not extra_tools and (graph := self._graphs.get(cache_key)) is not None:
+        tools_sig = _tools_signature(extra_tools)
+        cache_key = (creds.cache_fingerprint(), mode, tools_sig)
+        if (graph := self._graphs.get(cache_key)) is not None:
             self._graphs.move_to_end(cache_key)
             return graph
         model, is_ask = self._model_factory.build(creds), mode == "ask"
@@ -130,9 +181,10 @@ class AgentGraphCache:
             explorer_max_calls=self._config.explorer_max_steps,
             reviewer_max_calls=self._config.reviewer_max_steps,
         )
+        bound_extra_tools = [_build_mcp_proxy_tool(t) for t in extra_tools]
         graph = create_deep_agent(
             model=model,
-            tools=[build_ask_user_tool(), *extra_tools],
+            tools=[build_ask_user_tool(), *bound_extra_tools],
             backend=backend,
             permissions=_ASK_PERMS if is_ask else None,
             skills=["/skills/"],
@@ -155,10 +207,9 @@ class AgentGraphCache:
                 *(() if not extra_tools else (mcp_approval.McpApprovalMiddleware(),)),
             ],
         )
-        if not extra_tools:
-            self._graphs[cache_key] = graph
-            while len(self._graphs) > self._max_cached_graphs:
-                self._graphs.popitem(last=False)
+        self._graphs[cache_key] = graph
+        while len(self._graphs) > self._max_cached_graphs:
+            self._graphs.popitem(last=False)
         info = {"event": "agent.graph_built", "model": creds.model, "base_url": creds.base_url}
         logger.info(
             "agent.graph_built",

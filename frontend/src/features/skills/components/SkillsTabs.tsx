@@ -21,8 +21,8 @@ import { renderCompactIcon } from "@/shared/ui";
 import type { CatalogTab, InstalledSkill, RemoteSkillSummary, SkillCatalogPage, SkillScope } from "../types";
 
 const SCOPE_VARIANTS: Record<SkillScope, BadgeVariant> = {
-  workspace: "success",
-  global: "info",
+  workspace: "green",
+  global: "blue",
   bundled: "neutral",
 };
 const fmtInstalls = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));

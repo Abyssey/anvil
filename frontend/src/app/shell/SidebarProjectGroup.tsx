@@ -12,6 +12,7 @@ import {
   type StatusDotVariant,
 } from "@astryxdesign/core";
 import {
+  ArrowDownTrayIcon,
   BookmarkIcon,
   BookmarkSlashIcon,
   FolderIcon,
@@ -53,6 +54,7 @@ export interface SidebarProjectGroupProps {
   onRequestDeleteProject: (project: Project) => void;
   onRequestRenameSession: (session: Session) => void;
   onTogglePinSession: (session: Session) => void;
+  onExportSession?: (session: Session) => void;
   onRequestDeleteSession: (session: Session) => void;
 }
 
@@ -72,6 +74,7 @@ export function SidebarProjectGroup({
   onRequestDeleteProject,
   onRequestRenameSession,
   onTogglePinSession,
+  onExportSession,
   onRequestDeleteSession,
 }: SidebarProjectGroupProps) {
   const projectMenuItems: ContextMenuOption[] = [
@@ -169,6 +172,15 @@ export function SidebarProjectGroup({
                 icon: renderCompactIcon(session.is_pinned ? BookmarkSlashIcon : BookmarkIcon),
                 onClick: () => onTogglePinSession(session),
               },
+              ...(onExportSession
+                ? [
+                    {
+                      label: "Export Markdown (.md)",
+                      icon: renderCompactIcon(ArrowDownTrayIcon),
+                      onClick: () => onExportSession(session),
+                    },
+                  ]
+                : []),
               { type: "divider" },
               {
                 label: "Delete",

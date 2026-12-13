@@ -39,7 +39,7 @@ export function SlashCommandMenu({ items, activeIndex, onSelect }: SlashCommandM
           endContent={
             <Badge
               label={item.kind === "command" ? "Command" : "Skill"}
-              variant={item.kind === "command" ? "neutral" : "info"}
+              variant={item.kind === "command" ? "neutral" : "blue"}
             />
           }
           onClick={() => onSelect(item)}

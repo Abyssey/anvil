@@ -111,7 +111,7 @@ describe("groupToolCalls", () => {
     if (blocks[0].kind === "exploration_group") {
       expect(blocks[0].calls).toHaveLength(3);
       expect(blocks[0].status).toBe("completed");
-      expect(blocks[0].summaryLabel).toBe("폴더 1개 탐색 · 파일 1개 읽음 · 검색 1회");
+      expect(blocks[0].summaryLabel).toBe("Listed 1 dir · Read 1 file · 1 search");
       expect(blocks[0].errorCount).toBe(0);
     }
   });
@@ -146,7 +146,7 @@ describe("groupToolCalls", () => {
         "tc-1", "tc-2", "tc-3", "tc-4", "tc-5", "tc-6", "tc-7", "tc-8",
       ]);
       expect(blocks[0].summaryLabel).toBe(
-        "폴더 1개 탐색 · 파일 2개 읽음 · 검색 1회 · 파일 2개 수정 · 명령 1회 실행 · 할 일 1회 갱신",
+        "Listed 1 dir · Read 2 files · 1 search · Edited 2 files · Ran 1 cmd · Updated todos 1x",
       );
       expect(blocks[0].errorCount).toBe(1);
     }
@@ -180,7 +180,7 @@ describe("groupToolCalls", () => {
       expect(blocks[0].status).toBe("completed");
       expect(blocks[1].calls.map((c) => c.id)).toEqual(["tc-3"]);
       expect(blocks[1].status).toBe("running");
-      expect(blocks[1].activeLabel).toBe("App.tsx 읽는 중...");
+      expect(blocks[1].activeLabel).toBe("Reading App.tsx...");
     }
   });
 
@@ -284,33 +284,33 @@ describe("formatExplorationLiveStatus & formatExplorationSummary", () => {
         makeTool("tc-1", "ls", { path: "/backend" }, "success"),
         makeTool("tc-2", "read_file", { file_path: "/backend/app/app.py" }, "running"),
       ]),
-    ).toBe("app.py 읽는 중...");
+    ).toBe("Reading app.py...");
 
     expect(
       formatExplorationLiveStatus([
         makeTool("tc-1", "grep", { pattern: "DeepAgentHarness", path: "/backend" }, "running"),
       ]),
-    ).toBe('"DeepAgentHarness" 검색 중...');
+    ).toBe('Searching "DeepAgentHarness"...');
 
     expect(
       formatExplorationLiveStatus([makeTool("tc-1", "ls", { path: "/backend" }, "running")]),
-    ).toBe("/backend 탐색 중...");
+    ).toBe("Listing /backend...");
 
     expect(formatExplorationLiveStatus([makeTool("tc-1", "read_file", {}, "running")])).toBe(
-      "파일 읽는 중...",
+      "Reading file...",
     );
 
     expect(
       formatExplorationLiveStatus([makeTool("tc-1", "edit_file", { file_path: "/backend/app.py" }, "running")]),
-    ).toBe("app.py 수정 중...");
+    ).toBe("Editing app.py...");
 
     expect(
       formatExplorationLiveStatus([makeTool("tc-1", "execute", { command: "pytest -q\necho ok" }, "running")]),
-    ).toBe("pytest -q 실행 중...");
+    ).toBe("Running pytest -q...");
 
     expect(
       formatExplorationLiveStatus([makeTool("tc-1", "write_todos", { todos: [] }, "running")]),
-    ).toBe("작업 목록 갱신 중...");
+    ).toBe("Updating tasks...");
   });
 
   it("formats concise non-zero summaries", () => {
@@ -323,7 +323,7 @@ describe("formatExplorationLiveStatus & formatExplorationSummary", () => {
         makeTool("5", "grep", { pattern: "foo" }),
         makeTool("6", "glob", { pattern: "*.py" }),
       ]),
-    ).toBe("파일 4개 읽음 · 검색 2회");
+    ).toBe("Read 4 files · 2 searches");
 
     expect(
       formatExplorationSummary([
@@ -332,7 +332,7 @@ describe("formatExplorationLiveStatus & formatExplorationSummary", () => {
         makeTool("3", "read_file", { file_path: "/b.py" }),
         makeTool("4", "read_file", { file_path: "/c.py" }),
       ]),
-    ).toBe("폴더 1개 탐색 · 파일 3개 읽음");
+    ).toBe("Listed 1 dir · Read 3 files");
   });
 });
 
@@ -431,7 +431,7 @@ describe("subagent grouping & review telemetry", () => {
       expect(item.role).toBe("reviewer");
       expect(item.roleLabel).toBe("Code Reviewer");
       expect(item.nestedCalls.map((c) => c.id)).toEqual(["child-1", "child-2"]);
-      expect(item.summaryLabel).toBe("완료 · 도구 2회 사용 (파일 1개 읽음 · 검색 1회) · 2s");
+      expect(item.summaryLabel).toBe("Completed · 2 tool calls (Read 1 file · 1 search) · 2s");
       expect(item.findingCounts).toEqual({ important: 0, nit: 1, preExisting: 1 });
     }
   });
@@ -487,7 +487,7 @@ describe("subagent grouping & review telemetry", () => {
       expect(blocks[0].isParallel).toBe(true);
       expect(blocks[0].runningCount).toBe(1);
       expect(blocks[0].items[0].status).toBe("running");
-      expect(blocks[0].items[0].activeLabel).toBe("App.tsx 읽는 중... · 도구 1회 호출");
+      expect(blocks[0].items[0].activeLabel).toBe("Reading App.tsx... · 1 tool call");
       expect(blocks[0].items[1].status).toBe("completed");
       expect(blocks[0].items[1].findingCounts?.important).toBe(1);
     }

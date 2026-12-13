@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   Badge,
   CommandPalette,
@@ -39,8 +39,23 @@ export function WorkbenchCommandPalette({
   const messages = useSessionsStore((s) => s.messages);
   const installedSkills = useSkillsStore((s) => s.installedSkills);
 
-  const actionsRef = useRef<Map<string, () => void>>(new Map());
+  const staticActionsRef = useRef<Map<string, () => void>>(new Map());
+  const searchActionsRef = useRef<Map<string, () => void>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      searchActionsRef.current.clear();
+    }
+  }, [isOpen]);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    searchActionsRef.current.clear();
+  }, []);
 
   const staticItems = useMemo<PaletteItem[]>(() => {
     const ui = useWorkbenchUiStore.getState();
@@ -118,7 +133,7 @@ export function WorkbenchCommandPalette({
       });
     }
 
-    actionsRef.current = map;
+    staticActionsRef.current = map;
     return items;
   }, [activeProjectId, activeSession, installedSkills, messages, sessions]);
 
@@ -128,10 +143,12 @@ export function WorkbenchCommandPalette({
       abortRef.current = null;
     },
     bootstrap() {
+      searchActionsRef.current.clear();
       return staticItems;
     },
     async search(query, context) {
       abortRef.current?.abort();
+      searchActionsRef.current.clear();
       const q = query.trim();
       const qLow = q.toLowerCase();
       const localMatches = staticItems.filter((item) => {
@@ -146,9 +163,11 @@ export function WorkbenchCommandPalette({
       abortRef.current = ctrl;
       try {
         const res = await workspaceApi.searchWorkspace(workspacePath, q, 35, ctrl.signal);
+        if (ctrl.signal.aborted) return localMatches;
+        const nextSearchMap = new Map<string, () => void>();
         const wsItems: PaletteItem[] = res.matches.map((m, idx) => {
           const id = m.kind === "file" ? `file:${m.path}` : `code:${m.path}:${m.line ?? idx}`;
-          actionsRef.current.set(id, () => {
+          nextSearchMap.set(id, () => {
             useWorkbenchUiStore.getState().setRightDrawerTab("files");
             useWorkspaceStore.getState().setFileFocus({ path: m.path, seq: Date.now() });
           });
@@ -162,6 +181,7 @@ export function WorkbenchCommandPalette({
             },
           };
         });
+        searchActionsRef.current = nextSearchMap;
         return [...localMatches, ...wsItems];
       } catch {
         return localMatches;
@@ -185,7 +205,7 @@ export function WorkbenchCommandPalette({
         />
       }
       onValueChange={(id) => {
-        const action = actionsRef.current.get(id);
+        const action = staticActionsRef.current.get(id) ?? searchActionsRef.current.get(id);
         if (action) {
           onOpenChange(false);
           action();

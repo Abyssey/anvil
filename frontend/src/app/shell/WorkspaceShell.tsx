@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   AppShell, Drawer, Layout, LayoutContent, LayoutPanel,
   ResizeHandle, Spinner, useResizable, VStack,
@@ -6,26 +6,48 @@ import {
 import { useHotkeys } from "@astryxdesign/core/hooks";
 import { useColorMode } from "@/shared/colorMode";
 import { isLLMConfigured, resolveContextWindow } from "@/shared/settings";
-import { ConfirmAlert, RenameDialog, useMediaQuery } from "@/shared/ui";
+import { useMediaQuery } from "@/shared/ui";
 import { useAgentStore, useArtifactsStore } from "@/features/agent";
-import { LazyAgentTrailView, summarizeToolTarget } from "@/features/trail";
-import { LazyDeleteProjectDialog, type Project, projectsApi, useProjectsStore, useWorkspaceStore } from "@/features/workspace";
+import { LazyAgentTrailView } from "@/features/trail";
 import {
-  exportSessionAsMarkdown, LazyWorktreeMergeDialog, MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
-  useSessionsStore, type WorkspaceKind, type WorktreeDeleteChoice, WorktreeDeleteDialog,
+  type Project, projectsApi, useProjectsStore, useWorkspaceStore, workspaceApi,
+} from "@/features/workspace";
+import {
+  MessageStream, SessionApprovalBanners, SessionComposerDock, type Session,
+  useSessionsStore, type WorkspaceKind, type WorktreeDeleteChoice,
 } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import {
-  compactSession, createNewSession, editQueuedMessage, enqueueMessage, jumpToDiffHunk,
-  loadOlderMessages, mergeSessionWorktree, removeProject, removeQueuedMessage, removeSession,
-  renameProject, renameSession, resumeInterrupt, revertFromMessage, selectProject, selectSession,
-  sendMessage, sendQueuedMessageNow, setMode, setSessionWorkspaceMode, steerMessage,
-  steerQueuedMessage, stopStream, toggleProjectPin, toggleSessionPin,
+  compactSession, createNewSession, dismissBtwQuestion, editQueuedMessage, enqueueMessage, exportSessionMarkdown,
+  forkSessionAt, jumpToDiffHunk, loadOlderMessages, openWorkspaceFilePreview,
+  removeQueuedMessage, removeSession, resumeInterrupt, revertFromMessage,
+  runBtwQuestion, selectProject, selectSession, sendMessage, sendQueuedMessageNow, sendReviewFeedbackToSource,
+  setMode, setSessionWorkspaceMode, startFreshReviewSession, steerMessage, steerQueuedMessage, stopBtwQuestion,
+  stopStream, toggleProjectPin, toggleSessionPin, uploadSessionImageAttachment,
 } from "@/app/orchestration/workbenchActions";
 import { useWorkbenchUiStore, type WorkspaceView } from "@/app/workbenchUiStore";
 import { RightInspectorDrawer } from "./RightInspectorDrawer";
-import { sessionsForProject, SidebarNav } from "./SidebarNav";
+import { SidebarNav } from "./SidebarNav";
 import { type DrawerKey, WorkspaceHeader } from "./WorkspaceHeader";
+import { type RenameTarget, WorkspaceShellDialogs } from "./WorkspaceShellDialogs";
+
+const handleSteerDraft = (content: string) => steerMessage(content);
+const handleForkDefault = (title?: string) => forkSessionAt(undefined, title);
+const handleForkMessage = (mid: string) => forkSessionAt(mid);
+const handleCreateSessionForProject = (pid: string) => void createNewSession(pid);
+const handleSelectSessionById = (sid: string) => void selectSession(sid);
+const handleSelectProjectById = (pid: string) => void selectProject(pid);
+const handleToggleProjectPinItem = (project: Project) => void toggleProjectPin(project.id, !project.is_pinned);
+const handleToggleSessionPinItem = (session: Session) => void toggleSessionPin(session.id, !session.is_pinned);
+const handleExportSessionItem = (session: Session) => void exportSessionMarkdown(session);
+const handleOpenMentionedFile = (rp: string) => void openWorkspaceFilePreview(rp);
+const handleJumpToDiffPath = (fp: string) => void jumpToDiffHunk(fp);
+const handleOpenCommandPalette = () => useWorkbenchUiStore.getState().openCommandPalette();
+const handleOpenAddProject = () => useWorkbenchUiStore.getState().openAddProject();
+const handleOpenSettings = () => useWorkbenchUiStore.getState().openSettings();
+const handleFocusTrailRoot = () => useWorkbenchUiStore.getState().focusTrailNode("");
+const handleCloseRightDrawer = () => useWorkbenchUiStore.getState().setRightDrawerTab(null);
+const handleChangeWorkspaceView = (view: WorkspaceView) => useWorkbenchUiStore.getState().setWorkspaceView(view);
 
 export function WorkspaceShell() {
   const projects = useProjectsStore((s) => s.projects);
@@ -33,30 +55,39 @@ export function WorkspaceShell() {
   const workspacePath = useWorkspaceStore((s) => s.workspacePath);
   const workspaceInfo = useWorkspaceStore((s) => s.workspaceInfo);
   const workspaceError = useWorkspaceStore((s) => s.workspaceError);
-  const diff = useWorkspaceStore((s) => s.diff);
+  const dirtyCount = useWorkspaceStore((s) => s.diff?.files.length ?? 0);
   const sessions = useSessionsStore((s) => s.sessions);
   const activeSession = useSessionsStore((s) => s.activeSession);
   const messages = useSessionsStore((s) => s.messages);
   const turnDurationsMs = useSessionsStore((s) => s.turnDurationsMs);
   const isStreaming = useSessionsStore((s) => s.isStreaming);
-  const streamingAssistant = useSessionsStore((s) => s.streamingAssistant);
   const mode = useSessionsStore((s) => s.mode);
   const streamError = useSessionsStore((s) => s.streamError);
-  const noticeBySession = useSessionsStore((s) => s.noticeBySession);
+  const sessionNotice = useSessionsStore((s) =>
+    s.activeSession ? (s.noticeBySession[s.activeSession.id] ?? null) : null,
+  );
+  const unreadAttentionBySession = useSessionsStore((s) => s.unreadAttentionBySession);
   const clearSessionNotice = useSessionsStore((s) => s.clearSessionNotice);
   const settings = useAgentStore((s) => s.settings);
   const artifacts = useArtifactsStore((s) => s.artifacts);
   const setActiveArtifactTab = useArtifactsStore((s) => s.setActiveArtifactTab);
   const installedSkills = useSkillsStore((s) => s.installedSkills);
-  const enabledSkills = installedSkills.filter((s) => s.enabled !== false);
+  const enabledSkills = useMemo(
+    () => installedSkills.filter((s) => s.enabled !== false),
+    [installedSkills],
+  );
 
-  const ui = useWorkbenchUiStore();
+  const rightDrawerTab = useWorkbenchUiStore((s) => s.rightDrawerTab);
+  const workspaceView: WorkspaceView = useWorkbenchUiStore((s) => s.workspaceView ?? "chat");
+  const settingsOpen = useWorkbenchUiStore((s) => s.settingsTab !== null);
+  const trailFocusNode = useWorkbenchUiStore((s) => s.trailFocusNode);
+
   const { effectiveDark, toggleColorMode } = useColorMode();
   const isCompactShell = useMediaQuery("(max-width: 767px)");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [pendingSessionDelete, setPendingSessionDelete] = useState<Session | null>(null);
   const [pendingProjectDelete, setPendingProjectDelete] = useState<Project | null>(null);
-  const [renameTarget, setRenameTarget] = useState<{ kind: "project"; item: Project } | { kind: "session"; item: Session } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<RenameTarget>(null);
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
   const [isSwitchingWorkspaceMode, setIsSwitchingWorkspaceMode] = useState(false);
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
@@ -64,7 +95,7 @@ export function WorkspaceShell() {
   useEffect(() => { if (!isCompactShell) setMobileSidebarOpen(false); }, [isCompactShell]);
 
   useHotkeys([
-    { keys: "mod+k", allowInInputs: true, onPress: () => ui.toggleCommandPalette() },
+    { keys: "mod+k", allowInInputs: true, onPress: () => useWorkbenchUiStore.getState().toggleCommandPalette() },
   ]);
 
   const handleConfirmSessionDelete = async () => {
@@ -76,58 +107,67 @@ export function WorkspaceShell() {
   };
 
   const handleConfirmWorktreeDelete = async (choice: WorktreeDeleteChoice) => {
-    const pending = ui.pendingWorktreeDelete;
+    const pending = useWorkbenchUiStore.getState().pendingWorktreeDelete;
     if (!pending || isConfirmBusy) return;
     setIsConfirmBusy(true);
     try { await removeSession(pending.sessionId, choice); }
     catch { /* Surfaced via sessions streamError */ }
-    finally { ui.setPendingWorktreeDelete(null); setIsConfirmBusy(false); }
+    finally { useWorkbenchUiStore.getState().setPendingWorktreeDelete(null); setIsConfirmBusy(false); }
   };
 
-  const handleSetWorkspaceMode = async (kind: WorkspaceKind) => {
-    if (!activeSession || isSwitchingWorkspaceMode) return;
+  const handleSetWorkspaceMode = useCallback(async (kind: WorkspaceKind) => {
+    const cur = useSessionsStore.getState().activeSession;
+    if (!cur || isSwitchingWorkspaceMode) return;
     setIsSwitchingWorkspaceMode(true);
-    try { await setSessionWorkspaceMode(activeSession.id, kind); }
+    try { await setSessionWorkspaceMode(cur.id, kind); }
     finally { setIsSwitchingWorkspaceMode(false); }
-  };
+  }, [isSwitchingWorkspaceMode]);
 
   const sidebarResizable = useResizable({ defaultSize: 280, minSize: 220, maxSize: 520, autoSaveId: "layout.sidebar.width" });
   const drawerResizable = useResizable({ defaultSize: 460, minSize: 340, maxSize: 720, autoSaveId: "layout.drawer.width" });
 
-  const dirtyCount = diff?.files.length ?? 0;
   const hasWalkthroughPlan = Boolean(
     !artifacts.artifacts.some((a) => a.kind === "walkthrough") &&
       (artifacts.walkthrough_plan?.chunks.length || artifacts.walkthrough_plan?.other_files.length),
   );
   const artifactCount = artifacts.artifacts.length + (hasWalkthroughPlan ? 1 : 0);
-  const toggleDrawer = (tab: DrawerKey) => {
-    const next = ui.rightDrawerTab === tab ? null : tab;
-    ui.setRightDrawerTab(next);
+
+  const toggleDrawer = useCallback((tab: DrawerKey) => {
+    const uiState = useWorkbenchUiStore.getState();
+    const next = uiState.rightDrawerTab === tab ? null : tab;
+    uiState.setRightDrawerTab(next);
     if (next === "diff") void useWorkspaceStore.getState().refreshDiff();
-    if (next === "artifacts") void useArtifactsStore.getState().refreshArtifacts(activeSession?.id);
-  };
+    if (next === "artifacts") void useArtifactsStore.getState().refreshArtifacts(useSessionsStore.getState().activeSession?.id);
+  }, []);
+
   const configured = isLLMConfigured(settings);
+  const contextWindowLimit = resolveContextWindow(settings);
 
-  const displayProjects: Project[] = projects.length > 0 ? projects : workspacePath ? [{
-    id: activeProjectId ?? "default",
-    name: workspaceInfo?.name ?? workspacePath.split("/").pop() ?? "Workspace",
-    path: workspacePath, is_git_repo: workspaceInfo?.is_git_repo ?? false, branch: workspaceInfo?.branch ?? "",
-    created_at: "", updated_at: "",
-  }] : [];
+  const displayProjects = useMemo<Project[]>(
+    () =>
+      projects.length > 0
+        ? projects
+        : workspacePath
+          ? [{
+              id: activeProjectId ?? "default",
+              name: workspaceInfo?.name ?? workspacePath.split("/").pop() ?? "Workspace",
+              path: workspacePath,
+              is_git_repo: workspaceInfo?.is_git_repo ?? false,
+              branch: workspaceInfo?.branch ?? "",
+              created_at: "",
+              updated_at: "",
+            }]
+          : [],
+    [projects, workspacePath, activeProjectId, workspaceInfo],
+  );
 
-  const liveActivityLabel = (() => {
-    const pending = activeSession?.pending_interrupt;
-    if (pending) {
-      if (pending.kind === "user_question") return "질문 응답 대기";
-      if (pending.kind === "plan_review") return "계획 승인 대기";
-      if (pending.kind === "mcp_tool_approval") return "MCP 도구 승인 대기";
-      return "명령 승인 대기";
-    }
-    if (!isStreaming || !streamingAssistant) return null;
-    const running = [...streamingAssistant.toolCalls].reverse().find((t) => t.status === "running");
-    if (running) return `${running.name}: ${summarizeToolTarget(running, workspacePath).slice(0, 28)}`;
-    return streamingAssistant.content.trim().length > 0 ? "답변 생성 중" : "모델 추론 중";
-  })();
+  const closeMobileNav = useCallback(() => setMobileSidebarOpen(false), []);
+  const openMobileNav = useCallback(() => setMobileSidebarOpen(true), []);
+  const openMergeDialog = useCallback(() => setMergeDialogOpen(true), []);
+  const requestRenameProject = useCallback((project: Project) => setRenameTarget({ kind: "project", item: project }), []);
+  const requestRenameSession = useCallback((session: Session) => setRenameTarget({ kind: "session", item: session }), []);
+  const requestDeleteProject = useCallback((project: Project) => setPendingProjectDelete(project), []);
+  const requestDeleteSession = useCallback((session: Session) => setPendingSessionDelete(session), []);
 
   const sidebarNode = (
     <SidebarNav
@@ -138,24 +178,28 @@ export function WorkspaceShell() {
       workspaceError={workspaceError}
       sessions={sessions}
       activeSessionId={activeSession?.id ?? null}
-      settingsOpen={ui.settingsTab !== null}
-      onCloseMobileNav={() => setMobileSidebarOpen(false)}
-      onOpenCommandPalette={ui.openCommandPalette}
-      onOpenAddProject={ui.openAddProject}
-      onCreateSession={(pid) => void createNewSession(pid)}
-      onSelectSession={(sid) => void selectSession(sid)}
-      onSelectProject={(pid) => void selectProject(pid)}
-      onRequestRenameProject={(project) => setRenameTarget({ kind: "project", item: project })}
-      onTogglePinProject={(project) => void toggleProjectPin(project.id, !project.is_pinned)}
-      onRequestDeleteProject={(project) => setPendingProjectDelete(project)}
-      onRequestRenameSession={(session) => setRenameTarget({ kind: "session", item: session })}
-      onTogglePinSession={(session) => void toggleSessionPin(session.id, !session.is_pinned)}
-      onRequestDeleteSession={(session) => setPendingSessionDelete(session)}
-      onOpenSettings={() => ui.openSettings()}
+      unreadAttentionBySession={unreadAttentionBySession}
+      settingsOpen={settingsOpen}
+      effectiveDark={effectiveDark}
+      onToggleColorMode={toggleColorMode}
+      onCloseMobileNav={closeMobileNav}
+      onOpenCommandPalette={handleOpenCommandPalette}
+      onOpenAddProject={handleOpenAddProject}
+      onCreateSession={handleCreateSessionForProject}
+      onSelectSession={handleSelectSessionById}
+      onSelectProject={handleSelectProjectById}
+      onRequestRenameProject={requestRenameProject}
+      onTogglePinProject={handleToggleProjectPinItem}
+      onRequestDeleteProject={requestDeleteProject}
+      onRequestRenameSession={requestRenameSession}
+      onTogglePinSession={handleToggleSessionPinItem}
+      onExportSession={handleExportSessionItem}
+      onRequestDeleteSession={requestDeleteSession}
+      onOpenSettings={handleOpenSettings}
     />
   );
 
-  const workspaceView: WorkspaceView = ui.workspaceView ?? "chat";
+  const activeSessionId = activeSession?.id ?? null;
   const activeTitle = activeSession?.title ?? "New Session";
   const pendingInterrupt = activeSession?.pending_interrupt;
   const activeProject = projects.find((p) => p.id === (activeSession?.project_id ?? activeProjectId));
@@ -164,39 +208,64 @@ export function WorkspaceShell() {
       && (workspaceInfo?.is_git_repo || activeProject?.is_git_repo),
   );
   const workspaceKind: WorkspaceKind = activeSession?.workspace_kind ?? "local";
-  const sessionNotice = activeSession ? (noticeBySession[activeSession.id] ?? null) : null;
-  const dismissNotice = activeSession ? () => clearSessionNotice(activeSession.id) : undefined;
-  const openArtifactsPlan = () => { setActiveArtifactTab("implementation_plan"); ui.setRightDrawerTab("artifacts"); };
+  const dismissNotice = useMemo(
+    () => (activeSessionId ? () => clearSessionNotice(activeSessionId) : undefined),
+    [activeSessionId, clearSessionNotice],
+  );
+  const openArtifactsPlan = useCallback(() => {
+    setActiveArtifactTab("implementation_plan");
+    useWorkbenchUiStore.getState().setRightDrawerTab("artifacts");
+  }, [setActiveArtifactTab]);
 
-  const confirmCopy = (() => {
-    if (!pendingSessionDelete) return { title: "", description: "", actionLabel: "Delete Session" };
-    const running = pendingSessionDelete.status === "running" || (activeSession?.id === pendingSessionDelete.id && isStreaming);
-    return {
-      title: `Delete session "${pendingSessionDelete.title}"?`,
-      description: running ? "This session is currently running. Deleting it will stop the active run and permanently remove its conversation history, artifacts, and turn snapshots." : "This permanently deletes the conversation history, artifacts, and turn snapshots for this session.",
-      actionLabel: "Delete Session",
-    };
-  })();
+  const onSearchMentionPaths = useMemo(
+    () =>
+      workspacePath
+        ? (q: string, sig?: AbortSignal) => workspaceApi.listMentionPaths(workspacePath, q, 40, sig)
+        : undefined,
+    [workspacePath],
+  );
 
-  const composerProps = {
-    availableSkills: enabledSkills,
-    contextWindowLimit: resolveContextWindow(settings),
-    onSetMode: setMode, onSendMessage: sendMessage,
-    onCompactSession: compactSession,
-    onEnqueueMessage: enqueueMessage, onSteerMessage: (c: string) => steerMessage(c),
-    onSteerQueuedMessage: steerQueuedMessage, onSendQueuedMessageNow: sendQueuedMessageNow,
-    onEditQueuedMessage: editQueuedMessage, onRemoveQueuedMessage: removeQueuedMessage,
-    onStopStream: stopStream, onResumeInterrupt: resumeInterrupt,
-  };
+  const composerProps = useMemo(
+    () => ({
+      availableSkills: enabledSkills,
+      contextWindowLimit,
+      workspaceKind,
+      showWorkspaceModePicker: showWorkspacePicker,
+      isSwitchingWorkspaceMode,
+      onSetWorkspaceMode: handleSetWorkspaceMode,
+      onSetMode: setMode,
+      onSendMessage: sendMessage,
+      onCompactSession: compactSession,
+      onEnqueueMessage: enqueueMessage,
+      onSteerMessage: handleSteerDraft,
+      onSteerQueuedMessage: steerQueuedMessage,
+      onSendQueuedMessageNow: sendQueuedMessageNow,
+      onEditQueuedMessage: editQueuedMessage,
+      onRemoveQueuedMessage: removeQueuedMessage,
+      onStopStream: stopStream,
+      onResumeInterrupt: resumeInterrupt,
+      onSearchMentionPaths,
+      onUploadAttachment: uploadSessionImageAttachment,
+      onAskBtw: runBtwQuestion,
+      onForkSession: handleForkDefault,
+      onStartReview: startFreshReviewSession,
+    }),
+    [
+      enabledSkills, contextWindowLimit, workspaceKind, showWorkspacePicker,
+      isSwitchingWorkspaceMode, handleSetWorkspaceMode, onSearchMentionPaths,
+    ],
+  );
 
   const renderMessageStream = () => (
     <MessageStream
       composerProps={composerProps} workspacePath={workspacePath} isLlmConfigured={configured}
-      isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"} onLoadOlderMessages={loadOlderMessages}
-      onRevertFromMessage={revertFromMessage} onOpenSettings={() => ui.openSettings()}
-      onOpenPlanArtifact={openArtifactsPlan} onInspectTrail={() => ui.focusTrailNode("")}
-      workspaceKind={workspaceKind} showWorkspaceModePicker={showWorkspacePicker}
-      isSwitchingWorkspaceMode={isSwitchingWorkspaceMode} onSetWorkspaceMode={handleSetWorkspaceMode}
+      isArtifactsDrawerOpen={rightDrawerTab === "artifacts"} onLoadOlderMessages={loadOlderMessages}
+      onRevertFromMessage={revertFromMessage} onOpenSettings={handleOpenSettings}
+      onOpenPlanArtifact={openArtifactsPlan} onInspectTrail={handleFocusTrailRoot}
+      onForkFromMessage={handleForkMessage}
+      onSendReviewToSource={sendReviewFeedbackToSource}
+      onOpenMentionedFile={handleOpenMentionedFile}
+      onStopBtw={stopBtwQuestion} onDismissBtw={dismissBtwQuestion}
       sessionNotice={sessionNotice} onDismissNotice={dismissNotice}
     />
   );
@@ -205,30 +274,24 @@ export function WorkspaceShell() {
     <Suspense fallback={<VStack padding={6} hAlign="center" vAlign="center" height="100%"><Spinner size="sm" shade="subtle" /></VStack>}>
       <LazyAgentTrailView
         workspacePath={workspacePath} workspaceInfo={workspaceInfo}
-        activeProjectId={activeProjectId} activeSession={activeSession} messages={messages}
-        turnDurationsMs={turnDurationsMs} streamingAssistant={streamingAssistant} isStreaming={isStreaming}
-        mode={mode} streamError={streamError} isRightDrawerOpen={ui.rightDrawerTab !== null}
-        trailFocusNode={ui.trailFocusNode} installedSkills={enabledSkills}
-        fetchProjectMemory={(pid) => projectsApi.getProjectMemory(pid)}
-        onCloseRightDrawer={() => ui.setRightDrawerTab(null)} onJumpToDiff={(fp) => void jumpToDiffHunk(fp)}
+        activeProjectId={activeProjectId} activeSession={activeSession}
+        messages={messages} turnDurationsMs={turnDurationsMs}
+        isStreaming={isStreaming} mode={mode} streamError={streamError}
+        isRightDrawerOpen={rightDrawerTab !== null} trailFocusNode={trailFocusNode}
+        contextWindowLimit={contextWindowLimit} installedSkills={enabledSkills}
+        fetchProjectMemory={projectsApi.getProjectMemory}
+        onCloseRightDrawer={handleCloseRightDrawer} onJumpToDiff={handleJumpToDiffPath}
         footerContent={
           <VStack gap={2} width="100%">
             <SessionApprovalBanners
-              pendingInterrupt={pendingInterrupt}
-              isArtifactsDrawerOpen={ui.rightDrawerTab === "artifacts"}
-              isStreaming={isStreaming}
-              workspacePath={workspacePath}
-              onResumeInterrupt={(d) => resumeInterrupt(d)}
-              onOpenPlanArtifact={openArtifactsPlan}
+              pendingInterrupt={pendingInterrupt} isArtifactsDrawerOpen={rightDrawerTab === "artifacts"}
+              isStreaming={isStreaming} workspacePath={workspacePath}
+              onResumeInterrupt={(d) => resumeInterrupt(d)} onOpenPlanArtifact={openArtifactsPlan}
             />
             <SessionComposerDock
-              composerProps={composerProps}
-              sessionNotice={sessionNotice}
+              composerProps={composerProps} sessionNotice={sessionNotice} showLiveTodos={false}
               onDismissNotice={dismissNotice}
-              workspaceKind={workspaceKind}
-              showWorkspaceModePicker={showWorkspacePicker}
-              isSwitchingWorkspaceMode={isSwitchingWorkspaceMode}
-              onSetWorkspaceMode={handleSetWorkspaceMode}
+              onStopBtw={stopBtwQuestion} onDismissBtw={dismissBtwQuestion}
             />
           </VStack>
         }
@@ -238,9 +301,9 @@ export function WorkspaceShell() {
 
   const inspectorDrawerNode = (
     <RightInspectorDrawer
-      rightDrawerTab={ui.rightDrawerTab} activeSessionId={activeSession?.id ?? null}
+      rightDrawerTab={rightDrawerTab} activeSessionId={activeSessionId}
       isStreaming={isStreaming} isPlanReviewPending={pendingInterrupt?.kind === "plan_review"}
-      onClose={() => ui.setRightDrawerTab(null)}
+      onClose={handleCloseRightDrawer}
     />
   );
 
@@ -262,31 +325,22 @@ export function WorkspaceShell() {
                 <WorkspaceHeader
                   isCompactShell={isCompactShell}
                   activeTitle={activeTitle}
+                  workspacePath={workspacePath}
                   workspaceKind={workspaceKind}
                   worktreeBranch={activeSession?.worktree_branch}
                   worktreePath={activeSession?.workspace_path}
                   isMergeDisabled={isStreaming || Boolean(pendingInterrupt)}
-                  canExportMarkdown={Boolean(activeSession && messages.length > 0)}
-                  liveActivityLabel={liveActivityLabel}
-                  isStreaming={isStreaming}
                   workspaceView={workspaceView}
-                  rightDrawerTab={ui.rightDrawerTab}
+                  rightDrawerTab={rightDrawerTab}
                   dirtyCount={dirtyCount}
                   artifactCount={artifactCount}
-                  effectiveDark={effectiveDark}
-                  onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-                  onOpenMergeDialog={() => setMergeDialogOpen(true)}
-                  onOpenCommandPalette={ui.openCommandPalette}
-                  onExportMarkdown={() => {
-                    if (activeSession && messages.length > 0) {
-                      exportSessionAsMarkdown(activeSession, messages);
-                    }
-                  }}
-                  onToggleColorMode={toggleColorMode}
-                  onFocusTrail={() => ui.focusTrailNode("")}
-                  onChangeWorkspaceView={ui.setWorkspaceView}
+                  onOpenMobileSidebar={openMobileNav}
+                  onOpenMergeDialog={openMergeDialog}
+                  onOpenCommandPalette={handleOpenCommandPalette}
+                  onFocusTrail={handleFocusTrailRoot}
+                  onChangeWorkspaceView={handleChangeWorkspaceView}
                   onToggleDrawer={toggleDrawer}
-                  onOpenSettings={() => ui.openSettings()}
+                  onOpenSettings={handleOpenSettings}
                 />
               }
               content={
@@ -296,7 +350,7 @@ export function WorkspaceShell() {
                   </VStack>
                 </LayoutContent>
               }
-              end={!isCompactShell && ui.rightDrawerTab ? (
+              end={!isCompactShell && rightDrawerTab ? (
                 <>
                   <ResizeHandle resizable={drawerResizable} isReversed hasDivider isAlwaysVisible label="Resize right panel" />
                   <LayoutPanel resizable={drawerResizable} padding={0} isScrollable label="Inspector drawer">{inspectorDrawerNode}</LayoutPanel>
@@ -309,69 +363,26 @@ export function WorkspaceShell() {
       {isCompactShell && (
         <>
           <Drawer isOpen={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen} side="start" width={280} padding={0} label="Side navigation">{sidebarNode}</Drawer>
-          <Drawer isOpen={Boolean(ui.rightDrawerTab)} onOpenChange={(open) => { if (!open) ui.setRightDrawerTab(null); }} side="end" width={400} padding={0} label="Inspector drawer">{inspectorDrawerNode}</Drawer>
+          <Drawer isOpen={Boolean(rightDrawerTab)} onOpenChange={(open) => { if (!open) handleCloseRightDrawer(); }} side="end" width={400} padding={0} label="Inspector drawer">{inspectorDrawerNode}</Drawer>
         </>
       )}
-      <ConfirmAlert
-        isOpen={pendingSessionDelete !== null} isBusy={isConfirmBusy} title={confirmCopy.title}
-        description={confirmCopy.description} actionLabel={confirmCopy.actionLabel}
-        onCancel={() => setPendingSessionDelete(null)} onConfirm={() => void handleConfirmSessionDelete()}
-      />
-      <WorktreeDeleteDialog
-        pending={ui.pendingWorktreeDelete}
-        isBusy={isConfirmBusy}
-        onClose={() => ui.setPendingWorktreeDelete(null)}
-        onConfirmChoice={handleConfirmWorktreeDelete}
-      />
-      {mergeDialogOpen && activeSession && workspaceKind === "worktree" && (
-        <Suspense fallback={null}>
-          <LazyWorktreeMergeDialog
-            isOpen={mergeDialogOpen}
-            sessionId={activeSession.id}
-            sessionTitle={activeTitle}
-            onClose={() => setMergeDialogOpen(false)}
-            onMerge={(params) => mergeSessionWorktree(activeSession.id, params)}
-          />
-        </Suspense>
-      )}
-      {pendingProjectDelete && (
-        <Suspense fallback={null}>
-          <LazyDeleteProjectDialog
-            project={pendingProjectDelete}
-            sessionCount={sessionsForProject(sessions, pendingProjectDelete).length}
-            onClose={() => setPendingProjectDelete(null)}
-            onConfirm={async (deleteWorkspace) => {
-              if (pendingProjectDelete) await removeProject(pendingProjectDelete.id, deleteWorkspace);
-            }}
-          />
-        </Suspense>
-      )}
-      <RenameDialog
-        isOpen={renameTarget !== null}
-        title={renameTarget?.kind === "project" ? "Rename Project" : "Rename Session"}
-        label={renameTarget?.kind === "project" ? "Project Name" : "Session Title"}
-        initialValue={
-          renameTarget
-            ? renameTarget.kind === "project"
-              ? renameTarget.item.name
-              : renameTarget.item.title
-            : ""
-        }
-        maxLength={renameTarget?.kind === "project" ? 80 : 120}
-        helperText={
-          renameTarget?.kind === "project"
-            ? "Updates the display name in Anvil only; your disk folder is unchanged."
-            : undefined
-        }
-        onClose={() => setRenameTarget(null)}
-        onSubmit={async (nextValue) => {
-          if (!renameTarget) return;
-          if (renameTarget.kind === "project") {
-            await renameProject(renameTarget.item.id, nextValue);
-          } else {
-            await renameSession(renameTarget.item.id, nextValue);
-          }
-        }}
+      <WorkspaceShellDialogs
+        activeSession={activeSession}
+        activeTitle={activeTitle}
+        workspaceKind={workspaceKind}
+        isStreaming={isStreaming}
+        sessions={sessions}
+        isConfirmBusy={isConfirmBusy}
+        pendingSessionDelete={pendingSessionDelete}
+        pendingProjectDelete={pendingProjectDelete}
+        mergeDialogOpen={mergeDialogOpen}
+        renameTarget={renameTarget}
+        onCancelSessionDelete={() => setPendingSessionDelete(null)}
+        onConfirmSessionDelete={() => void handleConfirmSessionDelete()}
+        onConfirmWorktreeDelete={handleConfirmWorktreeDelete}
+        onCloseMergeDialog={() => setMergeDialogOpen(false)}
+        onCloseProjectDelete={() => setPendingProjectDelete(null)}
+        onCloseRename={() => setRenameTarget(null)}
       />
     </AppShell>
   );

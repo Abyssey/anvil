@@ -1,0 +1,59 @@
+{
+  "unit": "backend/app/domains/agent/sandbox/search_kernel.py",
+  "files": 1,
+  "fingerprint": "2035502e4b81bf85",
+  "file_sha256": {
+    "backend/app/domains/agent/sandbox/search_kernel.py": "095afab5510a5f31a482982020b5a6a4d694e4ed9bf318b410ebe3766ff15f29"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Asia/Seoul"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "C.UTF-8"
+  },
+  "cases": 232,
+  "cases_hash": "5dce83d3acad26f4",
+  "coverage": {
+    "lines": 149,
+    "reached": 131,
+    "files": [
+      {
+        "file": "backend/app/domains/agent/sandbox/search_kernel.py",
+        "lines": 149,
+        "reached": 131,
+        "missed": "60, 89-90, 95-97, 109-110, 147, 154-155, 166-170, 174-175"
+      }
+    ]
+  },
+  "generated": 232,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "python3",
+    "version": "Python 3.12.16"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/workspace-search-kernel",
+      "--inputs",
+      "/home/abyss/.gemini/antigravity/brain/716acad9-d843-4187-9361-6518f5498865/scratch/unit1_inputs.jsonl",
+      "--count",
+      "15"
+    ],
+    "cwd": "../.."
+  }
+}

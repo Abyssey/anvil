@@ -53,3 +53,9 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Auto-generated `# >>> rust-anything:` footer blocks injected by `rust-anything enable`
+"backend/app/domains/agent/sandbox/search_kernel.py" = ["E401", "E501", "I001"]
+"backend/app/domains/agent/sandbox/checkpoint_scanner.py" = ["E401", "E501", "I001"]
+"backend/app/domains/workspace/mention_ranker.py" = ["E401", "E501", "I001"]

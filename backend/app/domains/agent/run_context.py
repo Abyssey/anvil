@@ -81,6 +81,16 @@ class RunCatalog:
     notices: list[dict[str, object]] = field(default_factory=list, compare=False)
     soft_step_limit: int = 300
     root_model_calls: list[int] = field(default_factory=lambda: [0], compare=False)
+    session_auto_approved: list[bool] = field(default_factory=lambda: [False], compare=False)
+    backend_cache: dict[tuple[bool, bool], Any] = field(default_factory=dict, compare=False)
+    mcp_tool_map: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    @property
+    def effective_mode(self) -> str:
+        """Return `'auto'` once an interactive `'approve'` run is promoted for the session."""
+        if self.mode == "approve" and self.session_auto_approved[0]:
+            return "auto"
+        return self.mode
 
 
 def is_tool_error(result: object) -> bool:

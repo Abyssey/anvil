@@ -40,7 +40,7 @@ def build_subagents(
         tool_errors.ToolErrorMiddleware(), model_retries.ModelRetryMiddleware(),
     ]
     extra = {} if mode == "ask" else {"permissions": None}
-    specs = _SPECS if mode in {"plan", "auto"} else _SPECS[:1]
+    specs = _SPECS if mode in {"approve", "plan", "auto"} else _SPECS[:1]
     out: list[SubAgent] = []
     for name, desc, prompt in specs:
         sub_model = (explorer_model or model) if name == "explorer" else model

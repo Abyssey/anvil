@@ -1,9 +1,15 @@
-import { Suspense } from "react";
+import { memo, Suspense, useMemo } from "react";
 import { IconButton, Spinner, Text, Toolbar, VStack } from "@astryxdesign/core";
 import { XMarkIcon } from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
 import { LazyArtifactDrawer } from "@/features/agent";
-import { LazyDiffDrawer, LazyFileExplorerDrawer } from "@/features/workspace";
+import { useSessionsStore } from "@/features/sessions";
+import {
+  extractLocalPreviewUrls,
+  LazyDiffDrawer,
+  LazyFileExplorerDrawer,
+  LazyPreviewDrawer,
+} from "@/features/workspace";
 import {
   jumpToDiffHunk,
   resumeInterrupt,
@@ -17,7 +23,35 @@ export const DRAWER_TITLES: Record<DrawerKey, string> = {
   files: "Files",
   diff: "Diff",
   artifacts: "Artifacts",
+  preview: "Preview",
 };
+
+const ConnectedPreviewDrawer = memo(function ConnectedPreviewDrawer() {
+  const messages = useSessionsStore((s) => s.messages);
+  const streamingContent = useSessionsStore((s) => s.streamingAssistant?.content ?? "");
+  const streamingTools = useSessionsStore((s) => s.streamingAssistant?.toolCalls);
+
+  const detectedUrls = useMemo(() => {
+    const texts: string[] = [];
+    for (const msg of messages) {
+      if (msg.content) texts.push(msg.content);
+      if (msg.tool_calls) {
+        for (const tc of msg.tool_calls) {
+          if (tc.output) texts.push(tc.output);
+        }
+      }
+    }
+    if (streamingContent) texts.push(streamingContent);
+    if (streamingTools) {
+      for (const tc of streamingTools) {
+        if (tc.output) texts.push(tc.output);
+      }
+    }
+    return extractLocalPreviewUrls(texts);
+  }, [messages, streamingContent, streamingTools]);
+
+  return <LazyPreviewDrawer detectedUrls={detectedUrls} />;
+});
 
 export interface RightInspectorDrawerProps {
   rightDrawerTab: RightDrawerTab;
@@ -27,7 +61,7 @@ export interface RightInspectorDrawerProps {
   onClose: () => void;
 }
 
-export function RightInspectorDrawer({
+export const RightInspectorDrawer = memo(function RightInspectorDrawer({
   rightDrawerTab,
   activeSessionId,
   isStreaming,
@@ -63,7 +97,8 @@ export function RightInspectorDrawer({
             onRevertDiffFiles={revertDiffFiles}
           />
         )}
+        {rightDrawerTab === "preview" && <ConnectedPreviewDrawer />}
       </Suspense>
     </>
   );
-}
+});

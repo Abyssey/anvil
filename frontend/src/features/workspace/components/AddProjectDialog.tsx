@@ -252,9 +252,9 @@ export function AddProjectDialog({
               </Text>
             </HStack>
             <HStack gap={2} vAlign="center">
-              {existingProject && <Badge label="Already added" variant="warning" />}
+              {existingProject && <Badge label="Already added" variant="orange" />}
               {browseData.is_git_repo && (
-                <Badge label={`git: ${browseData.branch || "repo"}`} variant="info" />
+                <Badge label={`git: ${browseData.branch || "repo"}`} variant="blue" />
               )}
               <Button
                 label="New Folder"

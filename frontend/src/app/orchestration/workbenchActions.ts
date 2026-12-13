@@ -2,7 +2,7 @@ import { formatErrorMessage } from "@/shared/errors";
 import { useAgentStore, useMcpStore } from "@/features/agent";
 import { artifactsApi, type ArtifactKind, useArtifactsStore } from "@/features/agent";
 import { projectsApi, useProjectsStore } from "@/features/workspace";
-import { sessionsApi, useSessionsStore } from "@/features/sessions";
+import { exportSessionAsMarkdown, type Session, sessionsApi, useSessionsStore } from "@/features/sessions";
 import { useSkillsStore } from "@/features/skills";
 import { useTrailStore } from "@/features/trail";
 import { useWorkspaceStore, workspaceApi } from "@/features/workspace";
@@ -13,16 +13,21 @@ import {
   projectForSession,
   resetActiveSessionView,
   resetLifecycleCounters,
+  selectSession,
   sessionMatchesProject,
 } from "./sessionLifecycle";
-import { abortActiveStream, abortAllStreams, abortSessionStream } from "./streamCoordinator";
+import { abortAllBtwStreams, dismissBtwQuestion } from "./sideActions";
+import { abortActiveStream, abortAllStreams, abortSessionStream, setAttentionSelectHandler } from "./streamCoordinator";
 
 export * from "./queueActions";
 export * from "./sessionLifecycle";
+export * from "./sideActions";
 export {
   abortActiveStream, abortAllStreams, abortSessionStream, dispatchTurnForSession,
   resumeInterrupt, sendMessage, stopStream,
 } from "./streamCoordinator";
+
+setAttentionSelectHandler((sessionId) => void selectSession(sessionId));
 
 export async function bootstrapWorkbench(isMounted: () => boolean = () => true): Promise<void> {
   useAgentStore.getState().hydrateSettings();
@@ -37,7 +42,7 @@ export async function bootstrapWorkbench(isMounted: () => boolean = () => true):
       await loadSessionDetail(sessionList[0].id, projList);
     } else if (projList.length > 0) {
       useProjectsStore.getState().setActiveProjectId(projList[0].id);
-      const created = await sessionsApi.createSession(projList[0].path, "ask", projList[0].id);
+      const created = await sessionsApi.createSession(projList[0].path, "approve", projList[0].id);
       if (!isMounted()) return;
       useSessionsStore.getState().setSessions([created]);
       await loadSessionDetail(created.id, projList);
@@ -45,7 +50,7 @@ export async function bootstrapWorkbench(isMounted: () => boolean = () => true):
       const defaultWs = await workspaceApi.getDefaultWorkspace();
       if (!isMounted()) return;
       const createdProj = await projectsApi.createProject(defaultWs.path);
-      const createdSess = await sessionsApi.createSession(createdProj.path, "ask", createdProj.id);
+      const createdSess = await sessionsApi.createSession(createdProj.path, "approve", createdProj.id);
       if (!isMounted()) return;
       useProjectsStore.getState().setProjects([createdProj]);
       useProjectsStore.getState().setActiveProjectId(createdProj.id);
@@ -97,6 +102,7 @@ export async function removeProject(projectId: string, deleteWorkspace = false):
   if (isRemovingActive) resetActiveSessionView();
   for (const sid of matchingIds) {
     useSessionsStore.getState().evictSession(sid);
+    dismissBtwQuestion(sid);
     useTrailStore.getState().evictSession(sid);
   }
   const remProj = projs.filter((p) => p.id !== projectId);
@@ -151,7 +157,18 @@ export async function saveArtifactToWorkspace(kind: ArtifactKind, relativePath: 
   return res.saved_path;
 }
 
+export async function exportSessionMarkdown(session: Session): Promise<void> {
+  const s = useSessionsStore.getState();
+  if (s.activeSession?.id === session.id && !s.hasMoreMessages) {
+    exportSessionAsMarkdown(session, s.messages);
+    return;
+  }
+  const detail = await sessionsApi.getSession(session.id, 500);
+  exportSessionAsMarkdown(detail.session, detail.messages);
+}
+
 export function resetAllStores(): void {
+  abortAllBtwStreams();
   abortAllStreams();
   abortActiveStream();
   resetLifecycleCounters();

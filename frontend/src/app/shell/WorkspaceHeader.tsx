@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Badge,
   Button,
@@ -12,17 +13,16 @@ import {
   Tooltip,
 } from "@astryxdesign/core";
 import {
-  ArrowDownTrayIcon,
   ArrowLeftIcon,
   CodeBracketSquareIcon,
   DocumentTextIcon,
   FolderIcon,
+  GlobeAltIcon,
   MagnifyingGlassIcon,
-  MoonIcon,
-  SunIcon,
 } from "@heroicons/react/24/outline";
 import { renderCompactIcon } from "@/shared/ui";
-import { type WorkspaceKind, WorktreeBadge } from "@/features/sessions";
+import { useSessionsStore, type WorkspaceKind, WorktreeBadge } from "@/features/sessions";
+import { summarizeToolTarget } from "@/features/trail";
 import { type RightDrawerTab, type WorkspaceView } from "@/app/workbenchUiStore";
 import { DRAWER_TITLES } from "./RightInspectorDrawer";
 
@@ -32,42 +32,82 @@ const DRAWER_ICONS: Record<DrawerKey, typeof FolderIcon> = {
   files: FolderIcon,
   diff: CodeBracketSquareIcon,
   artifacts: DocumentTextIcon,
+  preview: GlobeAltIcon,
 };
+
+const HeaderLiveActivityPill = memo(function HeaderLiveActivityPill({
+  workspacePath,
+  onFocusTrail,
+}: {
+  workspacePath: string;
+  onFocusTrail: () => void;
+}) {
+  const isStreaming = useSessionsStore((s) => s.isStreaming);
+  const label = useSessionsStore((s) => {
+    const pending = s.activeSession?.pending_interrupt;
+    if (pending) {
+      if (pending.kind === "user_question") return "Input needed";
+      if (pending.kind === "plan_review") return "Plan review";
+      if (pending.kind === "mcp_tool_approval") return "MCP approval";
+      if (pending.kind === "file_approval") return "Edit approval";
+      return "Shell approval";
+    }
+    if (!s.isStreaming || !s.streamingAssistant) return null;
+    const calls = s.streamingAssistant.toolCalls;
+    for (let i = calls.length - 1; i >= 0; i -= 1) {
+      if (calls[i].status === "running") {
+        return `${calls[i].name}: ${summarizeToolTarget(calls[i], workspacePath).slice(0, 28)}`;
+      }
+    }
+    return s.streamingAssistant.hasTrailingAssistantText ? "Generating response" : "Reasoning";
+  });
+
+  if (!label) return null;
+  return (
+    <Button
+      label={label}
+      tooltip="Click to view active step in Trail"
+      variant="secondary"
+      size="sm"
+      icon={
+        <StatusDot
+          variant={isStreaming ? "accent" : "warning"}
+          label="Active step"
+          isPulsing={isStreaming}
+        />
+      }
+      onClick={onFocusTrail}
+    />
+  );
+});
 
 export interface WorkspaceHeaderProps {
   isCompactShell: boolean;
   activeTitle: string;
+  workspacePath: string;
   workspaceKind: WorkspaceKind;
   worktreeBranch?: string | null;
   worktreePath?: string;
   isMergeDisabled: boolean;
-  canExportMarkdown: boolean;
-  liveActivityLabel: string | null;
-  isStreaming: boolean;
   workspaceView: WorkspaceView;
   rightDrawerTab: RightDrawerTab;
   dirtyCount: number;
   artifactCount: number;
-  effectiveDark: boolean;
   onOpenMobileSidebar: () => void;
   onOpenMergeDialog: () => void;
   onOpenCommandPalette: () => void;
-  onExportMarkdown: () => void;
-  onToggleColorMode: () => void;
   onFocusTrail: () => void;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
   onToggleDrawer: (tab: DrawerKey) => void;
   onOpenSettings: () => void;
 }
 
-export function WorkspaceHeader(p: WorkspaceHeaderProps) {
+export const WorkspaceHeader = memo(function WorkspaceHeader(p: WorkspaceHeaderProps) {
   const titleText = (
     <Text type="label" weight="semibold" maxLines={1}>
       {p.activeTitle}
     </Text>
   );
-  const themeLabel = p.effectiveDark ? "Switch to light mode" : "Switch to dark mode";
-  const ThemeIcon = p.effectiveDark ? SunIcon : MoonIcon;
 
   if (p.isCompactShell) {
     return (
@@ -127,14 +167,6 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
                 icon={renderCompactIcon(MagnifyingGlassIcon)}
                 onClick={p.onOpenCommandPalette}
               />
-              <IconButton
-                label={themeLabel}
-                tooltip={themeLabel}
-                variant="ghost"
-                size="sm"
-                icon={renderCompactIcon(ThemeIcon)}
-                onClick={p.onToggleColorMode}
-              />
               <MoreMenu
                 label="Workspace tools"
                 alignment="end"
@@ -145,9 +177,6 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
                     onClick: () =>
                       p.onChangeWorkspaceView(p.workspaceView === "trail" ? "chat" : "trail"),
                   },
-                  ...(p.canExportMarkdown
-                    ? [{ label: "Export Markdown", onClick: p.onExportMarkdown }]
-                    : []),
                   { label: "Settings", onClick: p.onOpenSettings },
                   {
                     label: p.artifactCount > 0 ? `Artifacts (${p.artifactCount})` : "Artifacts",
@@ -158,6 +187,7 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
                     label: p.dirtyCount > 0 ? `Diff (${p.dirtyCount})` : "Diff",
                     onClick: () => p.onToggleDrawer("diff"),
                   },
+                  { label: "Preview", onClick: () => p.onToggleDrawer("preview") },
                 ]}
               />
             </HStack>
@@ -203,65 +233,33 @@ export function WorkspaceHeader(p: WorkspaceHeaderProps) {
           </HStack>
         }
         centerContent={
-          p.liveActivityLabel ? (
-            <Button
-              label={p.liveActivityLabel}
-              tooltip="클릭하여 Trail에서 현재 실행 단계 보기"
-              variant="secondary"
-              size="sm"
-              icon={
-                <StatusDot
-                  variant={p.isStreaming ? "accent" : "warning"}
-                  label="Active step"
-                  isPulsing={p.isStreaming}
-                />
-              }
-              onClick={p.onFocusTrail}
-            />
-          ) : undefined
+          <HeaderLiveActivityPill
+            workspacePath={p.workspacePath}
+            onFocusTrail={p.onFocusTrail}
+          />
         }
         endContent={
-          <HStack gap={1} vAlign="center">
-            <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
-              {p.canExportMarkdown && (
-                <IconButton
-                  label="Export session as Markdown"
-                  tooltip="Export session as Markdown (.md)"
-                  size="sm"
-                  variant="ghost"
-                  icon={renderCompactIcon(ArrowDownTrayIcon)}
-                  onClick={p.onExportMarkdown}
-                />
-              )}
-              {(["files", "diff", "artifacts"] as const).map((tab) => (
-                <Button
-                  key={tab}
-                  label={DRAWER_TITLES[tab]}
-                  size="sm"
-                  variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
-                  icon={renderCompactIcon(DRAWER_ICONS[tab])}
-                  endContent={
-                    tab === "diff" && p.dirtyCount > 0 ? (
-                      <Badge label={String(p.dirtyCount)} variant="info" />
-                    ) : tab === "artifacts" && p.artifactCount > 0 ? (
-                      <Badge label={String(p.artifactCount)} variant="neutral" />
-                    ) : undefined
-                  }
-                  onClick={() => p.onToggleDrawer(tab)}
-                />
-              ))}
-            </HStack>
-            <IconButton
-              label={themeLabel}
-              tooltip={themeLabel}
-              size="sm"
-              variant="ghost"
-              icon={renderCompactIcon(ThemeIcon)}
-              onClick={p.onToggleColorMode}
-            />
+          <HStack gap={1} vAlign="center" role="group" aria-label="Right inspector panels">
+            {(["files", "diff", "artifacts", "preview"] as const).map((tab) => (
+              <Button
+                key={tab}
+                label={DRAWER_TITLES[tab]}
+                size="sm"
+                variant={p.rightDrawerTab === tab ? "secondary" : "ghost"}
+                icon={renderCompactIcon(DRAWER_ICONS[tab])}
+                endContent={
+                  tab === "diff" && p.dirtyCount > 0 ? (
+                    <Badge label={String(p.dirtyCount)} variant="blue" />
+                  ) : tab === "artifacts" && p.artifactCount > 0 ? (
+                    <Badge label={String(p.artifactCount)} variant="neutral" />
+                  ) : undefined
+                }
+                onClick={() => p.onToggleDrawer(tab)}
+              />
+            ))}
           </HStack>
         }
       />
     </LayoutHeader>
   );
-}
+});

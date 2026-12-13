@@ -1,4 +1,4 @@
-import { Badge, Button, Card, CodeBlock, Collapsible, HStack, List, ListItem, Markdown, Text, VStack } from "@astryxdesign/core";
+import { Badge, Button, CodeBlock, Collapsible, Divider, HStack, List, ListItem, Markdown, Text, VStack } from "@astryxdesign/core";
 import { MARKDOWN_PLUGINS } from "@/shared/markdown";
 import { scrubArgsJson } from "../../trace/scrub";
 import { formatDurationCompact } from "../../trace/toolSummary";
@@ -21,60 +21,66 @@ export function SubagentDetail({
   onSelectPayload,
 }: SubagentDetailProps) {
   return (
-    <VStack gap={2} width="100%">
-      <HStack gap={1} wrap="wrap" vAlign="center">
-        <Badge label={`서브에이전트: ${payload.subagentType}`} variant="purple" />
+    <VStack gap={3} width="100%">
+      <HStack gap={1.5} wrap="wrap" vAlign="center">
+        <Badge label={payload.subagentType} variant="neutral" />
         {statusBadge(payload.status)}
         {payload.durationMs != null && (
-          <Badge label={formatDurationCompact(payload.durationMs)} variant="neutral" />
+          <Text type="supporting" color="secondary" hasTabularNumbers>
+            {formatDurationCompact(payload.durationMs)}
+          </Text>
         )}
       </HStack>
 
-      <Card variant="muted" width="100%">
-        <VStack gap={1.5} width="100%">
-          <Badge label="1. 입력 지시문 (Input)" variant="neutral" />
-          <Text type="body" size="sm" weight="semibold">
-            {payload.description || "(설명 없음)"}
-          </Text>
-          {payload.promptText && payload.promptText !== payload.description && (
+      <Divider />
+      <VStack gap={1.5} width="100%">
+        <Text type="label" weight="semibold">
+          Delegated Task
+        </Text>
+        <Text type="body" size="sm" weight="semibold">
+          {payload.description || "(no description)"}
+        </Text>
+        {payload.promptText && payload.promptText !== payload.description && (
+          <CodeBlock
+            code={payload.promptText}
+            language="markdown"
+            title="Delegated prompt"
+            size="sm"
+            isWrapped
+            maxHeight={180}
+            width="100%"
+          />
+        )}
+        {subagentSystemPrompt && (
+          <Collapsible
+            defaultIsOpen={false}
+            chevronPosition="start"
+            trigger={
+              <Text type="supporting" color="secondary">
+                {`View ${payload.subagentType} system prompt`}
+              </Text>
+            }
+          >
             <CodeBlock
-              code={payload.promptText}
+              code={subagentSystemPrompt}
               language="markdown"
-              title="상세 위임 프롬프트"
               size="sm"
               isWrapped
-              maxHeight={180}
+              maxHeight={160}
               width="100%"
             />
-          )}
-          {subagentSystemPrompt && (
-            <Collapsible
-              defaultIsOpen={false}
-              chevronPosition="start"
-              trigger={
-                <Text type="supporting" color="secondary">
-                  {`${payload.subagentType} 시스템 프롬프트 보기`}
-                </Text>
-              }
-            >
-              <CodeBlock
-                code={subagentSystemPrompt}
-                language="markdown"
-                size="sm"
-                isWrapped
-                maxHeight={160}
-                width="100%"
-              />
-            </Collapsible>
-          )}
-          <RawJsonDisclosure json={payload.argsJson} />
-        </VStack>
-      </Card>
+          </Collapsible>
+        )}
+        <RawJsonDisclosure json={payload.argsJson} />
+      </VStack>
 
       {payload.childCalls.length > 0 && (
-        <Card variant="muted" width="100%">
+        <>
+          <Divider />
           <VStack gap={1} width="100%">
-            <Badge label={`2. 내부 도구 실행 (${payload.childCalls.length}건)`} variant="info" />
+            <Text type="label" weight="semibold">
+              {`Subagent Tool Calls (${payload.childCalls.length})`}
+            </Text>
             <List density="compact" hasDividers={false}>
               {payload.childCalls.map((c) => (
                 <ListItem
@@ -95,60 +101,60 @@ export function SubagentDetail({
                     })
                   }
                   endContent={
-                    <HStack gap={1} vAlign="center">
+                    <HStack gap={1.5} vAlign="center">
                       {c.durationMs != null && (
-                        <Badge label={formatDurationCompact(c.durationMs)} variant="neutral" />
+                        <Text type="supporting" color="secondary" hasTabularNumbers>
+                          {formatDurationCompact(c.durationMs)}
+                        </Text>
                       )}
-                      {statusBadge(c.status)}
+                      {c.status !== "success" && statusBadge(c.status)}
                     </HStack>
                   }
                 />
               ))}
             </List>
           </VStack>
-        </Card>
+        </>
       )}
 
-      <Card variant="muted" width="100%">
-        <VStack gap={1.5} width="100%">
-          <HStack hAlign="between" vAlign="center" width="100%">
-            <Badge
-              label="3. 출력 리포트 (Output)"
-              variant={payload.status === "error" ? "error" : "success"}
+      <Divider />
+      <VStack gap={1.5} width="100%">
+        <HStack hAlign="between" vAlign="center" width="100%">
+          <Text type="label" weight="semibold">
+            Output Report
+          </Text>
+          {payload.output.trim() && (
+            <Button
+              label={showRawOutput ? "Rendered" : "Raw markdown"}
+              variant="ghost"
+              size="sm"
+              onClick={onToggleRawOutput}
             />
-            {payload.output.trim() && (
-              <Button
-                label={showRawOutput ? "렌더링 보기" : "원문 보기"}
-                variant="ghost"
-                size="sm"
-                onClick={onToggleRawOutput}
-              />
-            )}
-          </HStack>
-          {payload.output.trim() ? (
-            showRawOutput ? (
-              <CodeBlock
-                code={payload.output}
-                language="markdown"
-                size="sm"
-                isWrapped
-                maxHeight={300}
-                width="100%"
-              />
-            ) : (
-              <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>
-                {payload.output}
-              </Markdown>
-            )
-          ) : (
-            <Text type="supporting" color="secondary">
-              {payload.status === "running"
-                ? "서브에이전트가 코드베이스를 탐색 중입니다..."
-                : "(반환된 리포트 없음)"}
-            </Text>
           )}
-        </VStack>
-      </Card>
+        </HStack>
+        {payload.output.trim() ? (
+          showRawOutput ? (
+            <CodeBlock
+              code={payload.output}
+              language="markdown"
+              size="sm"
+              isWrapped
+              maxHeight={300}
+              width="100%"
+            />
+          ) : (
+            <Markdown contentWidth="100%" density="compact" plugins={MARKDOWN_PLUGINS}>
+              {payload.output}
+            </Markdown>
+          )
+        ) : (
+          <Text type="supporting" color="secondary">
+            {payload.status === "running"
+              ? "Subagent is exploring the codebase..."
+              : "(no report returned)"}
+          </Text>
+        )}
+      </VStack>
     </VStack>
   );
 }

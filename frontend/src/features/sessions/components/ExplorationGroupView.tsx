@@ -59,7 +59,7 @@ export function ExplorationGroupView({
         <Text type="supporting" color="secondary">
           {group.summaryLabel}
         </Text>
-        <Badge label={`실패 ${group.errorCount}건`} variant="orange" />
+        <Badge label={`${group.errorCount} failed`} variant="orange" />
       </HStack>
     ) : (
       <Text type="supporting" color="secondary">

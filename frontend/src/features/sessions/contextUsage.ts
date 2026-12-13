@@ -54,21 +54,73 @@ function findLatestRootStep(steps: readonly ModelStepMetric[] | undefined): Mode
   return null;
 }
 
+const messageTokenCache = new WeakMap<ChatMessage, number>();
+
+interface DraftTokenMemo {
+  content: string;
+  contentTokens: number;
+  thinking: string;
+  thinkingTokens: number;
+  toolCalls: StreamingAssistantDraft["toolCalls"];
+  toolTokens: number;
+}
+
+let lastDraftMemo: DraftTokenMemo | null = null;
+
+function estimateIncrementalTokens(prevText: string, prevTokens: number, nextText: string): number {
+  if (!nextText) return 0;
+  if (nextText === prevText) return prevTokens;
+  if (prevText && nextText.startsWith(prevText)) {
+    return prevTokens + estimateTextTokens(nextText.slice(prevText.length));
+  }
+  return estimateTextTokens(nextText);
+}
+
 function estimateMessageTokens(msg: ChatMessage): number {
+  const cached = messageTokenCache.get(msg);
+  if (cached !== undefined) return cached;
   let total = estimateTextTokens(msg.content) + estimateTextTokens(msg.thinking) + 12;
   for (const tc of msg.tool_calls ?? []) {
     total += estimateTextTokens(tc.name) + estimateTextTokens(tc.output) + 24;
   }
+  messageTokenCache.set(msg, total);
   return total;
 }
 
 function estimateDraftTokens(draft: StreamingAssistantDraft | null): number {
-  if (!draft) return 0;
-  let total = estimateTextTokens(draft.content) + estimateTextTokens(draft.thinking) + 12;
-  for (const tc of draft.toolCalls) {
-    total += estimateTextTokens(tc.name) + estimateTextTokens(tc.output) + 24;
+  if (!draft) {
+    lastDraftMemo = null;
+    return 0;
   }
-  return total;
+  const prev = lastDraftMemo;
+  const contentTokens = estimateIncrementalTokens(
+    prev?.content ?? "",
+    prev?.contentTokens ?? 0,
+    draft.content,
+  );
+  const thinkingTokens = estimateIncrementalTokens(
+    prev?.thinking ?? "",
+    prev?.thinkingTokens ?? 0,
+    draft.thinking,
+  );
+  let toolTokens: number;
+  if (prev && prev.toolCalls === draft.toolCalls) {
+    toolTokens = prev.toolTokens;
+  } else {
+    toolTokens = 0;
+    for (const tc of draft.toolCalls) {
+      toolTokens += estimateTextTokens(tc.name) + estimateTextTokens(tc.output) + 24;
+    }
+  }
+  lastDraftMemo = {
+    content: draft.content,
+    contentTokens,
+    thinking: draft.thinking,
+    thinkingTokens,
+    toolCalls: draft.toolCalls,
+    toolTokens,
+  };
+  return contentTokens + thinkingTokens + toolTokens + 12;
 }
 
 export function computeContextUsage(

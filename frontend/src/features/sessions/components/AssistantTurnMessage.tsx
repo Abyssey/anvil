@@ -27,7 +27,7 @@ export function AssistantTurnMessage(p: AssistantTurnMessageProps) {
             trigger={<Text type="label" color="secondary">Thinking</Text>}
           >
             <ChatMessageBubble variant="ghost" width="100%">
-              <Markdown contentWidth="100%" density="compact" isStreaming={p.isStreaming} plugins={plugins}>
+              <Markdown contentWidth="46rem" density="compact" isStreaming={p.isStreaming} plugins={plugins}>
                 {p.thinking}
               </Markdown>
             </ChatMessageBubble>
@@ -49,7 +49,7 @@ export function AssistantTurnMessage(p: AssistantTurnMessageProps) {
       )}
       {p.content && (
         <ChatMessageBubble variant="ghost" width="100%">
-          <Markdown contentWidth="100%" density="compact" isStreaming={p.isStreaming} plugins={plugins}>
+          <Markdown contentWidth="46rem" density="default" isStreaming={p.isStreaming} plugins={plugins}>
             {p.content}
           </Markdown>
         </ChatMessageBubble>

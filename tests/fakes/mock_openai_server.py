@@ -31,6 +31,8 @@ class WireTurn:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     input_tokens: int = 120
     output_tokens: int = 45
+    error_status: int | None = None
+    error_message: str = ""
 
 
 class MockOpenAIState:
@@ -77,8 +79,26 @@ def _smart_demo_turn(payload: dict[str, Any]) -> WireTurn:
         for tc in (m.get("tool_calls") or [])
     ]
 
-    # Case 1: Strictly read-only Ask mode (no `write_file` tool) -> Chat Q&A flow
+    # Case 1: Strictly read-only Ask mode / `/btw` side question (no `write_file` tool)
     if not has_write_file:
+        sys_text = str(messages[0].get("content") or "") if messages else ""
+        if "/btw" in sys_text and "side thread" in sys_text:
+            return WireTurn(
+                content=(
+                    "사이드 질문 답변입니다: 현재 대화 맥락과 참조된 파일을 기준으로 "
+                    "핵심 동작을 확인했습니다."
+                )
+            )
+        if "```diff" in last_user_text:
+            return WireTurn(
+                reasoning="변경된 diff와 프로젝트 구조를 교차 점검합니다.",
+                content=(
+                    "### 독립 코드 리뷰 요약\n\n"
+                    "- **Warning**: 변경된 파일의 엣지 케이스와 테스트 커버리지를 "
+                    "한 번 더 점검하세요.\n"
+                    "- **Suggestion**: 기존 경계 테스트가 모두 통과하는지 확인하세요."
+                ),
+            )
         if "ls" not in called_tools:
             return WireTurn(
                 reasoning="먼저 루트 디렉터리 구조를 스캔해 핵심 모듈 경계를 파악합니다.",
@@ -180,7 +200,87 @@ def _smart_demo_turn(payload: dict[str, Any]) -> WireTurn:
             )
         return WireTurn(content="요청하신 피드백을 반영해 구현 계획서를 수정했습니다.")
 
-    # Case 4: Initial Plan / Auto prompt
+    # Case 3b: Approve / Auto direct permission modes (Q&A directly, mutations directly)
+    sys_prompt = str(messages[0].get("content") or "") if messages else ""
+    is_direct_perm = "- Mode: `approve`" in sys_prompt or "- Mode: `auto`" in sys_prompt
+    if is_direct_perm:
+        is_edit_req = any(
+            kw in last_user_text.lower()
+            for kw in ("만들어", "수정", "작성", "추가", "refactor", "create", "write", "fix")
+        )
+        if not is_edit_req:
+            if "ls" not in called_tools:
+                return WireTurn(
+                    reasoning="질문에 답하기 위해 워크스페이스 구조를 먼저 확인합니다.",
+                    tool_calls=[{"name": "ls", "args": {"path": "/"}}],
+                )
+            return WireTurn(
+                reasoning="탐색 결과를 바탕으로 질문에 바로 답변합니다.",
+                content=(
+                    "프로젝트 구조와 핵심 의존성 분석 결과입니다.\n\n"
+                    "- **DDD Bounded Contexts**: `sessions`, `agent`, `artifacts`, `skills`\n"
+                    "- **Backend**: FastAPI + DeepAgents + SQLite 체크포인터\n"
+                    "- **Frontend**: React 19 + Astryx 디자인 시스템"
+                ),
+            )
+        if "write_todos" not in called_tools:
+            return WireTurn(
+                reasoning="요청된 모듈 생성 작업을 시작합니다.",
+                tool_calls=[
+                    {
+                        "name": "write_todos",
+                        "args": {
+                            "todos": [
+                                {
+                                    "content": "Create onboarding_note.py module",
+                                    "status": "in_progress",
+                                },
+                                {"content": "Run verification shell check", "status": "pending"},
+                            ]
+                        },
+                    },
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "file_path": "/onboarding_note.py",
+                            "content": '"""Generated note module."""\n\nSTATUS = "verified"\n',
+                        },
+                    },
+                ],
+            )
+        if "execute" not in called_tools:
+            return WireTurn(
+                reasoning="생성된 모듈을 검증 명령으로 확인합니다.",
+                tool_calls=[
+                    {"name": "execute", "args": {"command": "pytest -q"}},
+                ],
+            )
+        if called_tools.count("write_file") < 2:
+            return WireTurn(
+                reasoning="작업 요약을 walkthrough.md에 기록합니다.",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "file_path": "/artifacts/walkthrough.md",
+                            "content": (
+                                "# Implementation Walkthrough\n\n"
+                                "- Added `onboarding_note.py` (`STATUS = \"verified\"`)\n"
+                                "- Verified via `pytest -q`\n"
+                            ),
+                        },
+                    }
+                ],
+            )
+        return WireTurn(
+            reasoning="구현 및 검증을 모두 마쳤습니다.",
+            content=(
+                "요청하신 파일 생성 및 검증을 완료했습니다. "
+                "**Diff**에서 변경 내용을 확인하세요."
+            ),
+        )
+
+    # Case 4: Initial Plan prompt (/plan)
     if "write_file" not in called_tools:
         return WireTurn(
             reasoning="작업 범위를 분석하고 구현 계획서(implementation_plan.md)를 작성합니다.",
@@ -238,6 +338,12 @@ def create_mock_openai_app(state: MockOpenAIState | None = None) -> Starlette:
         server_state.requests.append(payload)
         model_id = str(payload.get("model") or "qwen3.8-flash")
         turn = server_state.next_turn(payload)
+        if turn.error_status is not None:
+            msg = turn.error_message or "Upstream error"
+            return JSONResponse(
+                {"error": {"message": msg, "type": "invalid_request_error"}},
+                status_code=turn.error_status,
+            )
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:10]}"
         created = int(time.time())
 

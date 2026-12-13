@@ -102,8 +102,13 @@ export function deriveSessionTrace(
       if (g) guardrails.push(g);
       if (tc.name === "task" && typeof tc.args?.subagent_type === "string") subagentSet.add(tc.args.subagent_type);
       else if (tc.subagent) subagentSet.add(tc.subagent);
-      if (tc.parent_id) childrenByParent.set(tc.parent_id, [...(childrenByParent.get(tc.parent_id) ?? []), tc]);
-      else rootRecords.push(tc);
+      if (tc.parent_id) {
+        const list = childrenByParent.get(tc.parent_id);
+        if (list) list.push(tc);
+        else childrenByParent.set(tc.parent_id, [tc]);
+      } else {
+        rootRecords.push(tc);
+      }
     }
     for (const changedFile of changedFiles) {
       const norm = normalizeWorkspaceRelPath(changedFile, workspacePath);

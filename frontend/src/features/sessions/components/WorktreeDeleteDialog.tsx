@@ -47,13 +47,13 @@ export function WorktreeDeleteDialog({
       {pending && (
         <VStack gap={3} width="100%">
           <Text type="body" size="sm" color="secondary">
-            {`세션 "${pending.sessionTitle}"의 worktree에 변경 파일 ${pending.changedFiles}개 · 커밋 ${pending.ahead}개가 남아 있습니다.`}
+            {`Session "${pending.sessionTitle}" still has ${pending.changedFiles} changed ${pending.changedFiles === 1 ? "file" : "files"} and ${pending.ahead} unmerged ${pending.ahead === 1 ? "commit" : "commits"} in its worktree.`}
           </Text>
           <Banner
             status="warning"
             collapsible={false}
-            title="병합 여부 확인"
-            description={`Keep worktree를 선택하면 "${pending.worktreePath}" 폴더와 "${pending.branch}" 브랜치를 디스크에 남깁니다. Remove worktree는 둘 다 영구 삭제합니다.`}
+            title="Keep or remove worktree?"
+            description={`Keeping the worktree preserves "${pending.worktreePath}" and branch "${pending.branch}" on disk. Removing permanently deletes both.`}
           />
         </VStack>
       )}

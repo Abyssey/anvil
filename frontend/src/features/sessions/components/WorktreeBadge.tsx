@@ -18,7 +18,7 @@ export function WorktreeBadge({
   return (
     <HStack gap={1} vAlign="center">
       <Tooltip
-        content={`격리된 Git worktree (${workspacePath}). 변경 사항을 검토한 뒤 원본 브랜치로 병합할 수 있습니다.`}
+        content={`Isolated Git worktree (${workspacePath}). Review changes before merging back into the target branch.`}
         placement="below"
         hasHoverIndication={false}
       >
@@ -27,7 +27,7 @@ export function WorktreeBadge({
       {onMergeClick && (
         <IconButton
           label="Merge worktree"
-          tooltip="Worktree 변경 사항 커밋 및 원본 브랜치로 병합"
+          tooltip="Commit worktree changes and merge into target branch"
           variant="secondary"
           size="sm"
           icon={renderCompactIcon(ArrowDownOnSquareStackIcon)}

@@ -260,7 +260,7 @@ export function McpServerForm({
                 <Badge
                   key={t.qualified_name}
                   label={`${t.name}${t.read_only ? " (read-only)" : ""}`}
-                  variant={t.read_only ? "success" : "warning"}
+                  variant={t.read_only ? "green" : "orange"}
                 />
               ))}
               {testResult.tools.length > 12 && (

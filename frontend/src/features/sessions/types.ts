@@ -1,10 +1,12 @@
-export type RunMode = "ask" | "plan" | "auto";
+export type RunMode = "ask" | "approve" | "plan" | "auto";
+export type PermissionMode = "approve" | "auto";
 export type WorkspaceKind = "local" | "worktree";
 export type WorktreeDeleteChoice = "keep" | "remove";
 export type WorktreeMergeStrategy = "squash" | "merge";
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
+export type SessionAttentionKind = "completed" | "awaiting_approval" | "error";
 export type VerificationStamp = "passed" | "failed" | "none" | "not_needed";
-export type ResumeDecision = "approve" | "deny" | "revise" | "answer" | "skip";
+export type ResumeDecision = "approve" | "approve_session" | "deny" | "revise" | "answer" | "skip";
 
 export interface ToolCallRecord {
   id: string;
@@ -43,6 +45,47 @@ export interface CompactionMetadata {
   focus?: string | null;
 }
 
+export interface MessageAttachment {
+  id: string;
+  kind?: "image" | "text";
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  url: string;
+}
+
+export interface PendingAttachment {
+  localId: string;
+  kind: "image" | "text";
+  filename: string;
+  previewUrl: string | null;
+  uploading: boolean;
+  uploaded?: MessageAttachment;
+  error?: string;
+}
+
+export interface SendMessageExtras {
+  attachments?: MessageAttachment[];
+  mentionedPaths?: string[];
+  reviewSourceSessionId?: string | null;
+  explicitMode?: RunMode;
+}
+
+export interface MentionCandidate {
+  path: string;
+  kind: "file" | "dir";
+  size_bytes?: number | null;
+}
+
+export interface BtwState {
+  sessionId: string;
+  question: string;
+  thinking: string;
+  answer: string;
+  isStreaming: boolean;
+  error: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
@@ -55,6 +98,9 @@ export interface ChatMessage {
   verification_stamp?: VerificationStamp | null;
   trace?: TurnTrace | null;
   compaction?: CompactionMetadata | null;
+  attachments?: MessageAttachment[];
+  mentioned_paths?: string[];
+  review_source_session_id?: string | null;
   created_at: string;
 }
 
@@ -86,7 +132,7 @@ export interface QuestionAnswer {
 }
 
 export interface PendingInterrupt {
-  kind: "plan_review" | "shell_approval" | "mcp_tool_approval" | "user_question";
+  kind: "plan_review" | "file_approval" | "shell_approval" | "mcp_tool_approval" | "user_question";
   summary: string;
   artifact_kind?: string | null;
   command?: string | null;
@@ -202,4 +248,17 @@ export interface SessionStreamEntry {
   streamingAssistant: StreamingAssistantDraft;
   localMessages: ChatMessage[];
   startedAtMs: number;
+}
+
+export interface ForkSessionResponse {
+  session: Session;
+  messages: ChatMessage[];
+  has_more_messages: boolean;
+}
+
+export interface ReviewSessionResponse {
+  session: Session;
+  source_session_id: string;
+  review_prompt: string;
+  dirty_file_count: number;
 }

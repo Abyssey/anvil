@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import openai
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import Command
 
@@ -21,7 +23,7 @@ from backend.app.domains.agent.artifacts.store import ArtifactStore
 from backend.app.domains.agent.compaction import (
     CompactionOutcome,
     compact_conversation_history,
-    estimate_text_tokens,
+    estimate_message_content_tokens,
 )
 from backend.app.domains.agent.graph_cache import AgentGraphCache, open_checkpointer
 from backend.app.domains.agent.mcp import McpConfigStore, McpToolRuntime
@@ -36,7 +38,7 @@ from backend.app.domains.agent.middleware import ui_quality as ui_quality_mw
 from backend.app.domains.agent.model_adapter import ModelFactory
 from backend.app.domains.agent.sandbox import git_evidence
 from backend.app.domains.agent.sandbox.checkpoints import CheckpointCapture, TurnCheckpointStore
-from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance
+from backend.app.domains.agent.sandbox.cjk_guard import CjkAllowance, CjkStreamSanitizer
 from backend.app.domains.agent.sandbox.file_read_state import FileReadTracker
 from backend.app.domains.agent.sandbox.shell_guard import ShellGuard
 from backend.app.domains.agent.sandbox.ui_quality import SystomicRunner
@@ -44,6 +46,7 @@ from backend.app.domains.agent.sandbox.workspace_lease import WorkspaceLeaseRegi
 from backend.app.domains.agent.stream_events import (
     HarnessEvent,
     RunStreamTracker,
+    extract_chunk_events,
     extract_steered_entries,
 )
 from backend.app.shared import fs
@@ -51,9 +54,52 @@ from backend.app.shared.config import AppConfig
 from backend.app.shared.errors import PathEscapeError
 from backend.app.shared.llm_credentials import LLMCredentials
 
-__all__ = ["AgentResumeRequest", "AgentRunRequest", "DeepAgentHarness", "open_checkpointer"]
+__all__ = [
+    "AgentResumeRequest",
+    "AgentRunRequest",
+    "DeepAgentHarness",
+    "SideQuestionRequest",
+    "open_checkpointer",
+]
 
 logger = logging.getLogger(__name__)
+_BTW_MAX_MESSAGES = 20
+_BTW_MAX_CHARS = 24_000
+_VISION_ERROR_TOKENS = (
+    "image",
+    "vision",
+    "multimodal",
+    "image_url",
+    "content array",
+    "content must be a string",
+    "expected a string",
+)
+_VISION_UNSUPPORTED_MSG = (
+    "현재 설정된 모델이 이미지 입력(Vision)을 지원하지 않습니다. "
+    "텍스트만 전송하거나 Vision 지원 모델로 변경해주세요."
+)
+
+
+def _is_vision_unsupported_error(exc: BaseException) -> bool:
+    is_bad_req = isinstance(exc, openai.BadRequestError)
+    if not is_bad_req and "badrequest" not in type(exc).__name__.lower():
+        return False
+    low = str(exc).lower()
+    return any(tok in low for tok in _VISION_ERROR_TOKENS)
+
+
+def _trim_btw_transcript(transcript: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    non_empty = [(role, text.strip()) for role, text in transcript if text and text.strip()]
+    recent = non_empty[-_BTW_MAX_MESSAGES:]
+    total = 0
+    kept_reversed: list[tuple[str, str]] = []
+    for role, text in reversed(recent):
+        clipped = text[:4000] if len(text) > 4000 else text
+        if total + len(clipped) > _BTW_MAX_CHARS and kept_reversed:
+            break
+        kept_reversed.append((role, clipped))
+        total += len(clipped)
+    return list(reversed(kept_reversed))
 
 
 @dataclass(frozen=True)
@@ -68,15 +114,38 @@ class AgentRunRequest:
     project_id: str | None = None
     pinned_skills: Sequence[str] = ()
     prior_messages: Sequence[tuple[str, str]] = ()
+    image_data_urls: Sequence[str] = ()
+    referenced_context: str = ""
 
     def build_graph_input(self, *, has_checkpoint: bool) -> dict[str, Any]:
-        seed_messages = [
+        effective_text = (
+            f"{self.referenced_context}\n\n{self.user_message}"
+            if self.referenced_context.strip()
+            else self.user_message
+        )
+        if self.image_data_urls:
+            text_payload = (
+                effective_text.strip()
+                or "첨부된 이미지를 확인하고 요청에 맞게 도와주세요."
+            )
+            current_msg: tuple[str, str] | HumanMessage = HumanMessage(
+                content=[
+                    {"type": "text", "text": text_payload},
+                    *(
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for url in self.image_data_urls
+                    ),
+                ]
+            )
+        else:
+            current_msg = ("user", effective_text)
+        seed_messages: list[tuple[str, str] | HumanMessage] = [
             *(
                 ("user" if role == "user" else "assistant", text)
                 for role, text in self.prior_messages
                 if not has_checkpoint and text.strip()
             ),
-            ("user", self.user_message),
+            current_msg,
         ]
         normalized_pins = [
             skill.strip()
@@ -95,6 +164,17 @@ class AgentRunRequest:
             *(text for role, text in self.prior_messages if role == "user"),
             self.user_message,
         ]
+
+
+@dataclass(frozen=True)
+class SideQuestionRequest:
+    """Immutable parameter object describing a zero-persistence /btw side question."""
+
+    question: str
+    creds: LLMCredentials
+    transcript: Sequence[tuple[str, str]] = ()
+    workspace_name: str = ""
+    referenced_context: str = ""
 
 
 @dataclass(frozen=True)
@@ -195,11 +275,121 @@ class DeepAgentHarness:
                     self._read_trackers.pop(oldest_id, None)
         return tracker
 
+    async def aclose(self) -> None:
+        """Close underlying model HTTP clients cleanly."""
+        await self._model_factory.aclose()
+
     def prune_orphaned_checkpoints(self, valid_session_ids: set[str]) -> int:
         active_ids = set(self._active_runs) | set(self._active_captures)
         return self._checkpoint_store.prune_orphaned_sessions(
             valid_session_ids, active_session_ids=active_ids
         )
+
+    async def prune_orphaned_sqlite_checkpoints(self, valid_session_ids: set[str]) -> int:
+        """Remove LangGraph SQLite checkpoints/writes whose thread_id no longer exists."""
+        cp = await self._ready_checkpointer("adelete_thread")
+        conn = getattr(cp, "conn", None)
+        lock = getattr(cp, "lock", None)
+        if conn is None or lock is None:
+            return 0
+        protected = valid_session_ids | set(self._active_runs) | set(self._active_captures)
+        removed = 0
+        async with lock:
+            async with conn.execute("SELECT DISTINCT thread_id FROM checkpoints") as cur:
+                rows = await cur.fetchall()
+            orphan_ids = [
+                str(r[0]) for r in rows if r and r[0] and str(r[0]) not in protected
+            ]
+            async with conn.execute("SELECT DISTINCT thread_id FROM writes") as cur:
+                wrows = await cur.fetchall()
+            for r in wrows:
+                if r and r[0] and (tid := str(r[0])) not in protected and tid not in orphan_ids:
+                    orphan_ids.append(tid)
+            for tid in orphan_ids:
+                await conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
+                await conn.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+                removed += 1
+            if removed:
+                await conn.commit()
+                await conn.execute("PRAGMA incremental_vacuum(200);")
+                await conn.commit()
+        return removed
+
+    async def _strip_persisted_images(self, graph: Any, run_cfg: Mapping[str, Any]) -> None:
+        """Replace base64 image_url payloads in persisted checkpoint state after turn settles."""
+        if not hasattr(graph, "aget_state") or not hasattr(graph, "aupdate_state"):
+            return
+        try:
+            state = await graph.aget_state(run_cfg)
+            values = getattr(state, "values", None)
+            messages = values.get("messages") if isinstance(values, Mapping) else None
+            if not isinstance(messages, Sequence):
+                return
+            patched: list[Any] = []
+            for msg in messages:
+                content = getattr(msg, "content", None)
+                if not isinstance(content, list):
+                    continue
+                changed = False
+                new_blocks: list[Any] = []
+                for block in content:
+                    if (
+                        isinstance(block, Mapping)
+                        and block.get("type") == "image_url"
+                        and isinstance(img := block.get("image_url"), Mapping)
+                        and isinstance(url := img.get("url"), str)
+                        and url.startswith("data:image/")
+                    ):
+                        new_blocks.append(
+                            {
+                                "type": "text",
+                                "text": "[Attached image omitted from persisted history]",
+                            }
+                        )
+                        changed = True
+                    else:
+                        new_blocks.append(block)
+                if changed and hasattr(msg, "model_copy"):
+                    patched.append(msg.model_copy(update={"content": new_blocks}))
+            if patched:
+                await graph.aupdate_state(run_cfg, {"messages": patched})
+        except Exception:
+            logger.debug("agent.checkpoint_image_strip_skipped", exc_info=True)
+
+    async def _prune_thread_checkpoints(self, session_id: str) -> None:
+        """Keep only the latest root superstep checkpoint for *session_id* after turn completion."""
+        cp = await self._ready_checkpointer("adelete_thread")
+        conn = getattr(cp, "conn", None)
+        lock = getattr(cp, "lock", None)
+        if conn is None or lock is None:
+            return
+        try:
+            async with lock:
+                async with conn.execute(
+                    "SELECT checkpoint_id FROM checkpoints "
+                    "WHERE thread_id = ? AND checkpoint_ns = '' "
+                    "ORDER BY checkpoint_id DESC LIMIT 1",
+                    (session_id,),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row is None or not row[0]:
+                    return
+                latest_id = str(row[0])
+                await conn.execute(
+                    "DELETE FROM checkpoints WHERE thread_id = ? "
+                    "AND NOT (checkpoint_ns = '' AND checkpoint_id = ?)",
+                    (session_id, latest_id),
+                )
+                await conn.execute(
+                    "DELETE FROM writes WHERE thread_id = ? "
+                    "AND NOT (checkpoint_ns = '' AND checkpoint_id = ?)",
+                    (session_id, latest_id),
+                )
+                await conn.commit()
+                await conn.execute("PRAGMA incremental_vacuum(200);")
+                await conn.commit()
+        except Exception:
+            logger.debug("agent.checkpoint_prune_skipped", exc_info=True)
 
     def workspace_owner(self, workspace_path: Path | str) -> str | None:
         return self._leases.owner(workspace_path)
@@ -239,6 +429,7 @@ class DeepAgentHarness:
     async def reset_thread(self, session_id: str) -> None:
         self._active_captures.pop(session_id, None)
         self._read_trackers.pop(session_id, None)
+        self._unconsumed_steers.pop(session_id, None)
         self._subdir_mw.clear_session(session_id)
         if (checkpointer := await self._ready_checkpointer("adelete_thread")) is not None:
             await checkpointer.adelete_thread(session_id)
@@ -280,7 +471,7 @@ class DeepAgentHarness:
             )
             if isinstance(messages, Sequence):
                 estimated = sum(
-                    estimate_text_tokens(str(getattr(msg, "content", "") or "")) + 12
+                    estimate_message_content_tokens(getattr(msg, "content", "")) + 12
                     for msg in messages
                 )
                 checkpoint_hint = max(checkpoint_hint, estimated + 1_200)
@@ -309,6 +500,60 @@ class DeepAgentHarness:
         ):
             yield event
 
+    async def stream_side_question(
+        self, request: SideQuestionRequest
+    ) -> AsyncIterator[HarnessEvent]:
+        """Stream an isolated read-only /btw answer without checkpointer or DB mutation."""
+        allowance = CjkAllowance()
+        for role, text in request.transcript:
+            if role == "user":
+                allowance.absorb_user_text(text)
+        allowance.absorb_user_text(request.question)
+        think_s, tok_s = CjkStreamSanitizer(allowance), CjkStreamSanitizer(allowance)
+
+        ws_note = f" (Workspace: `{request.workspace_name}`)" if request.workspace_name else ""
+        sys_prompt = (
+            f"You are answering a quick `/btw` side question{ws_note}.\n"
+            "Rules:\n"
+            "- Read-only side thread: you have NO tools and cannot edit files or run commands.\n"
+            "- Answer concisely using only the provided conversation and referenced files.\n"
+            "- If the provided context lacks details, state what is missing without guessing.\n"
+            "- Respond in the user's language (Korean if the user asks in Korean)."
+        )
+        lc_messages: list[SystemMessage | HumanMessage | AIMessage] = [
+            SystemMessage(content=sys_prompt),
+            *(
+                HumanMessage(content=text) if role == "user" else AIMessage(content=text)
+                for role, text in _trim_btw_transcript(request.transcript)
+            ),
+        ]
+        question_text = (
+            f"{request.referenced_context}\n\n{request.question}"
+            if request.referenced_context.strip()
+            else request.question
+        )
+        lc_messages.append(HumanMessage(content=question_text))
+
+        try:
+            model = self._model_factory.build(request.creds)
+            async for chunk in model.astream(lc_messages):
+                for ev in extract_chunk_events(chunk, None, think_s, tok_s):
+                    yield ev
+            yield HarnessEvent("done", {})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "agent.btw_failed",
+                extra={
+                    "event": "agent.btw_failed",
+                    "error_type": type(exc).__name__,
+                    "model": request.creds.model,
+                },
+            )
+            redacted = request.creds.redact_secrets(str(exc))
+            yield HarnessEvent("error", {"code": "BTW_EXECUTION_ERROR", "message": redacted})
+
     async def _emit_artifacts(
         self, session_id: str, previous_mtimes: dict[ArtifactKind, float]
     ) -> list[HarnessEvent]:
@@ -333,6 +578,7 @@ class DeepAgentHarness:
         cjk_texts: Iterable[str],
         *,
         mcp_read_only_tools: frozenset[str] = frozenset(),
+        mcp_tools: Sequence[Any] = (),
         extra_secrets: Sequence[str] = (),
         systomic_enabled: bool = False,
     ) -> rc.RunCatalog:
@@ -348,7 +594,7 @@ class DeepAgentHarness:
         for text in cjk_texts:
             if text and text.strip():
                 allowance.absorb_user_text(text)
-        is_coding_mode = request.mode in {"plan", "auto"}
+        is_coding_mode = request.mode in {"approve", "plan", "auto"}
         read_tracker = self._get_read_tracker(request.session_id)
         return rc.RunCatalog(
             session_id=request.session_id,
@@ -391,6 +637,7 @@ class DeepAgentHarness:
             lease_registry=self._leases if is_coding_mode else None,
             lease_wait_s=self._config.workspace_lease_wait_s,
             soft_step_limit=self._config.soft_step_limit,
+            mcp_tool_map={t.name: t for t in mcp_tools if getattr(t, "name", None)},
         )
 
     async def _build_turn_meta(
@@ -458,8 +705,8 @@ class DeepAgentHarness:
                 "systomic",
                 str(request.workspace_path),
             )
-            if request.mode in {"plan", "auto"} and self._is_guard_enabled is not None
-            else (request.mode in {"plan", "auto"})
+            if request.mode in {"approve", "plan", "auto"} and self._is_guard_enabled is not None
+            else (request.mode in {"approve", "plan", "auto"})
         )
         async with self._mcp_runtime.open_session_tools(
             active_mcp, mode=mode
@@ -469,6 +716,7 @@ class DeepAgentHarness:
                 request,
                 cjk_texts,
                 mcp_read_only_tools=mcp_ro_names,
+                mcp_tools=mcp_tools,
                 extra_secrets=mcp_secrets,
                 systomic_enabled=systomic_enabled,
             )
@@ -497,20 +745,12 @@ class DeepAgentHarness:
         if catalog.checkpoint_capture is not None:
             self._active_captures[session_id] = catalog.checkpoint_capture
         current_input: dict[str, Any] | Command[Any] = graph_input
-        capture_baseline = catalog.mode == "auto" or (
-            catalog.mode == "plan"
-            and isinstance(graph_input, Command)
-            and isinstance(graph_input.resume, Mapping)
-            and graph_input.resume.get("decision") == "approve"
-        )
 
         try:
             async with rc.RunContext.activate(catalog):
                 try:
                     if isinstance(graph_input, dict) and catalog.git_tracker is not None:
                         await catalog.git_tracker.capture_baseline()
-                    if catalog.checkpoint_capture is not None and capture_baseline:
-                        await catalog.checkpoint_capture.capture_baseline()
                     tracker.reset_clock()
                     while True:
                         async for item in graph.astream(
@@ -570,9 +810,18 @@ class DeepAgentHarness:
                     if err_meta is not None:
                         yield err_meta
                     redacted = creds.redact_secrets(str(exc))
-                    yield HarnessEvent(
-                        "error", {"code": "AGENT_EXECUTION_ERROR", "message": redacted}
+                    has_images = isinstance(request, AgentRunRequest) and bool(
+                        request.image_data_urls
                     )
+                    if has_images and _is_vision_unsupported_error(exc):
+                        yield HarnessEvent(
+                            "error",
+                            {"code": "VISION_NOT_SUPPORTED", "message": _VISION_UNSUPPORTED_MSG},
+                        )
+                    else:
+                        yield HarnessEvent(
+                            "error", {"code": "AGENT_EXECUTION_ERROR", "message": redacted}
+                        )
                     return
         finally:
             if (prev_cat := self._active_runs.pop(session_id, None)) and (
@@ -582,7 +831,10 @@ class DeepAgentHarness:
             await asyncio.shield(self._leases.release_session(session_id))
 
         if catalog.git_tracker is not None:
-            await catalog.git_tracker.refresh()
+            if catalog.git_tracker.latest is None:
+                await catalog.git_tracker.refresh()
+            else:
+                await catalog.git_tracker.refresh_if_dirty()
         changed, meta_ev = await self._build_turn_meta(catalog, tracker, include_stamp=True)
         has_git = catalog.git_tracker is not None and catalog.git_tracker.has_changes
         git_changed = catalog.git_tracker.changed_files if has_git and catalog.git_tracker else []
@@ -591,7 +843,7 @@ class DeepAgentHarness:
             ArtifactKind.WALKTHROUGH
         )
         if (
-            not tracker.interrupted and mode in {"auto", "plan"}
+            not tracker.interrupted and mode in {"approve", "auto", "plan"}
             and combined and wt_mtime == init_wt_mtime
         ):
             stamp = catalog.verification_tracker.stamp if catalog.verification_tracker else None
@@ -608,4 +860,7 @@ class DeepAgentHarness:
         if combined or has_git:
             yield HarnessEvent("diff_changed", {"changed_files": combined})
         if not tracker.interrupted:
+            if isinstance(request, AgentRunRequest) and request.image_data_urls:
+                await self._strip_persisted_images(graph, run_cfg)
+            await self._prune_thread_checkpoints(session_id)
             yield HarnessEvent("done", {"session_id": session_id})

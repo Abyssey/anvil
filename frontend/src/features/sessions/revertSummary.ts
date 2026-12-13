@@ -1,7 +1,7 @@
 import type { ChatMessage } from "./types";
 
 const isSynthesizedQa = (c: string) =>
-  c.startsWith("Q. ") || c.startsWith("1. Q. ") || c.startsWith("질문 건너뜀");
+  c.startsWith("Q. ") || c.startsWith("1. Q. ") || c.startsWith("Skipped questions") || c.startsWith("\uC9C8\uBB38 \uAC74\uB108\uB700");
 
 export function summarizeRevertImpact(messages: readonly ChatMessage[], targetId: string | null) {
   const targetIdx = targetId ? messages.findIndex((m) => m.id === targetId) : -1;

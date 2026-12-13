@@ -63,10 +63,10 @@ export function describeStepCategory(
   tools: readonly NestedToolCallNode[],
   workspacePath: string,
 ): string {
-  if (tools.length === 0) return `Step ${stepIdx} · 추론 및 요약`;
+  if (tools.length === 0) return `Step ${stepIdx} · Reasoning`;
   const names = tools.map((t) => t.record.name);
-  if (names.every((n) => n === "ask_user")) return `Step ${stepIdx} · 요구사항 질문`;
-  if (names.every((n) => n === "write_todos")) return `Step ${stepIdx} · 작업 계획 정리`;
+  if (names.every((n) => n === "ask_user")) return `Step ${stepIdx} · Ask user`;
+  if (names.every((n) => n === "write_todos")) return `Step ${stepIdx} · Update todos`;
   if (names.some((n) => n === "task")) {
     const subs = [
       ...new Set(
@@ -75,7 +75,7 @@ export function describeStepCategory(
           .map((t) => String(t.record.args?.subagent_type || "explorer")),
       ),
     ];
-    return `Step ${stepIdx} · 서브에이전트 (${subs.join(", ")})`;
+    return `Step ${stepIdx} · Subagent (${subs.join(", ")})`;
   }
   const edits = tools.filter((t) => MUTATING_TOOLS.has(t.record.name));
   if (edits.length > 0) {
@@ -83,21 +83,21 @@ export function describeStepCategory(
       typeof edits[0].record.args?.file_path === "string"
         ? normalizeWorkspaceRelPath(edits[0].record.args.file_path, workspacePath)
         : "";
-    if (firstFp === "/artifacts/implementation_plan.md") return `Step ${stepIdx} · 구현 계획서 작성`;
-    if (firstFp === "/artifacts/walkthrough.md") return `Step ${stepIdx} · 결과 리포트 기록`;
-    const base = firstFp.split("/").pop() || "파일";
+    if (firstFp === "/artifacts/implementation_plan.md") return `Step ${stepIdx} · Write plan`;
+    if (firstFp === "/artifacts/walkthrough.md") return `Step ${stepIdx} · Write walkthrough`;
+    const base = firstFp.split("/").pop() || "file";
     return edits.length === 1
-      ? `Step ${stepIdx} · 파일 수정 (${base})`
-      : `Step ${stepIdx} · 파일 ${edits.length}개 수정`;
+      ? `Step ${stepIdx} · Edit ${base}`
+      : `Step ${stepIdx} · Edit ${edits.length} files`;
   }
-  if (tools.some((t) => isVerifyExec(t.record))) return `Step ${stepIdx} · 검증 테스트 실행`;
-  if (names.some((n) => n === "execute")) return `Step ${stepIdx} · 셸 명령 실행`;
+  if (tools.some((t) => isVerifyExec(t.record))) return `Step ${stepIdx} · Run checks`;
+  if (names.some((n) => n === "execute")) return `Step ${stepIdx} · Run shell`;
   if (names.every((n) => EXPLORATION_TOOLS.has(n))) {
     return tools.length === 1
-      ? `Step ${stepIdx} · 코드 탐색 (${names[0]})`
-      : `Step ${stepIdx} · 코드 탐색 (${tools.length}건)`;
+      ? `Step ${stepIdx} · Read (${names[0]})`
+      : `Step ${stepIdx} · Explore (${tools.length} calls)`;
   }
-  return `Step ${stepIdx} · 도구 실행 (${tools.length}건)`;
+  return `Step ${stepIdx} · Tools (${tools.length} calls)`;
 }
 
 export function interruptMeta(pending: PendingInterrupt): {
@@ -107,25 +107,32 @@ export function interruptMeta(pending: PendingInterrupt): {
 } {
   if (pending.kind === "user_question") {
     const firstQ = pending.questions?.[0]?.question ?? pending.summary;
-    return { title: "사용자 질문 응답 대기", badge: "응답 대기", summary: firstQ };
+    return { title: "Waiting for user answer", badge: "Input needed", summary: firstQ };
   }
   if (pending.kind === "plan_review") {
     return {
-      title: "구현 계획서 승인 대기",
-      badge: "Proceed 대기",
-      summary: pending.summary || "implementation_plan.md 검토 후 승인해주세요.",
+      title: "Plan review required",
+      badge: "Plan review",
+      summary: pending.summary || "Review and approve implementation_plan.md.",
     };
   }
   if (pending.kind === "mcp_tool_approval") {
     return {
-      title: "MCP 도구 실행 승인 대기",
-      badge: "MCP 승인",
-      summary: pending.summary || "외부 MCP 도구 실행 승인이 필요합니다.",
+      title: "MCP tool approval required",
+      badge: "MCP approval",
+      summary: pending.summary || "External MCP tool execution requires approval.",
+    };
+  }
+  if (pending.kind === "file_approval") {
+    return {
+      title: "File edit approval required",
+      badge: "Edit approval",
+      summary: pending.command ? scrubTraceText(pending.command) : pending.summary,
     };
   }
   return {
-    title: "셸 명령 실행 승인 대기",
-    badge: "승인 대기",
+    title: "Shell command approval required",
+    badge: "Approval needed",
     summary: pending.command ? scrubTraceText(pending.command) : pending.summary,
   };
 }

@@ -65,7 +65,7 @@ const DEFAULT_SESSION = {
   project_id: "proj-1",
   title: "Code Onboarding",
   workspace_path: "/repo",
-  mode: "ask" as const,
+  mode: "approve" as const,
   status: "idle" as const,
   pending_interrupt: null,
   created_at: "2026-11-22T00:00:00Z",
@@ -106,7 +106,7 @@ function seedStores(overrides: {
     isLoadingOlderMessages: false,
     streamingAssistant: null,
     isStreaming: false,
-    mode: "ask",
+    mode: "approve",
     streamError: null,
     ...overrides.sessions,
   });
@@ -180,12 +180,27 @@ describe("Workspace UI (Astryx + HITL)", () => {
     resetAllStores();
   });
 
-  it("supports switching modes (Ask / Plan / Auto) and opening Settings", () => {
+  it("supports switching permission modes (Ask before edits / Full auto with confirmation), + menu actions, and opening Settings", async () => {
     seedStores();
     renderWorkspace();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Plan" }));
-    expect(mockedActions.setMode).toHaveBeenCalledWith("plan");
+    fireEvent.click(screen.getByRole("button", { name: "Ask before edits" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Full auto/ }));
+    const confirmDialog = await screen.findByRole("alertdialog");
+    expect(confirmDialog).toHaveTextContent("Enable Full auto mode?");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(mockedActions.setMode).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask before edits" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Full auto/ }));
+    await screen.findByRole("alertdialog");
+    fireEvent.click(screen.getByRole("button", { name: "Enable Full auto" }));
+    await waitFor(() => expect(mockedActions.setMode).toHaveBeenCalledWith("auto"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Add context or files" }));
+    expect(await screen.findByRole("menuitem", { name: "Upload photos & files" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Reference workspace files (@)" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Commands & skills (/)" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
     expect(useWorkbenchUiStore.getState().settingsTab).toBe("llm");
@@ -277,6 +292,10 @@ describe("Workspace UI (Astryx + HITL)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("approve");
+    fireEvent.click(screen.getByRole("button", { name: "Allow for session" }));
+    expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("approve_session");
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(mockedActions.resumeInterrupt).toHaveBeenCalledWith("deny");
 
     fireEvent.click(await screen.findByRole("button", { name: "backend/app.py (+12)" }));
     expect(mockedActions.jumpToDiffHunk).toHaveBeenCalledWith("backend/app.py", "+12");
@@ -295,7 +314,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(screen.getByText("Configure your LLM endpoint")).toBeInTheDocument();
 
     const onboardingBtn = screen.getByRole("button", {
-      name: "프로젝트 구조 분석 · 온보딩 문서 정리",
+      name: "Analyze project structure & dependencies",
     });
     fireEvent.click(onboardingBtn);
     expect(mockedActions.sendMessage).toHaveBeenCalledTimes(1);
@@ -474,21 +493,22 @@ describe("Workspace UI (Astryx + HITL)", () => {
     expect(within(sideNav).getByRole("button", { name: /Code Onboarding/ })).toBeInTheDocument();
 
     expect(
-      within(sideNav).queryByRole("button", { name: /Switch to (light|dark) mode/i }),
-    ).not.toBeInTheDocument();
+      within(sideNav).getByRole("button", { name: /Switch to (light|dark) mode/i }),
+    ).toBeInTheDocument();
     const settingsBtn = within(sideNav).getByRole("button", { name: "Settings" });
     expect(settingsBtn).toBeInTheDocument();
     expect(within(sideNav).queryByRole("button", { name: "Memory" })).not.toBeInTheDocument();
     expect(within(sideNav).queryByRole("button", { name: "MCP Servers" })).not.toBeInTheDocument();
 
-    // Header places theme toggle on top-right beside right inspector buttons — no Chat/Trail switcher or Search button
+    // Header keeps ONLY right inspector panels (no Chat/Trail, Search, Export, or theme toggle)
     const header = screen.getByRole("toolbar", { name: "Workspace header" });
     expect(within(header).queryByRole("radio", { name: "Chat" })).not.toBeInTheDocument();
     expect(within(header).queryByRole("radio", { name: "Trail" })).not.toBeInTheDocument();
     expect(within(header).queryByRole("button", { name: /Search/i })).not.toBeInTheDocument();
+    expect(within(header).queryByRole("button", { name: /Export/i })).not.toBeInTheDocument();
     expect(
-      within(header).getByRole("button", { name: /Switch to (light|dark) mode/i }),
-    ).toBeInTheDocument();
+      within(header).queryByRole("button", { name: /Switch to (light|dark) mode/i }),
+    ).not.toBeInTheDocument();
 
     const panelsGroup = screen.getByRole("group", { name: "Right inspector panels" });
     fireEvent.click(within(panelsGroup).getByRole("button", { name: "Files" }));
@@ -656,7 +676,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
       expect(screen.getByText("Worked for 1m 14s")).toBeInTheDocument();
       expect(screen.getByText("Worked for 8s")).toBeInTheDocument();
       expect(screen.getByText("Working · 3s")).toBeInTheDocument();
-      expect(screen.getByText("app.py 읽는 중...")).toBeInTheDocument();
+      expect(screen.getByText("Reading app.py...")).toBeInTheDocument();
       expect(screen.queryByText("read_file")).not.toBeInTheDocument();
 
       act(() => {
@@ -755,9 +775,9 @@ describe("Workspace UI (Astryx + HITL)", () => {
 
     expect(screen.queryByText("edit_file")).not.toBeInTheDocument();
     expect(screen.queryByText("execute")).not.toBeInTheDocument();
-    expect(screen.getByText("npm test 실행 중...")).toBeInTheDocument();
+    expect(screen.getByText("Running npm test...")).toBeInTheDocument();
     const persistedTrigger = screen.getByRole("button", {
-      name: "폴더 1개 탐색 · 파일 1개 읽음 · 파일 1개 수정",
+      name: "Listed 1 dir · Read 1 file · Edited 1 file",
     });
     expect(persistedTrigger).toHaveAttribute("aria-expanded", "false");
 
@@ -795,9 +815,9 @@ describe("Workspace UI (Astryx + HITL)", () => {
       });
     });
 
-    expect(screen.getByText("실패 1건")).toBeInTheDocument();
+    expect(screen.getByText("1 failed")).toBeInTheDocument();
     const streamingTrigger = screen.getByRole("button", {
-      name: /검색 1회 · 명령 1회 실행/,
+      name: /1 search · Ran 1 cmd/,
     });
     expect(streamingTrigger).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(streamingTrigger);
@@ -842,10 +862,10 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
 
     expect(
-      screen.getByRole("button", { name: "폴더 1개 탐색 · 파일 1개 읽음 · 파일 1개 수정" }),
+      screen.getByRole("button", { name: "Listed 1 dir · Read 1 file · Edited 1 file" }),
     ).toHaveAttribute("aria-expanded", "true");
     expect(
-      screen.getByRole("button", { name: /파일 1개 읽음 · 검색 1회 · 명령 1회 실행/ }),
+      screen.getByRole("button", { name: /Read 1 file · 1 search · Ran 1 cmd/ }),
     ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getAllByText("read_file").length).toBeGreaterThanOrEqual(2);
   });
@@ -881,7 +901,9 @@ describe("Workspace UI (Astryx + HITL)", () => {
     renderWorkspace();
 
     expect(screen.getByText("Verified")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Revert (2)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn actions" }));
+    expect(await screen.findByRole("menuitem", { name: /Fork/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Revert (2)" }));
 
     const alertDialog = screen.getByRole("alertdialog");
     expect(alertDialog).toHaveTextContent("Revert to before this turn?");
@@ -1083,12 +1105,12 @@ describe("Workspace UI (Astryx + HITL)", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog");
     const checkbox = within(dialog).getByRole("checkbox", {
-      name: /실제 프로젝트 폴더도 함께 영구 삭제/,
+      name: /Also permanently delete the project folder from disk/,
     });
     expect(checkbox).not.toBeChecked();
     fireEvent.click(checkbox);
 
-    expect(dialog).toHaveTextContent("복구할 수 없는 영구 삭제");
+    expect(dialog).toHaveTextContent("Permanent deletion");
     expect(dialog).toHaveTextContent("/volume1/nas/alpha");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Project & Folder" }));
@@ -1135,13 +1157,16 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    const askRadio = screen.getByRole("radio", { name: "Ask" });
-    expect(askRadio).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(askRadio);
+    const permTrigger = screen.getByRole("button", { name: /Full auto/ });
+    expect(screen.getByLabelText("Full auto active")).toBeInTheDocument();
+    expect(
+      permTrigger.hasAttribute("disabled") || permTrigger.getAttribute("aria-disabled") === "true",
+    ).toBe(true);
+    fireEvent.click(permTrigger);
     expect(mockedActions.setMode).not.toHaveBeenCalled();
   });
 
-  it("renders assistant chat Markdown prose with fluid 100% contentWidth instead of a fixed 680px cap", () => {
+  it("renders assistant chat Markdown prose with a zoom-scalable 46rem readable measure (~68-72ch)", () => {
     seedStores({
       sessions: {
         messages: [
@@ -1158,7 +1183,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
             id: "m-wide-a",
             session_id: "sess-1",
             role: "assistant",
-            content: "Fluid chat prose expands cleanly across the full center pane width.",
+            content: "Readable chat prose uses a zoom-scalable 46rem measure.",
             thinking: "Checking prose width variable.",
             tool_calls: [],
             created_at: "2026-11-23T00:00:02Z",
@@ -1168,10 +1193,10 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    const para = screen.getByText("Fluid chat prose expands cleanly across the full center pane width.");
+    const para = screen.getByText("Readable chat prose uses a zoom-scalable 46rem measure.");
     const pEl = para.closest<HTMLElement>('[role="paragraph"]');
     expect(pEl).not.toBeNull();
-    expect(pEl?.style.getPropertyValue("--x-maxWidth")).toBe("100%");
+    expect(pEl?.style.getPropertyValue("--x-maxWidth")).toBe("46rem");
   });
 
   it("removes Split from workspace view switcher and renders Walkthrough Chunks & other_files even before walkthrough.md exists", () => {
@@ -1436,9 +1461,15 @@ describe("Workspace UI (Astryx + HITL)", () => {
     });
     renderWorkspace();
 
-    // Context usage meter reflects active post-compaction usage + renders compacted boundary card
+    // Context usage meter hides below 60% and renders once >= 60%, plus renders compacted boundary card
     expect(screen.getByText("Context Compacted")).toBeInTheDocument();
-    const ctxBtn = screen.getByRole("button", { name: /Context \d+%/i });
+    expect(screen.queryByRole("button", { name: /Context \d+%/i })).not.toBeInTheDocument();
+    act(() => {
+      useAgentStore.setState((s) => ({
+        settings: { ...s.settings, contextWindow: 2000 },
+      }));
+    });
+    const ctxBtn = await screen.findByRole("button", { name: /Context \d+%/i });
     expect(ctxBtn).toBeInTheDocument();
     fireEvent.click(ctxBtn);
     const compactBtn = await screen.findByRole("button", { name: "Compact (/compact)" });
@@ -1450,7 +1481,7 @@ describe("Workspace UI (Astryx + HITL)", () => {
     input.textContent = "/";
     fireEvent.input(input);
     expect(await screen.findByText("/compact [focus]")).toBeInTheDocument();
-    expect(screen.getByText("/plan [요청]")).toBeInTheDocument();
+    expect(screen.getByText("/plan [task]")).toBeInTheDocument();
     expect(screen.getByText("/grill-me")).toBeInTheDocument();
     expect(screen.getByText("/verify")).toBeInTheDocument();
 
@@ -1458,19 +1489,23 @@ describe("Workspace UI (Astryx + HITL)", () => {
     input.textContent = "/plan /ve";
     fireEvent.input(input);
     expect(screen.getByText("/verify")).toBeInTheDocument();
-    expect(screen.queryByText("/plan [요청]")).not.toBeInTheDocument();
+    expect(screen.queryByText("/plan [task]")).not.toBeInTheDocument();
 
-    // Closing slash menu via "/" trigger button clears partial token cleanly back to "/plan "
-    const slashBtn = screen.getByRole("button", { name: "Slash commands" });
-    fireEvent.click(slashBtn);
-    expect(input).toHaveTextContent("/plan");
-    expect(screen.queryByText("Slash Commands")).not.toBeInTheDocument();
-
-    // Clicking /plan from "/" switches mode via setMode
+    // Selecting /plan arms one-shot Plan token without mutating session permission mode
     input.textContent = "/";
     fireEvent.input(input);
-    fireEvent.click(await screen.findByText("/plan [요청]"));
-    expect(mockedActions.setMode).toHaveBeenCalledWith("plan");
+    fireEvent.click(await screen.findByText("/plan [task]"));
+    expect(mockedActions.setMode).not.toHaveBeenCalled();
+    expect(await screen.findByText("Plan · Review plan before execution")).toBeInTheDocument();
+
+    // Submitting next prompt consumes one-shot explicitMode="plan" and clears chip
+    input.textContent = "Refactor auth";
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    expect(mockedActions.sendMessage).toHaveBeenCalledWith("Refactor auth", undefined, {
+      explicitMode: "plan",
+    });
+    expect(screen.queryByText("Plan · Review plan before execution")).not.toBeInTheDocument();
 
     // Submitting "/grill-me 로그인 구조 정리해줘" forwards full prompt to sendMessage uniformly
     input.textContent = "/grill-me 로그인 구조 정리해줘";

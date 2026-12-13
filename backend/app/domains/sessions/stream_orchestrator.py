@@ -336,10 +336,19 @@ class SessionStreamOrchestrator:
                 )
                 return next_status
 
-            final_status = await asyncio.shield(_finalize_stream())
+            finalize_task = asyncio.create_task(_finalize_stream())
+            pending_cancel: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    final_status = await asyncio.shield(finalize_task)
+                    break
+                except asyncio.CancelledError as exc:
+                    pending_cancel = exc
             logger.info("sse.complete", extra={
                 "event": "sse.complete",
                 "status": final_status.value,
                 "tool_count": len(tool_records),
                 "duration_ms": _elapsed_ms(),
             })
+            if pending_cancel is not None:
+                raise pending_cancel

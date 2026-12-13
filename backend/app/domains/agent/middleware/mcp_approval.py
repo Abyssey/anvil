@@ -75,7 +75,10 @@ class McpApprovalMiddleware(AgentMiddleware):
             if isinstance(resume, Mapping)
             else str(resume or "").strip().lower()
         )
-        if decision != "approve":
+        if decision == "approve_session":
+            if cat is not None:
+                cat.session_auto_approved[0] = True
+        elif decision != "approve":
             return rc.tool_err(request, f"User denied MCP tool '{raw_tool}' on '{server_name}'.")
 
         try:
