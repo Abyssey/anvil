@@ -10,14 +10,14 @@
     "test": "vitest"
   },
   "dependencies": {
-    "@astryxdesign/core": "^0.7.17",
-    "@astryxdesign/theme-neutral": "^0.7.17",
+    "@astryxdesign/core": "^0.7.23",
+    "@astryxdesign/theme-neutral": "^0.7.23",
     "@fontsource-variable/geist-mono": "^5.3.1",
     "@fontsource-variable/mona-sans": "^5.3.1",
     "@heroicons/react": "^2.2.0",
     "@probelabs/maid": "^0.0.29",
     "@stylexjs/stylex": "^0.19.2",
-    "dompurify": "^3.5.0",
+    "dompurify": "^3.5.1",
     "eventsource-parser": "^3.1.1",
     "pele": "^1.13.0",
     "react": "^19.1.0",
@@ -25,12 +25,12 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@astryxdesign/cli": "^0.7.17",
+    "@astryxdesign/cli": "^0.7.23",
     "@stylexjs/unplugin": "^0.19.2",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.0",
     "@types/dompurify": "^3.2.0",
-    "@types/react": "^19.1.2",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^5.2.0",
     "jsdom": "^26.1.0",
