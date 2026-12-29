@@ -4,8 +4,8 @@
   "private": true,
   "description": "Isolated Oxlint + Stylelint + Systomic UI quality guard sidecar.",
   "dependencies": {
-    "oxlint": "^1.0.0",
+    "oxlint": "^1.99.0",
     "stylelint": "^16.0.0",
-    "systomic": "^0.4.0"
+    "systomic": "^0.6.0"
   }
 }
